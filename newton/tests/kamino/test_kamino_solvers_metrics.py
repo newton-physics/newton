@@ -3,19 +3,21 @@
 
 """Unit tests for `solvers/metrics.py`."""
 
+import logging
 import unittest
 
 import numpy as np
 import warp as wp
 
+import newton
+from newton._src.solvers.kamino._src.core.model import ModelKamino
 from newton._src.solvers.kamino._src.dynamics.dual import DualProblem
 from newton._src.solvers.kamino._src.integrators.euler import integrate_euler_semi_implicit
 from newton._src.solvers.kamino._src.kinematics.jacobians import SparseSystemJacobians
 from newton._src.solvers.kamino._src.solvers.metrics import SolutionMetrics
 from newton._src.solvers.kamino._src.solvers.padmm import PADMMSolver
 from newton._src.solvers.kamino._src.solvers.padmm.types import PADMMData
-from newton._src.solvers.kamino._src.utils import logger as msg
-from newton.tests.kamino import setup_tests, test_context
+from newton.tests.kamino import setup_test_output, setup_tests, test_context
 from newton.tests.kamino.test_kamino_solvers_padmm import TestSetup
 from newton.tests.kamino.utils.extract import (
     extract_cts_jacobians,
@@ -23,8 +25,12 @@ from newton.tests.kamino.utils.extract import (
     extract_info_vectors,
     extract_problem_vector,
 )
+from newton.tests.kamino.utils.make import make_containers, update_containers
+from newton.tests.unittest_utils import NewtonTestCase
 from newton.tests.utils.basics import build_box_on_plane, build_boxes_hinged
 from newton.tests.utils.testing import build_free_joint_test, build_unary_revolute_joint_test
+
+logger = logging.getLogger(__name__)
 
 ###
 # Helpers
@@ -246,63 +252,54 @@ def compute_metrics_numpy(problem: DualProblem, solver_data: PADMMData) -> dict[
 ###
 
 
-class TestSolverMetrics(unittest.TestCase):
+class TestSolverMetrics(NewtonTestCase):
     def setUp(self):
         if not test_context.setup_done:
             setup_tests(clear_cache=False)
         self.default_device = wp.get_device(test_context.device)
         self.verbose = test_context.verbose  # Set to True for detailed output
+
+        setup_test_output(self, verbose=self.verbose)
+
         self.seed = 42
 
-        # Set debug-level logging to print verbose test output to console
-        if self.verbose:
-            print("\n")  # Add newline before test output for better readability
-            msg.set_log_level(msg.LogLevel.INFO)
-        else:
-            msg.reset_log_level()
-
-    def tearDown(self):
-        self.default_device = None
-        if self.verbose:
-            msg.reset_log_level()
-
-    def _evaluate_contact_residuals(self, contacts: list[tuple[int, int, float]]) -> tuple[np.ndarray, np.ndarray]:
+    def _evaluate_contact_residuals(
+        self, contacts: list[tuple[int, int, float]], max_world_contacts: int = 4
+    ) -> tuple[np.ndarray, np.ndarray]:
         """Evaluate contact residuals from explicitly supplied signed distances."""
 
         def build_two_boxes_on_planes():
             builder = build_box_on_plane()
             return build_box_on_plane(builder=builder)
 
-        test = TestSetup(
-            builder_fn=build_two_boxes_on_planes,
-            max_world_contacts=4,
-            gravity=False,
-            perturb=False,
-            device=self.default_device,
-        )
+        # The metric reads no dual problem, which would allocate dense matrices for every contact slot.
+        model = ModelKamino.from_newton(build_two_boxes_on_planes().finalize(device=self.default_device))
+        model, data, state, limits, detector, _ = make_containers(model, max_world_contacts=max_world_contacts)
+        update_containers(model, data, state, limits, detector)
+        test_contacts = detector.contacts
 
         num_contacts = len(contacts)
-        wid = test.contacts.wid.numpy()
-        cid = test.contacts.cid.numpy()
-        gapfunc = test.contacts.gapfunc.numpy()
+        wid = test_contacts.wid.numpy()
+        cid = test_contacts.cid.numpy()
+        gapfunc = test_contacts.gapfunc.numpy()
         wid[:num_contacts] = [contact[0] for contact in contacts]
         cid[:num_contacts] = [contact[1] for contact in contacts]
         gapfunc[:num_contacts] = [(0.0, 0.0, 1.0, contact[2]) for contact in contacts]
 
-        test.contacts.model_active_contacts.assign(np.array([num_contacts], dtype=np.int32))
-        test.contacts.world_active_contacts.assign(
+        test_contacts.model_active_contacts.assign(np.array([num_contacts], dtype=np.int32))
+        test_contacts.world_active_contacts.assign(
             np.bincount([contact[0] for contact in contacts], minlength=2).astype(np.int32)
         )
-        test.contacts.wid.assign(wid)
-        test.contacts.cid.assign(cid)
-        test.contacts.gapfunc.assign(gapfunc)
+        test_contacts.wid.assign(wid)
+        test_contacts.cid.assign(cid)
+        test_contacts.gapfunc.assign(gapfunc)
 
-        metrics = SolutionMetrics(model=test.model)
+        metrics = SolutionMetrics(model=model)
         metrics.reset()
         metrics._evaluate_constraint_violations_perf(
-            model=test.model,
-            data=test.data,
-            contacts=test.contacts,
+            model=model,
+            data=data,
+            contacts=test_contacts,
         )
         wp.synchronize()
         return metrics.data.r_cts_contacts.numpy(), metrics.data.r_cts_contacts_argmax.numpy()
@@ -346,10 +343,10 @@ class TestSolverMetrics(unittest.TestCase):
         self.assertIsNotNone(metrics._buffer_v)
 
         # Check allocation sizes
-        msg.info("num_worlds: %s", test.model.size.num_worlds)
-        msg.info("sum_of_max_total_cts: %s", test.model.size.sum_of_max_total_cts)
-        msg.info("buffer_s size: %s", metrics._buffer_s.size)
-        msg.info("buffer_v size: %s", metrics._buffer_v.size)
+        logger.debug("num_worlds: %s", test.model.size.num_worlds)
+        logger.debug("sum_of_max_total_cts: %s", test.model.size.sum_of_max_total_cts)
+        logger.debug("buffer_s size: %s", metrics._buffer_s.size)
+        logger.debug("buffer_v size: %s", metrics._buffer_v.size)
         self.assertEqual(metrics._buffer_s.size, test.model.size.sum_of_max_total_cts)
         self.assertEqual(metrics._buffer_v.size, test.model.size.sum_of_max_total_cts)
         self.assertEqual(metrics.data.r_eom.size, test.model.size.num_worlds)
@@ -401,8 +398,8 @@ class TestSolverMetrics(unittest.TestCase):
 
         nl = test.limits.model_active_limits.numpy()[0] if test.limits.model_max_limits_host > 0 else 0
         nc = test.contacts.model_active_contacts.numpy()[0] if test.contacts.model_max_contacts_host > 0 else 0
-        msg.info("num active limits: %s", nl)
-        msg.info("num active contacts: %s\n", nc)
+        logger.debug("num active limits: %s", nl)
+        logger.debug("num active contacts: %s\n", nc)
         self.assertEqual(nl, 0)
         self.assertEqual(nc, 4)
 
@@ -422,16 +419,17 @@ class TestSolverMetrics(unittest.TestCase):
         )
 
         # Optional verbose output
-        msg.info("metrics.r_eom: %s", metrics.data.r_eom)
-        msg.info("metrics.r_kinematics: %s", metrics.data.r_kinematics)
-        msg.info("metrics.r_cts_joints: %s", metrics.data.r_cts_joints)
-        msg.info("metrics.r_cts_limits: %s", metrics.data.r_cts_limits)
-        msg.info("metrics.r_cts_contacts: %s", metrics.data.r_cts_contacts)
-        msg.info("metrics.r_v_plus: %s", metrics.data.r_v_plus)
-        msg.info("metrics.r_ncp_primal: %s", metrics.data.r_ncp_primal)
-        msg.info("metrics.r_ncp_dual: %s", metrics.data.r_ncp_dual)
-        msg.info("metrics.r_ncp_compl: %s", metrics.data.r_ncp_compl)
-        msg.info("metrics.r_vi_natmap: %s\n", metrics.data.r_vi_natmap)
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug("metrics.r_eom: %s", metrics.data.r_eom)
+            logger.debug("metrics.r_kinematics: %s", metrics.data.r_kinematics)
+            logger.debug("metrics.r_cts_joints: %s", metrics.data.r_cts_joints)
+            logger.debug("metrics.r_cts_limits: %s", metrics.data.r_cts_limits)
+            logger.debug("metrics.r_cts_contacts: %s", metrics.data.r_cts_contacts)
+            logger.debug("metrics.r_v_plus: %s", metrics.data.r_v_plus)
+            logger.debug("metrics.r_ncp_primal: %s", metrics.data.r_ncp_primal)
+            logger.debug("metrics.r_ncp_dual: %s", metrics.data.r_ncp_dual)
+            logger.debug("metrics.r_ncp_compl: %s", metrics.data.r_ncp_compl)
+            logger.debug("metrics.r_vi_natmap: %s\n", metrics.data.r_vi_natmap)
 
         # Extract the maximum unilateral penetration depth, max(0, -d).
         nc = test.contacts.model_active_contacts.numpy()[0]
@@ -455,16 +453,17 @@ class TestSolverMetrics(unittest.TestCase):
         np.testing.assert_allclose(metrics.data.r_vi_natmap.numpy()[0], 0.0)
 
         # Optional verbose output
-        msg.info("metrics.r_eom_argmax: %s", metrics.data.r_eom_argmax)
-        msg.info("metrics.r_kinematics_argmax: %s", metrics.data.r_kinematics_argmax)
-        msg.info("metrics.r_cts_joints_argmax: %s", metrics.data.r_cts_joints_argmax)
-        msg.info("metrics.r_cts_limits_argmax: %s", metrics.data.r_cts_limits_argmax)
-        msg.info("metrics.r_cts_contacts_argmax: %s", metrics.data.r_cts_contacts_argmax)
-        msg.info("metrics.r_v_plus_argmax: %s", metrics.data.r_v_plus_argmax)
-        msg.info("metrics.r_ncp_primal_argmax: %s", metrics.data.r_ncp_primal_argmax)
-        msg.info("metrics.r_ncp_dual_argmax: %s", metrics.data.r_ncp_dual_argmax)
-        msg.info("metrics.r_ncp_compl_argmax: %s", metrics.data.r_ncp_compl_argmax)
-        msg.info("metrics.r_vi_natmap_argmax: %s\n", metrics.data.r_vi_natmap_argmax)
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug("metrics.r_eom_argmax: %s", metrics.data.r_eom_argmax)
+            logger.debug("metrics.r_kinematics_argmax: %s", metrics.data.r_kinematics_argmax)
+            logger.debug("metrics.r_cts_joints_argmax: %s", metrics.data.r_cts_joints_argmax)
+            logger.debug("metrics.r_cts_limits_argmax: %s", metrics.data.r_cts_limits_argmax)
+            logger.debug("metrics.r_cts_contacts_argmax: %s", metrics.data.r_cts_contacts_argmax)
+            logger.debug("metrics.r_v_plus_argmax: %s", metrics.data.r_v_plus_argmax)
+            logger.debug("metrics.r_ncp_primal_argmax: %s", metrics.data.r_ncp_primal_argmax)
+            logger.debug("metrics.r_ncp_dual_argmax: %s", metrics.data.r_ncp_dual_argmax)
+            logger.debug("metrics.r_ncp_compl_argmax: %s", metrics.data.r_ncp_compl_argmax)
+            logger.debug("metrics.r_vi_natmap_argmax: %s\n", metrics.data.r_vi_natmap_argmax)
 
         # Check that all argmax indices are correct
         np.testing.assert_allclose(metrics.data.r_eom_argmax.numpy()[0], 0)  # only one body
@@ -494,7 +493,7 @@ class TestSolverMetrics(unittest.TestCase):
         )
 
         # Create the PADMM solver
-        solver = PADMMSolver(model=test.model, use_acceleration=False, collect_info=True)
+        solver = PADMMSolver(model=test.model, problem=test.problem, use_acceleration=False, collect_info=True)
 
         # Creating a default solver metrics evaluator from the test model
         metrics = SolutionMetrics(model=test.model)
@@ -523,20 +522,21 @@ class TestSolverMetrics(unittest.TestCase):
 
         nl = test.limits.model_active_limits.numpy()[0] if test.limits.model_max_limits_host > 0 else 0
         nc = test.contacts.model_active_contacts.numpy()[0] if test.contacts.model_max_contacts_host > 0 else 0
-        msg.info("num active limits: %s", nl)
-        msg.info("num active contacts: %s\n", nc)
+        logger.debug("num active limits: %s", nl)
+        logger.debug("num active contacts: %s\n", nc)
 
         # Optional verbose output
-        msg.info("metrics.r_eom: %s", metrics.data.r_eom)
-        msg.info("metrics.r_kinematics: %s", metrics.data.r_kinematics)
-        msg.info("metrics.r_cts_joints: %s", metrics.data.r_cts_joints)
-        msg.info("metrics.r_cts_limits: %s", metrics.data.r_cts_limits)
-        msg.info("metrics.r_cts_contacts: %s", metrics.data.r_cts_contacts)
-        msg.info("metrics.r_v_plus: %s", metrics.data.r_v_plus)
-        msg.info("metrics.r_ncp_primal: %s", metrics.data.r_ncp_primal)
-        msg.info("metrics.r_ncp_dual: %s", metrics.data.r_ncp_dual)
-        msg.info("metrics.r_ncp_compl: %s", metrics.data.r_ncp_compl)
-        msg.info("metrics.r_vi_natmap: %s\n", metrics.data.r_vi_natmap)
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug("metrics.r_eom: %s", metrics.data.r_eom)
+            logger.debug("metrics.r_kinematics: %s", metrics.data.r_kinematics)
+            logger.debug("metrics.r_cts_joints: %s", metrics.data.r_cts_joints)
+            logger.debug("metrics.r_cts_limits: %s", metrics.data.r_cts_limits)
+            logger.debug("metrics.r_cts_contacts: %s", metrics.data.r_cts_contacts)
+            logger.debug("metrics.r_v_plus: %s", metrics.data.r_v_plus)
+            logger.debug("metrics.r_ncp_primal: %s", metrics.data.r_ncp_primal)
+            logger.debug("metrics.r_ncp_dual: %s", metrics.data.r_ncp_dual)
+            logger.debug("metrics.r_ncp_compl: %s", metrics.data.r_ncp_compl)
+            logger.debug("metrics.r_vi_natmap: %s\n", metrics.data.r_vi_natmap)
 
         # Extract the maximum unilateral penetration depth, max(0, -d).
         nc = test.contacts.model_active_contacts.numpy()[0]
@@ -556,16 +556,17 @@ class TestSolverMetrics(unittest.TestCase):
         self.assertAlmostEqual(metrics.data.r_vi_natmap.numpy()[0], 0.0, places=accuracy)
 
         # Optional verbose output
-        msg.info("metrics.r_eom_argmax: %s", metrics.data.r_eom_argmax)
-        msg.info("metrics.r_kinematics_argmax: %s", metrics.data.r_kinematics_argmax)
-        msg.info("metrics.r_cts_joints_argmax: %s", metrics.data.r_cts_joints_argmax)
-        msg.info("metrics.r_cts_limits_argmax: %s", metrics.data.r_cts_limits_argmax)
-        msg.info("metrics.r_cts_contacts_argmax: %s", metrics.data.r_cts_contacts_argmax)
-        msg.info("metrics.r_v_plus_argmax: %s", metrics.data.r_v_plus_argmax)
-        msg.info("metrics.r_ncp_primal_argmax: %s", metrics.data.r_ncp_primal_argmax)
-        msg.info("metrics.r_ncp_dual_argmax: %s", metrics.data.r_ncp_dual_argmax)
-        msg.info("metrics.r_ncp_compl_argmax: %s", metrics.data.r_ncp_compl_argmax)
-        msg.info("metrics.r_vi_natmap_argmax: %s\n", metrics.data.r_vi_natmap_argmax)
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug("metrics.r_eom_argmax: %s", metrics.data.r_eom_argmax)
+            logger.debug("metrics.r_kinematics_argmax: %s", metrics.data.r_kinematics_argmax)
+            logger.debug("metrics.r_cts_joints_argmax: %s", metrics.data.r_cts_joints_argmax)
+            logger.debug("metrics.r_cts_limits_argmax: %s", metrics.data.r_cts_limits_argmax)
+            logger.debug("metrics.r_cts_contacts_argmax: %s", metrics.data.r_cts_contacts_argmax)
+            logger.debug("metrics.r_v_plus_argmax: %s", metrics.data.r_v_plus_argmax)
+            logger.debug("metrics.r_ncp_primal_argmax: %s", metrics.data.r_ncp_primal_argmax)
+            logger.debug("metrics.r_ncp_dual_argmax: %s", metrics.data.r_ncp_dual_argmax)
+            logger.debug("metrics.r_ncp_compl_argmax: %s", metrics.data.r_ncp_compl_argmax)
+            logger.debug("metrics.r_vi_natmap_argmax: %s\n", metrics.data.r_vi_natmap_argmax)
 
     def test_04_evaluate_padmm_solution_boxes_hinged(self):
         """
@@ -581,7 +582,7 @@ class TestSolverMetrics(unittest.TestCase):
         )
 
         # Create the PADMM solver
-        solver = PADMMSolver(model=test.model, use_acceleration=False, collect_info=True)
+        solver = PADMMSolver(model=test.model, problem=test.problem, use_acceleration=False, collect_info=True)
 
         # Creating a default solver metrics evaluator from the test model
         metrics = SolutionMetrics(model=test.model)
@@ -609,20 +610,21 @@ class TestSolverMetrics(unittest.TestCase):
 
         nl = test.limits.model_active_limits.numpy()[0] if test.limits.model_max_limits_host > 0 else 0
         nc = test.contacts.model_active_contacts.numpy()[0] if test.contacts.model_max_contacts_host > 0 else 0
-        msg.info("num active limits: %s", nl)
-        msg.info("num active contacts: %s\n", nc)
+        logger.debug("num active limits: %s", nl)
+        logger.debug("num active contacts: %s\n", nc)
 
         # Optional verbose output
-        msg.info("metrics.r_eom: %s", metrics.data.r_eom)
-        msg.info("metrics.r_kinematics: %s", metrics.data.r_kinematics)
-        msg.info("metrics.r_cts_joints: %s", metrics.data.r_cts_joints)
-        msg.info("metrics.r_cts_limits: %s", metrics.data.r_cts_limits)
-        msg.info("metrics.r_cts_contacts: %s", metrics.data.r_cts_contacts)
-        msg.info("metrics.r_v_plus: %s", metrics.data.r_v_plus)
-        msg.info("metrics.r_ncp_primal: %s", metrics.data.r_ncp_primal)
-        msg.info("metrics.r_ncp_dual: %s", metrics.data.r_ncp_dual)
-        msg.info("metrics.r_ncp_compl: %s", metrics.data.r_ncp_compl)
-        msg.info("metrics.r_vi_natmap: %s\n", metrics.data.r_vi_natmap)
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug("metrics.r_eom: %s", metrics.data.r_eom)
+            logger.debug("metrics.r_kinematics: %s", metrics.data.r_kinematics)
+            logger.debug("metrics.r_cts_joints: %s", metrics.data.r_cts_joints)
+            logger.debug("metrics.r_cts_limits: %s", metrics.data.r_cts_limits)
+            logger.debug("metrics.r_cts_contacts: %s", metrics.data.r_cts_contacts)
+            logger.debug("metrics.r_v_plus: %s", metrics.data.r_v_plus)
+            logger.debug("metrics.r_ncp_primal: %s", metrics.data.r_ncp_primal)
+            logger.debug("metrics.r_ncp_dual: %s", metrics.data.r_ncp_dual)
+            logger.debug("metrics.r_ncp_compl: %s", metrics.data.r_ncp_compl)
+            logger.debug("metrics.r_vi_natmap: %s\n", metrics.data.r_vi_natmap)
 
         # Extract the maximum unilateral penetration depth, max(0, -d).
         signed_distances = test.contacts.gapfunc.numpy()[:nc, 3]
@@ -641,16 +643,17 @@ class TestSolverMetrics(unittest.TestCase):
         self.assertAlmostEqual(metrics.data.r_vi_natmap.numpy()[0], 0.0, places=accuracy)
 
         # Optional verbose output
-        msg.info("metrics.r_eom_argmax: %s", metrics.data.r_eom_argmax)
-        msg.info("metrics.r_kinematics_argmax: %s", metrics.data.r_kinematics_argmax)
-        msg.info("metrics.r_cts_joints_argmax: %s", metrics.data.r_cts_joints_argmax)
-        msg.info("metrics.r_cts_limits_argmax: %s", metrics.data.r_cts_limits_argmax)
-        msg.info("metrics.r_cts_contacts_argmax: %s", metrics.data.r_cts_contacts_argmax)
-        msg.info("metrics.r_v_plus_argmax: %s", metrics.data.r_v_plus_argmax)
-        msg.info("metrics.r_ncp_primal_argmax: %s", metrics.data.r_ncp_primal_argmax)
-        msg.info("metrics.r_ncp_dual_argmax: %s", metrics.data.r_ncp_dual_argmax)
-        msg.info("metrics.r_ncp_compl_argmax: %s", metrics.data.r_ncp_compl_argmax)
-        msg.info("metrics.r_vi_natmap_argmax: %s\n", metrics.data.r_vi_natmap_argmax)
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug("metrics.r_eom_argmax: %s", metrics.data.r_eom_argmax)
+            logger.debug("metrics.r_kinematics_argmax: %s", metrics.data.r_kinematics_argmax)
+            logger.debug("metrics.r_cts_joints_argmax: %s", metrics.data.r_cts_joints_argmax)
+            logger.debug("metrics.r_cts_limits_argmax: %s", metrics.data.r_cts_limits_argmax)
+            logger.debug("metrics.r_cts_contacts_argmax: %s", metrics.data.r_cts_contacts_argmax)
+            logger.debug("metrics.r_v_plus_argmax: %s", metrics.data.r_v_plus_argmax)
+            logger.debug("metrics.r_ncp_primal_argmax: %s", metrics.data.r_ncp_primal_argmax)
+            logger.debug("metrics.r_ncp_dual_argmax: %s", metrics.data.r_ncp_dual_argmax)
+            logger.debug("metrics.r_ncp_compl_argmax: %s", metrics.data.r_ncp_compl_argmax)
+            logger.debug("metrics.r_vi_natmap_argmax: %s\n", metrics.data.r_vi_natmap_argmax)
 
     def test_05_validate_metrics_boxes_hinged(self):
         """
@@ -668,7 +671,7 @@ class TestSolverMetrics(unittest.TestCase):
         )
 
         # Create the PADMM solver
-        solver = PADMMSolver(model=test.model, use_acceleration=False, collect_info=True)
+        solver = PADMMSolver(model=test.model, problem=test.problem, use_acceleration=False, collect_info=True)
 
         # Creating a default solver metrics evaluator from the test model
         metrics = SolutionMetrics(model=test.model)
@@ -710,8 +713,9 @@ class TestSolverMetrics(unittest.TestCase):
 
         # Compute numpy solution to metrics
         metrics_np = compute_metrics_numpy(test.problem, solver.data)
-        for key, value in metrics_np.items():
-            msg.info(f"{key}: {value}")
+        if logger.isEnabledFor(logging.DEBUG):
+            for key, value in metrics_np.items():
+                logger.debug("%s: %s", key, value)
         np.testing.assert_allclose(metrics_np["r_v_plus"], metrics.data.r_v_plus.numpy(), rtol=rtol, atol=atol)
         np.testing.assert_allclose(metrics_np["f_ccp"], metrics.data.f_ccp.numpy(), rtol=rtol, atol=atol)
         np.testing.assert_allclose(metrics_np["f_ncp"], metrics.data.f_ncp.numpy(), rtol=rtol, atol=atol)
@@ -744,7 +748,7 @@ class TestSolverMetrics(unittest.TestCase):
         )
 
         # Create the PADMM solver
-        solver = PADMMSolver(model=test.model, use_acceleration=False, collect_info=True)
+        solver = PADMMSolver(model=test.model, problem=test.problem, use_acceleration=False, collect_info=True)
 
         # Creating a default solver metrics evaluator from the test model
         metrics_dense = SolutionMetrics(model=test.model)
@@ -787,7 +791,9 @@ class TestSolverMetrics(unittest.TestCase):
         solver.solve(problem=test.problem)
         integrate_euler_semi_implicit(model=test.model, data=test.data)
 
+        # Match the uniform regularization of the dense Delassus matrix after the solve
         solver._initialize()
+        solver.data.state.rho_scale.fill_(1.0)
         solver._update_sparse_regularization(problem_sparse)
         problem_sparse.delassus.update()
 
@@ -932,6 +938,17 @@ class TestSolverMetrics(unittest.TestCase):
         self.assertTrue(np.isnan(residual[0]))
         self.assertAlmostEqual(residual[1], 0.2)
         np.testing.assert_array_equal(argmax, [-1, 0])
+
+    def test_09b_contact_residual_argmax_is_thread_order_independent(self):
+        """Report the largest index among equal largest penetrations, and the index that matches the maximum."""
+        count = 4096
+        tied = [(0, cid, -0.1) for cid in range(count)]
+        # The largest penetration sits first, where a late write of a smaller one could replace its index.
+        single = [(1, cid, -0.5 if cid == 0 else -0.1) for cid in range(count)]
+        for _ in range(5):
+            residual, argmax = self._evaluate_contact_residuals(tied + single, max_world_contacts=count)
+            np.testing.assert_allclose(residual, [0.1, 0.5])
+            np.testing.assert_array_equal(argmax, [count - 1, 0])
 
     def test_10_joint_residual_nan(self):
         """Propagate a NaN joint residual into the joint constraint metric."""
@@ -1152,6 +1169,7 @@ class TestSolverMetrics(unittest.TestCase):
 
 if __name__ == "__main__":
     # Test setup
+    newton.utils.setup_console_logging()
     setup_tests()
 
     # Run all tests

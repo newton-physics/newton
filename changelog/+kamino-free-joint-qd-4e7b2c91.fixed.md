@@ -1,0 +1,1 @@
+Fix `SolverKamino` free-joint velocities in `State.joint_qd`, which held the velocity of the joint anchor instead of the child center-of-mass twist. Resets from joint velocities and `SolverKamino.ResetConfig.FromBaseU` now read base-joint velocities in the same convention.

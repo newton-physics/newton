@@ -7,6 +7,7 @@ import sys
 from typing import Any
 
 from sphinx.ext.autodoc import ClassDocumenter
+from sphinx.pycode import ModuleAnalyzer
 
 # NOTE: This file is *imported by Sphinx* when building the docs.
 # It must therefore avoid heavy third-party imports that might not be
@@ -18,14 +19,35 @@ from sphinx.ext.autodoc import ClassDocumenter
 
 
 class _ClassDocumenter(ClassDocumenter):
-    """Keep None-valued members only when their declarations are documented."""
+    """Keep None-valued members only when their declarations are documented, and hide deprecated aliases."""
 
     def filter_members(self, members, want_all):
+        documented = self._documented_attributes()
         return [
-            (name, member, isattr)
+            (name, member, isattr or name in documented)
             for name, member, isattr in super().filter_members(members, want_all)
-            if member is not None or isattr
+            if (member is not None or isattr or name in documented) and not self._is_deprecated_alias(name)
         ]
+
+    def _documented_attributes(self) -> set[str]:
+        """Return attributes documented in the class source under its defining name.
+
+        Sphinx matches attribute comments against the documented path, which misses
+        classes exposed under another name, such as a class alias in another class.
+        """
+        qualname = getattr(self.object, "__qualname__", None)
+        if not qualname or qualname == ".".join(self.objpath):
+            return set()
+        try:
+            attr_docs = ModuleAnalyzer.for_module(self.object.__module__).find_attr_docs()
+        except Exception:
+            return set()
+        return {name for namespace, name in attr_docs if namespace == qualname}
+
+    def _is_deprecated_alias(self, name: str) -> bool:
+        """Return whether *name* is a public alias of a private class, which the API pages omit."""
+        raw = getattr(self.object, "__dict__", {}).get(name)
+        return isinstance(raw, type) and raw.__name__.startswith("_") and not name.startswith("_")
 
 
 def _should_skip_member(

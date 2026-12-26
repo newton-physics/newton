@@ -1,0 +1,1 @@
+Speed up the export of reduced contacts in `CollisionPipeline.collide` on CUDA. In benchmarks of contact-rich mesh scenes, such as 4,096 worlds of mesh box pairs, collision ran 10-16% faster. Contacts match the previous export in deterministic mode.

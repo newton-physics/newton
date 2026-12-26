@@ -21,7 +21,7 @@ import warp as wp
 import newton
 from newton import GeoType, Mesh
 from newton._src.geometry.utils import compute_shape_radius, transform_points
-from newton.tests.unittest_utils import USD_AVAILABLE, assert_np_equal
+from newton.tests.unittest_utils import assert_np_equal, requires
 
 
 def _build_mesh_pair(scale_a, scale_b, body_pos_a=(-0.5, 0.0, 1.0), body_pos_b=(0.5, 0.0, 1.0)):
@@ -174,6 +174,20 @@ class TestComputeShapeRadius(unittest.TestCase):
         radius = compute_shape_radius(GeoType.PLANE, (-2.0, 1.0, 0.0), None)
         np.testing.assert_allclose(radius, np.linalg.norm([2.0, 1.0, 0.0]) * 0.5)
 
+    def test_mesh_radius_tracks_scale_and_vertex_updates(self):
+        """Follow each shape's signed scale and replaced vertices with cached mesh bounds."""
+        rng = np.random.default_rng(3)
+        mesh = newton.Mesh(rng.uniform(-1.0, 2.0, size=(32, 3)), np.arange(30), compute_inertia=False)
+        for scale in ((1.0, 1.0, 1.0), (-2.0, 0.5, 3.0)):
+            verts = mesh.vertices.astype(np.float64) * np.asarray(scale)
+            expected = 0.5 * np.linalg.norm(verts.max(axis=0) - verts.min(axis=0))
+            np.testing.assert_allclose(compute_shape_radius(GeoType.MESH, scale, mesh), expected, rtol=1e-12)
+
+        mesh.vertices = mesh.vertices * 4.0
+        verts = mesh.vertices.astype(np.float64)
+        expected = 0.5 * np.linalg.norm(verts.max(axis=0) - verts.min(axis=0))
+        np.testing.assert_allclose(compute_shape_radius(GeoType.CONVEX_MESH, (1.0, 1.0, 1.0), mesh), expected)
+
 
 class TestMeshMirrorContacts(unittest.TestCase):
     """Mesh-mesh narrow phase produces the expected contact count under mirroring."""
@@ -263,7 +277,7 @@ class TestUsdNegativeScale(unittest.TestCase):
     def _asset_path(name):
         return os.path.join(os.path.dirname(__file__), "assets", name)
 
-    @unittest.skipUnless(USD_AVAILABLE, "Requires usd-core")
+    @requires("pxr.Usd")
     def test_import_cube_with_negative_scale(self):
         builder = newton.ModelBuilder()
         result = builder.add_usd(self._asset_path("negative_scale_cube.usda"))
@@ -277,7 +291,7 @@ class TestUsdNegativeScale(unittest.TestCase):
         )
         assert_np_equal(np.array(builder.shape_scale[shape_id]), np.array([0.5, 0.25, 0.75]), tol=1e-6)
 
-    @unittest.skipUnless(USD_AVAILABLE, "Requires usd-core")
+    @requires("pxr.Usd")
     def test_import_sphere_with_negative_scale(self):
         builder = newton.ModelBuilder()
         result = builder.add_usd(self._asset_path("negative_scale_sphere.usda"))
@@ -291,7 +305,7 @@ class TestUsdNegativeScale(unittest.TestCase):
         )
         assert_np_equal(np.array(builder.shape_scale[shape_id]), np.array([1.0, 0.0, 0.0]), tol=1e-6)
 
-    @unittest.skipUnless(USD_AVAILABLE, "Requires usd-core")
+    @requires("pxr.Usd")
     def test_import_mesh_with_negative_scale_generates_contacts(self):
         builder = newton.ModelBuilder()
         result = builder.add_usd(self._asset_path("negative_scale_mesh_pair.usda"))
@@ -313,7 +327,7 @@ class TestUsdNegativeScale(unittest.TestCase):
             "USD-imported mirrored mesh should still generate contacts",
         )
 
-    @unittest.skipUnless(USD_AVAILABLE, "Requires usd-core")
+    @requires("pxr.Usd")
     def test_import_asymmetric_mesh_negative_scale_transform_matches_usd(self):
         """Preserve mirrored triangle positions despite normal-driven vertex splitting."""
         from pxr import Gf, Usd, UsdGeom, UsdPhysics
@@ -364,7 +378,7 @@ class TestUsdNegativeScale(unittest.TestCase):
         source_indices = np.asarray(mesh.GetFaceVertexIndicesAttr().Get())
         assert_np_equal(imported_vertices[imported_mesh.indices], expected_vertices[source_indices], tol=1e-6)
 
-    @unittest.skipUnless(USD_AVAILABLE, "Requires usd-core")
+    @requires("pxr.Usd")
     def test_import_asymmetric_mesh_negative_scale_from_parent_xform(self):
         """Preserve mirrored triangle positions under a scaled parent."""
         from pxr import Gf, Usd, UsdGeom, UsdPhysics
@@ -418,6 +432,78 @@ class TestUsdNegativeScale(unittest.TestCase):
         expected_vertices = vertices * np.array([-1.0, 2.0, 3.0], dtype=np.float32)
         source_indices = np.asarray(mesh.GetFaceVertexIndicesAttr().Get())
         assert_np_equal(imported_vertices[imported_mesh.indices], expected_vertices[source_indices], tol=1e-6)
+
+    @requires("pxr.Usd")
+    def test_import_visual_shapes_under_mirrored_parent_match_usd(self):
+        """Verify visual shapes under a mirrored parent keep their USD world-space geometry."""
+        from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+
+        tet_points = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 3.0]])
+        tet_indices = [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3]
+        corners = np.array([[x, y, z] for x in (-1.0, 1.0) for y in (-1.0, 1.0) for z in (-1.0, 1.0)])
+        x_axis, y_axis, z_axis = np.eye(3)
+        # Gprim, its axis, its points in the USD prim frame, and whether their order is fixed.
+        # The mesh corners and the cone's apex and base are ordered; a box or capsule maps onto
+        # itself in more than one way.
+        cases = (
+            ("Mesh", None, tet_points[tet_indices], True),
+            ("Cube", None, corners, False),
+            ("Capsule", "X", np.array([0.5 * x_axis, -0.5 * x_axis]), False),
+            ("Cone", "X", np.array([x_axis, -x_axis]), True),
+            ("Cone", "Y", np.array([y_axis, -y_axis]), True),
+            ("Cone", "Z", np.array([z_axis, -z_axis]), True),
+        )
+
+        for mounted in (False, True):
+            for type_name, axis, usd_points, ordered in cases:
+                with self.subTest(type=type_name, axis=axis, mounted=mounted):
+                    stage = Usd.Stage.CreateInMemory()
+                    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+                    mirror = UsdGeom.Xform.Define(stage, "/World/Mirror")
+                    mirror.AddTranslateOp().Set(Gf.Vec3d(1.0, 2.0, 3.0))
+                    mirror.AddScaleOp().Set(Gf.Vec3f(-1.0, 1.0, 1.0))
+                    if mounted:
+                        UsdPhysics.RigidBodyAPI.Apply(mirror.GetPrim())
+                    gprim = getattr(UsdGeom, type_name).Define(stage, "/World/Mirror/Visual")
+                    if type_name == "Mesh":
+                        gprim.CreatePointsAttr().Set([Gf.Vec3f(*p) for p in tet_points.tolist()])
+                        gprim.CreateFaceVertexCountsAttr().Set([3, 3, 3, 3])
+                        gprim.CreateFaceVertexIndicesAttr().Set(tet_indices)
+                    if axis is not None:
+                        gprim.CreateAxisAttr().Set(axis)
+                    else:
+                        # These gprims have no axis: an attribute of that name is not read.
+                        gprim.GetPrim().CreateAttribute("axis", Sdf.ValueTypeNames.Token).Set("unused")
+                    gprim.AddTranslateOp().Set(Gf.Vec3d(0.5, 0.25, -0.75))
+                    gprim.AddRotateXYZOp().Set(Gf.Vec3f(10.0, 20.0, 30.0))
+                    gprim.AddScaleOp().Set(Gf.Vec3f(2.0, 2.0, 2.0))
+
+                    builder = newton.ModelBuilder()
+                    shape_id = builder.add_usd(stage)["path_shape_map"]["/World/Mirror/Visual"]
+
+                    scale = np.array(builder.shape_scale[shape_id])
+                    if type_name == "Mesh":
+                        source = builder.shape_source[shape_id]
+                        shape_points = (np.asarray(source.vertices) * scale)[source.indices]
+                    elif type_name == "Cube":
+                        shape_points = corners * scale
+                    else:
+                        shape_points = np.array([scale[1] * z_axis, -scale[1] * z_axis])
+                    body = builder.shape_body[shape_id]
+                    self.assertEqual(body >= 0, mounted)
+                    xform = builder.shape_transform[shape_id]
+                    if mounted:
+                        xform = builder.body_q[body] * xform
+                    imported = np.array([wp.transform_point(xform, wp.vec3(*p)) for p in shape_points.tolist()])
+
+                    to_world = gprim.ComputeLocalToWorldTransform(Usd.TimeCode.Default())
+                    expected = np.array([to_world.Transform(Gf.Vec3d(*p)) for p in usd_points.tolist()])
+                    if ordered:
+                        assert_np_equal(imported, expected, tol=1e-5)
+                    else:
+                        distances = np.linalg.norm(imported[:, None] - expected[None], axis=2)
+                        self.assertLess(distances.min(axis=0).max(), 1e-5)
+                        self.assertLess(distances.min(axis=1).max(), 1e-5)
 
 
 if __name__ == "__main__":

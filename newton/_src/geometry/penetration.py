@@ -72,14 +72,22 @@ def _box_triangle_depth(
     The triangle may degenerate to a segment or a point. The returned unit
     direction moves the triangle out of the box by the returned depth.
     For a one-sided mesh triangle, directions must not move the box behind
-    the triangle's front side. Partner-point certificates remain
-    two-sided so their depths still bound the full Minkowski body from below.
+    the triangle's front side, unless the box can slide off an edge of the
+    triangle: a candidate that leans behind it still wins when the travel
+    along the triangle's plane that clears it beats every front-side exit.
+    It is reported along its own axis at its own overlap, the depth a contact
+    along it has. A separating axis is kept on either side. Partner-point
+    certificates remain two-sided so their depths still bound the full
+    Minkowski body from below.
     """
     front = wp.vec3(0.0)
     if one_sided:
-        front = wp.cross(second - first, third - first)
+        front = wp.normalize(wp.cross(second - first, third - first))
     depth = float(1.0e30)
     direction = wp.vec3(1.0, 0.0, 0.0)
+    slide = float(1.0e30)
+    leaning_depth = float(0.0)
+    leaning = wp.vec3(1.0, 0.0, 0.0)
     for index in range(13):
         axis = _box_triangle_axis(first, second, third, index)
         length = wp.length(axis)
@@ -92,12 +100,28 @@ def _box_triangle_depth(
             positive = radius - wp.min(d0, wp.min(d1, d2))
             negative = radius + wp.max(d0, wp.max(d1, d2))
             side = wp.dot(axis, front)
-            if positive < depth and side <= 0.0:
+            # Length of the axis's in-plane part; moving along that part by
+            # ``depth / lateral`` clears the axis as moving along the axis by ``depth`` does.
+            lateral = wp.sqrt(wp.max(1.0 - side * side, 0.0))
+            if side > 0.0 and positive > 0.0:
+                if positive < slide * lateral:
+                    slide = positive / lateral
+                    leaning_depth = positive
+                    leaning = axis
+            elif positive < depth:
                 depth = positive
                 direction = axis
-            if negative < depth and side >= 0.0:
+            if side < 0.0 and negative > 0.0:
+                if negative < slide * lateral:
+                    slide = negative / lateral
+                    leaning_depth = negative
+                    leaning = -axis
+            elif negative < depth:
                 depth = negative
                 direction = -axis
+    if slide < depth:
+        depth = leaning_depth
+        direction = leaning
     return depth, direction
 
 
@@ -136,7 +160,7 @@ def _box_box_depth(half_a: wp.vec3, half_b: wp.vec3, rotation: wp.quat, position
 @wp.func
 def _box_hull_frame(
     a: Any, b: Any, rotation: wp.quat, position: wp.vec3
-) -> tuple[wp.vec3, wp.uint64, wp.vec3, wp.quat, wp.mat33, wp.vec3, float]:
+) -> tuple[wp.vec3, wp.handle, wp.vec3, wp.quat, wp.mat33, wp.vec3, float]:
     """Return the hull scale and mesh, box half extents, and the box axes and offset in the hull frame."""
     mesh_scale = b.scale
     mesh_ptr = b.auxiliary
@@ -254,8 +278,8 @@ def create_solve_box_penetration(support: Any):
     """Find minimum depth for a box against a box, triangle, or convex mesh.
 
     Box and triangle pairs use the closed-form separating-axis test. Mesh
-    triangles restrict box-separation directions to their front side, consistent
-    with midphase back-face culling. Convex meshes first try cheap certificates:
+    triangles restrict box-separation directions to their front side unless the box
+    can slide off the triangle, consistent with midphase back-face culling. Convex meshes first try cheap certificates:
     a box plus a triangle of genuine partner points is an inner Minkowski body,
     so its depth bounds the minimum from below, and a support plane bounds it from above; matching
     bounds certify the minimum with a few support queries. Verified hulls
@@ -405,10 +429,12 @@ def create_solve_box_penetration(support: Any):
     ) -> tuple[bool, wp.vec3, float]:
         """Compute a box-hull minimum depth cooperatively across a thread block.
 
-        Every thread of the block must call this with the same pair. The first
-        lane tries the partner-point certificate; only pairs it cannot pin down
-        scan the hull with all lanes. Returns False for pairs other than a box
-        and a verified hull.
+        Every thread of the block must call this with the same pair. For a
+        hull cooked for accelerated support (nonzero support-LUT resolution),
+        all lanes first try the partner-point certificate, which calls the
+        support function; pairs it cannot pin down, and all other verified
+        hulls, scan the hull edges with all lanes. Returns False for pairs
+        other than a box and a verified hull.
         """
         hull = b
         if a.shape_type == int(GeoType.CONVEX_MESH):
@@ -420,22 +446,15 @@ def create_solve_box_penetration(support: Any):
             edge_block = _hull_edge_block(hull, provider)
         if edge_block < 0:
             return False, wp.vec3(0.0), 0.0
-        certified = int(0)
-        normal = wp.vec3(0.0)
-        depth = float(0.0)
-        # The certificate's few support queries are short walks on accelerated
-        # hulls. Without acceleration they scan every vertex serially, which
-        # costs more than the cooperative scan below.
+        # The certificate pays off for hulls large enough to be cooked for
+        # accelerated support; smaller hulls are cheaper to settle with the
+        # cooperative edge scan below. Every lane evaluates it, so a support
+        # function shared by the warp sees uniform control flow.
         packed = provider.shape_support_data[hull.shape_index][3]
-        if lane == 0 and (packed & _CONVEX_SUPPORT_RESOLUTION_MASK) > 0:
+        if (packed & _CONVEX_SUPPORT_RESOLUTION_MASK) > 0:
             ok, normal, depth = cheap_certificate(a, b, rotation, position, provider, hint)
             if ok or depth < 0.0:
-                certified = 1
-        certified = wp.tile_max(wp.tile(certified))[0]
-        if certified != 0:
-            normal = wp.tile(normal, preserve_type=True)[0]
-            depth = wp.tile(depth)[0]
-            return True, normal, depth
+                return True, normal, depth
         upper, lower, normal, depth = _box_hull_partial(a, b, rotation, position, provider, edge_block, lane, lanes)
         upper = wp.tile_reduce(wp.max, wp.tile(upper, preserve_type=True))[0]
         lower = wp.tile_reduce(wp.min, wp.tile(lower, preserve_type=True))[0]

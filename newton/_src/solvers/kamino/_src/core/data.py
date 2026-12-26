@@ -12,6 +12,7 @@ import warp as wp
 
 from .bodies import RigidBodiesData
 from .control import ControlKamino
+from .conversions import scatter_joint_multipliers
 from .geometry import GeometriesData
 from .joints import JointsData
 from .state import StateKamino
@@ -212,7 +213,7 @@ class DataKamino:
         wp.copy(self.joints.q_j_p, state.q_j_p)
         wp.copy(self.joints.dq_j, state.dq_j)
 
-    def copy_joint_state_to(self, state: StateKamino) -> None:
+    def copy_joint_state_to(self, model: ModelKamino, state: StateKamino) -> None:
         """
         Copies the joint state data to the given :class:`StateKamino`.
 
@@ -222,6 +223,7 @@ class DataKamino:
         - Joint constraint reactions
 
         Args:
+            model: The model that defines the joint constraint rows.
             state: The state container holding time-varying state of the simulation.
         """
         # Ensure joints data has been allocated
@@ -233,9 +235,8 @@ class DataKamino:
         wp.copy(state.q_j_p, self.joints.q_j_p)
         wp.copy(state.dq_j, self.joints.dq_j)
         wp.copy(state.lambda_kin_j, self.joints.lambda_kin_j)
-        wp.copy(state.lambda_dyn_j, self.joints.lambda_dyn_j)
-        wp.copy(state.lambda_f_j, self.joints.lambda_f_j)
-        wp.copy(state.lambda_tau_j, self.joints.lambda_tau_j)
+        # The state stores the dynamic, friction, and effort-limit multipliers per joint DoF
+        scatter_joint_multipliers(model, self.joints, state)
 
     def copy_joint_control_from(self, control: ControlKamino, model: ModelKamino | None = None) -> None:
         """

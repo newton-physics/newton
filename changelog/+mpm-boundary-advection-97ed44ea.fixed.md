@@ -1,0 +1,1 @@
+Preserve the prescribed velocity and velocity gradient of massless boundary particles in `SolverImplicitMPM` during grid-to-particle transfer. Advance each active, binned boundary particle once per step using its prescribed velocity subject to the particle speed limit.

@@ -19,7 +19,7 @@ from ..core.types import override
 from ..exceptions import NewtonWarning
 from ..utils.mesh import compute_vertex_normals
 from .utils import prepare_viewer_texture, promote_to_clamped_float_array, to_numpy
-from .viewer import ViewerBase, is_jupyter_notebook
+from .viewer import _DEFAULT_LAYER_ID, ViewerBase, is_jupyter_notebook
 
 try:
     import rerun as rr
@@ -176,6 +176,12 @@ class ViewerRerun(ViewerBase):
         # Store scalar data for logging
         self._scalars = {}
 
+        # Entity paths that clear_model() clears, in addition to the caches above,
+        # mapped to the ID of the layer that logged them. They are kept after
+        # hiding, clearing, and removing the layer: when the time is set back,
+        # a later clear of that layer must reach them again.
+        self._entity_paths = {}
+
         # Initialize rerun using a blueprint that only shows the 3D view and a collapsed time panel
         blueprint = self._get_blueprint()
         rr.init(self.app_id, recording_id=self.rec_id, default_blueprint=blueprint)
@@ -204,7 +210,7 @@ class ViewerRerun(ViewerBase):
                 rr.spawn(port=grpc_port)
 
         # Make sure the timeline is set up
-        rr.set_time("time", timestamp=0.0)
+        rr.set_time("time", duration=0.0)
         self._rerun_initialized = True
 
     def _get_blueprint(self):
@@ -220,24 +226,26 @@ class ViewerRerun(ViewerBase):
             collapse_panels=True,
         )
 
+    def _path_owner(self, name: str) -> str:
+        """Return the ID of the named layer whose namespace holds ``name``, else the active layer's ID."""
+        for layer_id, layer in self._layers.items():
+            prefix = layer.name_prefix
+            if layer_id != _DEFAULT_LAYER_ID and (name == prefix or name.startswith(prefix + "/")):
+                return layer_id
+        return self.layer.layer_id
+
     @override
     def clear_model(self):
-        """Clear the active layer's local caches and Rerun entity subtree."""
+        """Clear the active layer's local caches and Rerun entities."""
         owns = self._is_layer_owned_path
 
         if getattr(self, "_rerun_initialized", False):
-            prefix = self.layer.name_prefix
-            if prefix:
-                rr.log(prefix, rr.Clear(recursive=True))
-            else:
-                names = (
-                    set(getattr(self, "_meshes", {}))
-                    | set(getattr(self, "_instances", {}))
-                    | set(getattr(self, "_scalars", {}))
-                )
-                for name in names:
-                    if owns(name):
-                        rr.log(name, rr.Clear(recursive=True))
+            # Rerun 0.45 deprecates recursive clears, so clear each owned entity.
+            layer_id = self.layer.layer_id
+            for name in filter(owns, [*self._meshes, *self._instances, *self._scalars]):
+                self._entity_paths[name] = layer_id
+            for name in sorted(name for name, owner in self._entity_paths.items() if owner == layer_id):
+                rr.log(name, rr.Clear(recursive=False))
 
         if hasattr(self, "_meshes"):
             self._meshes = {name: value for name, value in self._meshes.items() if not owns(name)}
@@ -525,6 +533,7 @@ class ViewerRerun(ViewerBase):
                 mesh_kwargs["albedo_texture"] = mesh_data["texture_image"]
 
             mesh_3d = self._call_rr_constructor(rr.Mesh3D, **mesh_kwargs)
+            self._entity_paths[name] = self._path_owner(name)
             rr.log(name, mesh_3d)
 
             self._instances[name] = {
@@ -577,7 +586,7 @@ class ViewerRerun(ViewerBase):
         """
         self.time = time
         # Set the timeline for this frame
-        rr.set_time("time", timestamp=time)
+        rr.set_time("time", duration=time)
 
     @override
     def end_frame(self):
@@ -700,6 +709,7 @@ class ViewerRerun(ViewerBase):
             rr_kwargs["radii"] = width
 
         # Log to rerun
+        self._entity_paths[name] = self._path_owner(name)
         rr.log(name, rr.LineStrips3D(line_strips, **rr_kwargs), static=not self.keep_historical_data)
 
     @override
@@ -716,6 +726,7 @@ class ViewerRerun(ViewerBase):
         if array is None:
             return
         array_np = to_numpy(array)
+        self._entity_paths[name] = self._path_owner(name)
         rr.log(name, rr.Scalars(array_np), static=not self.keep_historical_data)
 
     @override
@@ -849,6 +860,7 @@ class ViewerRerun(ViewerBase):
             colors_val = np.full((n_points, 3), 1.0)
 
         # Log as points to rerun
+        self._entity_paths[name] = self._path_owner(name)
         rr.log(
             name,
             rr.Points3D(

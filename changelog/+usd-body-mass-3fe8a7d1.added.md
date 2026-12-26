@@ -1,0 +1,1 @@
+Add experimental `newton.usd.resolve_mass_properties()` with `newton.usd.MassAPIValues`, `newton.usd.MassInputBody`, and `newton.usd.MassInputCollider` to resolve rigid-body mass properties from plain USD mass-schema values, so importers that do not read a `pxr` stage apply the same rules as `ModelBuilder.add_usd()`.

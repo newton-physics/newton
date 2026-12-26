@@ -28,6 +28,11 @@ from .broad_phase_common import (
     test_world_and_group_pair,
     write_pair,
 )
+from .utils import WARP_DETERMINISM_OFF
+
+# Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
+# option, which rejects some of them.
+wp.set_module_options(WARP_DETERMINISM_OFF)
 
 _EXPLICIT_LARGE_PAIR_COUNT_PER_WORLD = 20_000
 _EXPLICIT_LARGE_PAIR_COUNT_TOTAL = 100_000_000
@@ -43,6 +48,7 @@ def _nxn_broadphase_precomputed_pairs(
     nxn_shape_pair: wp.array[wp.vec2i],
     shape_body: wp.array[int],
     body_flags: wp.array[int],
+    body_active: wp.array[int],
     include_static_kinematic_pairs: bool,
     # Output arrays
     candidate_pair: wp.array[wp.vec2i],
@@ -54,6 +60,12 @@ def _nxn_broadphase_precomputed_pairs(
     pair = nxn_shape_pair[elementid]
     shape1 = pair[0]
     shape2 = pair[1]
+
+    if body_active:
+        a = shape_body[shape1]
+        b = shape_body[shape2]
+        if (a >= 0 and body_active[a] == 0) or (b >= 0 and body_active[b] == 0):
+            return
 
     if is_shape_pair_same_body_filtered(shape1, shape2, shape_body):
         return
@@ -81,22 +93,27 @@ def _nxn_broadphase_precomputed_pairs(
 
 @wp.func
 def _get_lower_triangular_indices(index: int, matrix_size: int) -> tuple[int, int]:
-    total = (matrix_size * (matrix_size - 1)) >> 1
+    total = (wp.int64(matrix_size) * wp.int64(matrix_size - 1)) >> wp.int64(1)
     if index >= total:
         # In Warp, we can't throw, so return an invalid pair
         return -1, -1
+    if index < 0:
+        return -1, index + matrix_size
 
-    low = int(0)
-    high = matrix_size - 1
-    while low < high:
-        mid = (low + high) >> 1
-        count = (mid * (2 * matrix_size - mid - 1)) >> 1
-        if count <= index:
-            low = mid + 1
-        else:
-            high = mid
-    r = low - 1
-    f = (r * (2 * matrix_size - r - 1)) >> 1
+    # Invert the row prefix r * (2*n-r-1) / 2, then correct float rounding
+    # using exact integer prefixes. Widen products before multiplication.
+    b = wp.int64(2 * matrix_size - 1)
+    discriminant = b * b - wp.int64(8) * wp.int64(index)
+    r = wp.min(matrix_size - 2, wp.max(0, int(0.5 * (float(b) - wp.sqrt(float(discriminant))))))
+    f = int((wp.int64(r) * wp.int64(2 * matrix_size - r - 1)) >> wp.int64(1))
+    while f > index:
+        r -= 1
+        f = int((wp.int64(r) * wp.int64(2 * matrix_size - r - 1)) >> wp.int64(1))
+    next_f = f + matrix_size - r - 1
+    while next_f <= index:
+        r += 1
+        f = next_f
+        next_f = f + matrix_size - r - 1
     c = (index - f) + r + 1
     return r, c
 
@@ -299,7 +316,8 @@ class BroadPhaseAllPairs:
         start_idx = 0
         cumsum = 0
         for world_idx in range(world_count):
-            end_idx = slice_ends_np[world_idx]
+            # Use Python integers so the product cannot overflow before division.
+            end_idx = int(slice_ends_np[world_idx])
             # Number of geometries in this world (including shared geometries)
             num_geoms_in_world = end_idx - start_idx
             # Number of lower triangular elements for this world
@@ -392,22 +410,16 @@ class BroadPhaseAllPairs:
         if device is None:
             device = shape_lower.device
 
-        # If no gaps provided, pass empty array (kernel will use 0.0 gaps)
-        if shape_gap is None:
-            shape_gap = wp.empty(0, dtype=wp.float32, device=device)
-        if shape_body is None:
-            shape_body = wp.empty(0, dtype=wp.int32, device=device)
-        if body_flags is None:
-            body_flags = wp.empty(0, dtype=wp.int32, device=device)
+        # Warp passes None arrays as zero-sized descriptors to the kernels.
         if shape_displacement is not None and shape_displacement.shape[0] != shape_lower.shape[0]:
             raise ValueError(
                 "shape_displacement length must match the shape bounds "
                 f"({shape_lower.shape[0]}), got {shape_displacement.shape[0]}"
             )
 
-        # Exclusion filter: empty array and 0 when not provided or empty
+        # Exclusion filter: null array and 0 when not provided or empty
         if filter_pairs is None or filter_pairs.shape[0] == 0:
-            filter_pairs_arr = wp.empty(0, dtype=wp.vec2i, device=device)
+            filter_pairs_arr = None
             n_filter = 0
         else:
             filter_pairs_arr = filter_pairs
@@ -491,6 +503,7 @@ class BroadPhaseExplicit:
         *,
         shape_body: wp.array[int] | None = None,
         body_flags: wp.array[int] | None = None,
+        body_active: wp.array[int] | None = None,
         include_static_kinematic_pairs: bool = True,
         shape_displacement: wp.array[wp.vec3] | None = None,
     ) -> None:
@@ -518,6 +531,12 @@ class BroadPhaseExplicit:
                 Omitting this array disables same-body and immovable-pair filtering for expert callers.
             body_flags: Optional body flag array used to identify kinematic bodies. An empty array is valid for
                 an all-static model when ``shape_body`` is provided.
+            body_active: Optional per-body membership mask. Zero excludes the body's shapes.
+                Requires shape_body and one entry per body in body_flags.
+
+                .. experimental::
+
+                    The ``body_active`` option may change without prior notice.
             include_static_kinematic_pairs: Whether to include static-kinematic and kinematic-kinematic pairs.
                 Set to ``False`` to filter those pairs. Static-static pairs are always filtered.
             shape_displacement: Optional world-space displacement of each shape over the collision-update interval
@@ -539,13 +558,18 @@ class BroadPhaseExplicit:
         if device is None:
             device = shape_lower.device
 
-        # If no gaps provided, pass empty array (kernel will use 0.0 gaps)
-        if shape_gap is None:
-            shape_gap = wp.empty(0, dtype=wp.float32, device=device)
-        if shape_body is None:
-            shape_body = wp.empty(0, dtype=wp.int32, device=device)
-        if body_flags is None:
-            body_flags = wp.empty(0, dtype=wp.int32, device=device)
+        if body_active is not None and (
+            shape_body is None
+            or body_flags is None
+            or body_active.shape != body_flags.shape
+            or body_active.dtype != wp.int32
+            or body_active.device != shape_lower.device
+        ):
+            raise ValueError(
+                "body_active requires an int32 mask on the shape device, shape_body and a matching body_flags array"
+            )
+
+        # Warp passes None arrays as zero-sized descriptors to the kernels.
         if shape_displacement is not None and shape_displacement.shape[0] != shape_lower.shape[0]:
             raise ValueError(
                 "shape_displacement length must match the shape bounds "
@@ -563,6 +587,7 @@ class BroadPhaseExplicit:
                 shape_pairs,
                 shape_body,
                 body_flags,
+                body_active,
                 include_static_kinematic_pairs,
                 candidate_pair,
                 candidate_pair_count,

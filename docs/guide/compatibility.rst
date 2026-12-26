@@ -26,13 +26,11 @@ Newton releases are tested on the following configurations:
    * - GPU
      - NVIDIA Ada Lovelace, Blackwell
    * - Python
-     - 3.10+ (3.10 support is deprecated; removal planned for Newton 1.9; use 3.11+).
-       Full tests use ``.python-version``; CI imports 3.10-3.14 and resolves deps on 3.10-3.13.
+     - 3.11+. Full tests use ``.python-version``; CI imports 3.11-3.14 and resolves deps on 3.11-3.14.
    * - Dependencies
      - Latest known-good versions are pinned in the release branch's ``uv.lock``
    * - CUDA
-     - 13; 12 is deprecated in Newton 1.7 and covered by the nightly Warp 1.17
-       minimum-dependency tests on an R570 driver
+     - 13
 
 For the minimum requirements to install Newton, see
 :ref:`system-requirements` in the installation guide.
@@ -55,8 +53,7 @@ is the source of truth for:
 Newton may apply additional constraints on top of Warp's baseline. Newton's
 source lockfile controls contributor environments, while a wheel installation
 resolves from the package's declared ``warp-lang`` requirement. For current
-default requirements and the Warp 1.17 installation command, see
-:ref:`system-requirements`.
+default requirements, see :ref:`system-requirements`.
 
 .. _cuda-compatibility:
 
@@ -69,13 +66,14 @@ CUDA Compatibility
 
    * - CUDA Version
      - Notes
-   * - 12 (deprecated)
-     - Continues to work throughout Newton 1.7.x with a CUDA 12-built Warp
-       wheel, such as the standard Warp 1.17 wheel. See
-       :ref:`system-requirements` for driver and GPU limits.
-   * - 13.4+ (recommended)
-     - The standard Warp 1.18 wheel uses CUDA 13.4. Check the installed
-       wheel's driver and GPU requirements on the `Warp compatibility page
+   * - 12
+     - Not supported. With the standard Warp wheels, CUDA acceleration requires
+       a Turing or newer GPU and an NVIDIA R580-series or newer driver; see
+       :ref:`system-requirements`.
+   * - 13
+     - Standard Warp wheels require an NVIDIA R580-series or newer driver
+       for CUDA acceleration. Check the installed wheel's driver and GPU
+       requirements on the `Warp compatibility page
        <https://nvidia.github.io/warp/stable/user_guide/compatibility.html>`__.
 
 .. _versioning:
@@ -131,9 +129,10 @@ targets, and simulation behavior that user code or simulations may rely on.
   :ref:`deprecation-policy`.
 * **Deprecated**: A feature scheduled for removal in a future release.
   Remains fully functional during the deprecation window.
-* **Removed**: A feature no longer in the library.  Attempting to use
-  it raises an error.  Removals are breaking changes, but not all
-  breaking changes are removals.
+* **Removed**: A feature no longer in the library.  Newton usually keeps
+  no dedicated error for it: code that still uses it behaves as it would
+  for any name that does not exist.  Removals are breaking changes, but
+  not all breaking changes are removals.
 
 .. _deprecation-policy:
 
@@ -151,12 +150,12 @@ Example timeline
 Assuming a feature is deprecated in release ``1.2.0``:
 
 * ``1.2.0``: feature is deprecated.  It still works; using it emits a
-  :class:`~newton.exceptions.NewtonDeprecationWarning` and the deprecation is noted in
+  :class:`~newton.NewtonDeprecationWarning` and the deprecation is noted in
   ``CHANGELOG.md``.
 * ``1.2.x`` (micro releases): deprecated feature remains fully
   functional.
-* ``1.3.0`` or later: feature is eligible for removal.  Using it then
-  raises an error.
+* ``1.3.0`` or later: feature is eligible for removal.  Once removed, it
+  is gone without a dedicated error.
 
 How deprecations and breaking changes are communicated
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -166,7 +165,7 @@ How deprecations and breaking changes are communicated
   changes without removals are recorded in ``Changed``.  Include
   migration guidance where applicable.
 * **Runtime warnings**: using a deprecated feature emits a
-  :class:`~newton.exceptions.NewtonDeprecationWarning`, a subclass of
+  :class:`~newton.NewtonDeprecationWarning`, a subclass of
   :class:`DeprecationWarning`, pointing at a replacement when one exists.
 * **API documentation**: deprecated symbols are marked with
   ``.. deprecated:: X.Y`` directives indicating the version in which
@@ -184,7 +183,7 @@ What to do when you see a DeprecationWarning
    example above).
 #. To find every deprecated call in your test suite, turn Newton
    deprecations into errors with
-   ``warnings.filterwarnings("error", category=newton.exceptions.NewtonDeprecationWarning)``.
+   ``warnings.filterwarnings("error", category=newton.NewtonDeprecationWarning)``.
 #. If migration is blocked by a gap in the replacement, open a
    `GitHub issue <https://github.com/newton-physics/newton/issues>`__.
 

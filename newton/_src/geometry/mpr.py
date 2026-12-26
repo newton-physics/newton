@@ -56,7 +56,7 @@ def vert_a(vert: Vert) -> wp.vec3:
     return vert.B + vert.BtoA
 
 
-def create_support_map_function(support_func: Any, use_precomputed_center: bool = False):
+def create_support_map_function(support_func: Any, use_precomputed_center: bool = False, roll_sides: bool = False):
     """
     Factory function to create support mapping functions for MPR algorithm.
 
@@ -67,6 +67,7 @@ def create_support_map_function(support_func: Any, use_precomputed_center: bool 
         support_func: Support mapping function for individual shapes that takes
                      (geometry, direction, data_provider) and returns a support point
         use_precomputed_center: Whether the geometry data supplies a cached center.
+        roll_sides: Whether the Minkowski support queries both shapes from one call site.
 
     Returns:
         Tuple of three functions:
@@ -138,13 +139,24 @@ def create_support_map_function(support_func: Any, use_precomputed_center: bool 
             Vert containing support points
         """
         v = Vert()
-
-        # Support point on A in positive direction
-        point_a = shape_support(geom_a, direction, data_provider)
-
-        # Support point on B in negative direction
-        tmp_direction = -direction
-        v.B = support_map_b(geom_b, tmp_direction, orientation_b, position_b, data_provider)
+        point_a = wp.vec3(0.0)
+        if wp.static(roll_sides):
+            # One call site for both shapes halves the inlined support copies; a runtime trip count keeps it rolled.
+            sides = int(2)
+            for side in range(sides):
+                geom = geom_a
+                local_direction = direction
+                if side == 1:
+                    geom = geom_b
+                    local_direction = wp.quat_rotate_inv(orientation_b, -direction)
+                point = shape_support(geom, local_direction, data_provider)
+                if side == 0:
+                    point_a = point
+                else:
+                    v.B = wp.quat_rotate(orientation_b, point) + position_b
+        else:
+            point_a = shape_support(geom_a, direction, data_provider)
+            v.B = support_map_b(geom_b, -direction, orientation_b, position_b, data_provider)
 
         # Apply contact offset extension (skip normalize when extend is zero)
         if extend != 0.0:
@@ -208,7 +220,9 @@ def _no_depth_certificate():
     return solve
 
 
-def create_solve_mpr(support_func: Any, _support_funcs: Any = None, depth_certificate: Any = None):
+def create_solve_mpr(
+    support_func: Any, _support_funcs: Any = None, depth_certificate: Any = None, _roll_sides: bool = False
+):
     """
     Factory function to create MPR solver with specific support and center functions.
 
@@ -226,6 +240,8 @@ def create_solve_mpr(support_func: Any, _support_funcs: Any = None, depth_certif
             ``(normal, depth, verified)``, and ``certificate.cooperative`` is
             the block-cooperative variant used by the split refinement
             kernel. MPR itself stays shape-agnostic.
+        _roll_sides: ``roll_sides`` of the solver's own center-tie support, see
+            :func:`create_support_map_function`.
 
     Returns:
         ``solve_mpr`` wrapper function.  The core function is available as
@@ -243,7 +259,7 @@ def create_solve_mpr(support_func: Any, _support_funcs: Any = None, depth_certif
         _support_map_b, _minkowski_support, geometric_center = create_support_map_function(support_func)
 
     shape_support = create_shape_support_function(support_func, center_ties=True)
-    _, mpr_support, _ = create_support_map_function(shape_support)
+    _, mpr_support, _ = create_support_map_function(shape_support, roll_sides=_roll_sides)
 
     # Import here because the simplex solver shares MPR's support-map types.
     from .simplex_solver import create_solve_closest_distance  # noqa: PLC0415
@@ -417,24 +433,25 @@ def create_solve_mpr(support_func: Any, _support_funcs: Any = None, depth_certif
         # Phase One: Identify a portal
         v3 = Vert()
         while True:
-            if phase1 > MAX_ITER:
-                return False, point_a, point_b, normal, penetration, next_seed, valid
+            while True:
+                if phase1 > MAX_ITER:
+                    return False, point_a, point_b, normal, penetration, next_seed, valid
 
-            phase1 += 1
+                phase1 += 1
 
-            v3 = mpr_support(geom_a, geom_b, normal, orientation_b, position_b, extend, data_provider)
+                v3 = mpr_support(geom_a, geom_b, normal, orientation_b, position_b, extend, data_provider)
 
-            if wp.dot(v3.BtoA, normal) <= 0.0:
-                return False, point_a, point_b, normal, penetration, next_seed, valid
+                if wp.dot(v3.BtoA, normal) <= 0.0:
+                    return False, point_a, point_b, normal, penetration, next_seed, valid
 
-            # If origin is outside (v1.V(),v0.V(),v3.V()), then eliminate v2.V() and loop
-            temp1 = wp.cross(v1.BtoA, v3.BtoA)
-            if wp.dot(temp1, v0.BtoA) < 0.0:
+                # If origin is outside (v1.V(),v0.V(),v3.V()), then eliminate v2.V() and loop
+                temp1 = wp.cross(v1.BtoA, v3.BtoA)
+                if not (wp.dot(temp1, v0.BtoA) < 0.0):
+                    break
                 v2 = v3
                 temp1 = v1.BtoA - v0.BtoA
                 temp2 = v3.BtoA - v0.BtoA
                 normal = wp.cross(temp1, temp2)
-                continue
 
             # If origin is outside (v3.V(),v0.V(),v2.V()), then eliminate v1.V() and loop
             temp1 = wp.cross(v3.BtoA, v2.BtoA)
@@ -587,6 +604,8 @@ def create_solve_mpr(support_func: Any, _support_funcs: Any = None, depth_certif
             translation = wp.dot(support.BtoA, direction) + 1e-5 * tolerance
             gradient = direction
             accepted = bool(False)
+            ray_plane_valid = bool(False)
+            ray_plane_depth = float(0.0)
             for _ray_step in range(30):
                 separated, pa, pb, separating_normal, gap = solve_gjk(
                     geom_a,
@@ -632,10 +651,14 @@ def create_solve_mpr(support_func: Any, _support_funcs: Any = None, depth_certif
                 # agree tangentially within float32 roundoff.
                 ray_depth = wp.dot(physical_delta, direction)
                 tangent_error = physical_delta - ray_depth * direction
-                ray_certificate = certificate_support(
-                    geom_a, geom_b, direction, orientation_b, position_b, 0.0, data_provider
-                )
-                ray_gap = wp.dot(ray_certificate.BtoA, direction) - ray_depth
+                # The direction and physical shapes stay fixed along this ray.
+                if not ray_plane_valid:
+                    ray_certificate = certificate_support(
+                        geom_a, geom_b, direction, orientation_b, position_b, 0.0, data_provider
+                    )
+                    ray_plane_depth = wp.dot(ray_certificate.BtoA, direction)
+                    ray_plane_valid = True
+                ray_gap = ray_plane_depth - ray_depth
                 roundoff = 2.0e-7 * tolerance
                 if wp.length(tangent_error) <= roundoff and wp.abs(ray_gap) <= COLLIDE_EPSILON + roundoff:
                     candidate = direction
@@ -789,6 +812,7 @@ def create_solve_mpr(support_func: Any, _support_funcs: Any = None, depth_certif
                     normal = bound_normal
                     valid = False
                     retry = False
+        retry_with_box = bool(False)
         for _attempt in range(3):
             if valid or not retry:
                 break
@@ -801,19 +825,24 @@ def create_solve_mpr(support_func: Any, _support_funcs: Any = None, depth_certif
                 and minimum_depth > COLLIDE_EPSILON
                 and wp.abs(penetration - extend - minimum_depth) > COLLIDE_EPSILON
             )
-            if hit and penetration > bound_depth + extend + COLLIDE_EPSILON:
-                normal = bound_normal
-                valid = False
-                break
+            # Retries only run below the enclosing-box bound, so a deeper retry
+            # keeps the last portal normal; the box's shallowest axis may be a cap.
             if not hit or penetration > bound or wrong_depth:
+                retry_with_box = penetration > bound_depth + extend + COLLIDE_EPSILON
                 normal = last_normal
                 valid = False
                 break
             last_normal = normal
         if not valid:
-            point_a, point_b, normal, penetration, valid = solve_mpr_raycast(
-                geom_a, geom_b, orientation_b, position_b, extend, data_provider, normal, COLLIDE_EPSILON
-            )
+            # Try the box axis only if the portal ray fails to certify witnesses.
+            ray_count = 2 if retry_with_box else 1
+            for ray in range(ray_count):
+                direction = normal if ray == 0 else bound_normal
+                point_a, point_b, normal, penetration, valid = solve_mpr_raycast(
+                    geom_a, geom_b, orientation_b, position_b, extend, data_provider, direction, COLLIDE_EPSILON
+                )
+                if valid:
+                    break
         return point_a, point_b, normal, penetration, valid
 
     @wp.func

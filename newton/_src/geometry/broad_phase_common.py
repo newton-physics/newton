@@ -12,6 +12,7 @@ from typing import Any
 import numpy as np
 import warp as wp
 
+from ..core.types import Devicelike
 from .flags import ShapeFlags
 
 BODY_FLAG_KINEMATIC = wp.constant(1 << 1)
@@ -53,12 +54,26 @@ def check_aabb_overlap_moving(
             box_lower[shape1], box_upper[shape1], cutoff1, box_lower[shape2], box_upper[shape2], cutoff2
         )
 
-    cutoff_combined = cutoff1 + cutoff2
-    relative_displacement = shape_displacement[shape1] - shape_displacement[shape2]
-    lower_box1 = box_lower[shape1]
-    upper_box1 = box_upper[shape1]
-    lower_box2 = box_lower[shape2]
-    upper_box2 = box_upper[shape2]
+    return check_aabb_sweep(
+        box_lower[shape1],
+        box_upper[shape1],
+        box_lower[shape2],
+        box_upper[shape2],
+        cutoff1 + cutoff2,
+        shape_displacement[shape1] - shape_displacement[shape2],
+    )
+
+
+@wp.func
+def check_aabb_sweep(
+    lower_box1: wp.vec3,
+    upper_box1: wp.vec3,
+    lower_box2: wp.vec3,
+    upper_box2: wp.vec3,
+    cutoff_combined: float,
+    relative_displacement: wp.vec3,
+) -> bool:
+    """Test whether two boxes can overlap during linear relative motion."""
     # An empty box, such as that of an empty variant row (see Model.select_body_variants), never overlaps.
     if lower_box1[0] > upper_box1[0] or lower_box2[0] > upper_box2[0]:
         return False
@@ -129,6 +144,30 @@ def _vec2i_equal(p: wp.vec2i, q: wp.vec2i) -> bool:
         True if p[0] == q[0] and p[1] == q[1].
     """
     return p[0] == q[0] and p[1] == q[1]
+
+
+def build_exclusion_offsets(excluded: np.ndarray | None, shape_count: int, device: Devicelike) -> wp.array[int] | None:
+    """Index canonical sorted pairs by their first shape."""
+    if excluded is None or len(excluded) == 0:
+        return None
+    offsets = np.searchsorted(excluded[:, 0], np.arange(shape_count + 1, dtype=np.int32))
+    return wp.array(offsets, dtype=int, device=device)
+
+
+@wp.func
+def exclusion_range(shape: int, excluded: wp.array[wp.vec2i], count: int, offsets: wp.array[int]):
+    """Bound the search even when graph replay replaces or truncates the sorted pairs."""
+    low = int(0)
+    high = count
+    if count > 0 and offsets:
+        low = wp.min(offsets[shape], count)
+        high = wp.min(offsets[shape + 1], count)
+        # Widen either side if the original boundary now cuts through this shape's run.
+        if low > 0 and excluded[low - 1][0] >= shape:
+            low = 0
+        if high < count and excluded[high][0] <= shape:
+            high = count
+    return low, high
 
 
 @wp.func

@@ -18,6 +18,7 @@ Runs:
   - Sixteen quadrupeds appear.
 - `python -m newton.examples basic_urdf`
 - `python -m newton.examples basic_urdf --solver kamino`
+- `python -m newton.examples basic_urdf --solver style3d`
 """
 
 import numpy as np
@@ -25,16 +26,27 @@ import warp as wp
 
 import newton
 import newton.examples
+from newton.examples.kamino.utils.ldl import add_ldl_arguments, configure_ldl
+
+SUBSTEPS = {
+    "vbd": 10,
+    "xpbd": 10,
+    "kamino": 5,
+    "style3d": 2,
+}
 
 
 class Example:
     def __init__(self, viewer, args):
+        """Build the URDF articulation simulation with the requested solver options."""
         # setup simulation parameters first
         self.fps = 100
         self.frame_dt = 1.0 / self.fps
         self.sim_time = 0.0
         self.solver_type = args.solver if hasattr(args, "solver") and args.solver else "xpbd"
-        self.sim_substeps = 5 if self.solver_type == "kamino" else 10
+        if self.solver_type != "kamino":
+            configure_ldl(None, args)
+        self.sim_substeps = SUBSTEPS[self.solver_type]
         self.sim_dt = self.frame_dt / self.sim_substeps
 
         self.world_count = args.world_count
@@ -58,6 +70,9 @@ class Example:
             quadruped.default_joint_cfg.target_ke = 2000.0
             quadruped.default_joint_cfg.target_kd = 1.0
             quadruped.default_shape_cfg.mu = 1.0
+            if self.solver_type == "style3d":
+                # Limit foot penetration under the quadruped's weight with penalty contacts.
+                quadruped.default_shape_cfg.ke = 1.0e4
 
         # parse the URDF file
         quadruped.add_urdf(
@@ -83,11 +98,11 @@ class Example:
 
         # use "scene" for the entire set of worlds
         scene = newton.ModelBuilder()
+        scene.add_ground_plane(cfg=quadruped.default_shape_cfg)
 
         # use the builder.replicate() function to create N copies of the world
         scene.replicate(quadruped, self.world_count)
 
-        scene.add_ground_plane(cfg=quadruped.default_shape_cfg)
         if self.solver_type == "vbd":
             scene.color()
 
@@ -104,16 +119,23 @@ class Example:
             self.update_step_interval = 1
             solver_config = newton.solvers.SolverKamino.Config.from_model(
                 self.model,
-                dynamics_solver="dvi",
+                dynamics_solver="scc",
                 sparse_dynamics=False,
                 sparse_jacobian=True,
             )
-            solver_config.use_collision_detector = True
             solver_config.integrator = "moreau"
-            solver_config.dvi.bilateral_solver_type = "LLTBRCM"
-            solver_config.dvi.max_alternating_iterations = 8
-            solver_config.dvi.use_schur_complement = True
-            self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
+            configure_ldl(solver_config, args)
+            solver_config.scc.max_alternating_iterations = 8
+            solver_config.scc.use_schur_complement = True
+            self.solver = newton.solvers.SolverKamino(
+                self.model, config=solver_config, collision_pipeline=newton.CollisionPipeline(self.model)
+            )
+        elif self.solver_type == "style3d":
+            self.update_step_interval = 1
+            self.solver = newton.solvers.SolverStyle3D(
+                self.model,
+                dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
+            )
         else:
             self.update_step_interval = 1
             self.solver = newton.solvers.SolverXPBD(self.model)
@@ -122,8 +144,12 @@ class Example:
         self.state_1 = self.model.state()
         self.control = self.model.control()
 
-        self.collision_pipeline = newton.CollisionPipeline(self.model)
-        self.contacts = self.collision_pipeline.contacts()
+        if self.solver_type == "kamino":
+            self.collision_pipeline = None
+            self.contacts = self.solver.contacts
+        else:
+            self.collision_pipeline = newton.CollisionPipeline(self.model)
+            self.contacts = self.collision_pipeline.contacts()
         self.solver_observables = None
         self.contact_state = newton.State()
         self.contact_state.body_q = wp.clone(self.state_0.body_q)
@@ -169,7 +195,7 @@ class Example:
                 self.state_0,
                 self.state_1,
                 self.control,
-                self.contacts,
+                None if self.collision_pipeline is None else self.contacts,
                 self.sim_dt,
                 observables=self.solver_observables if last_substep else None,
             )
@@ -214,15 +240,17 @@ class Example:
 
     @staticmethod
     def create_parser():
+        """Create simulation arguments, including optional Kamino LDL backend and ordering selection."""
         parser = newton.examples.create_parser()
+        add_ldl_arguments(parser)
         newton.examples.add_world_count_arg(parser)
         parser.set_defaults(world_count=100)
         parser.add_argument(
             "--solver",
             type=str,
             default="xpbd",
-            choices=["vbd", "xpbd", "kamino"],
-            help="Solver type: xpbd (default), vbd, or kamino",
+            choices=["vbd", "xpbd", "kamino", "style3d"],
+            help="Solver type: xpbd (default), vbd, kamino, or style3d",
         )
         return parser
 

@@ -3,8 +3,6 @@
 
 """BLAS-like operations for multi-linear systems"""
 
-from __future__ import annotations
-
 import functools
 from typing import Any
 
@@ -24,13 +22,16 @@ __all__ = [
     "block_sparse_transpose_matvec",
     "dense_gemv",
     "diag_gemv",
+    "zero_dense_blocks",
 ]
 
 ###
 # Module configs
 ###
 
-wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
+wp.set_module_options(
+    {"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False, "default_grid_stride": False}
+)
 
 
 ##
@@ -42,15 +43,16 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 def _mult_left_right_diag_matrix_with_matrix(
     # Inputs:
     dim: wp.array[wp.int32],
-    mio: wp.array[wp.int32],
     vio: wp.array[wp.int32],
     D: wp.array[wp.float32],
-    X: wp.array[wp.float32],
+    X_storage: wp.array2d[wp.float32],
     # Outputs:
-    Y: wp.array[wp.float32],
+    Y_storage: wp.array2d[wp.float32],
 ):
     # Retrieve the thread indices
     wid, tid = wp.tid()
+    X = X_storage[wid]
+    Y = Y_storage[wid]
 
     # Retrieve the number of active dimensions in the world
     n = dim[wid]
@@ -63,14 +65,11 @@ def _mult_left_right_diag_matrix_with_matrix(
     if i >= n or j >= n:
         return
 
-    # Retrieve the matrix index offset of the world
-    m_0 = mio[wid]
-
     # Retrieve the vector index offset of the world
     v_0 = vio[wid]
 
-    # Compute the global index of the matrix entry
-    m_ij = m_0 + n * i + j
+    # Compute the index within the world row
+    m_ij = n * i + j
 
     # Retrieve the ij entry of the input matrix
     X_ij = X[m_ij]
@@ -123,7 +122,14 @@ def _mult_left_diag_matrix_with_vector(
 def _make_masked_zero_kernel_1d(dtype: Any):
     """Factory method producing a kernel for masked zero_() operation on a flattened 2d array"""
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def masked_zero_kernel_1d(
         # Inputs:
         segment_offset: wp.array[wp.int32],
@@ -146,7 +152,14 @@ def _make_masked_zero_kernel_1d(dtype: Any):
 def _make_masked_zero_kernel_2d(dtype: Any):
     """Factory method producing a kernel for masked zero_() operation on a 2d array"""
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def masked_zero_kernel_2d(
         # Inputs:
         row_mask: wp.array[wp.bool],
@@ -162,6 +175,21 @@ def _make_masked_zero_kernel_2d(dtype: Any):
     return masked_zero_kernel_2d
 
 
+@wp.kernel
+def _zero_dense_blocks(
+    rows: wp.array[Any],
+    cols: wp.array[Any],
+    stride: wp.int32,
+    X: wp.array2d[Any],
+):
+    bid, tid = wp.tid()
+    i = wp.int64(tid)
+    size = wp.int64(rows[bid]) * wp.int64(cols[bid])
+    while i < size:
+        X[bid, i] = X.dtype(0.0)
+        i += wp.int64(stride)
+
+
 @functools.cache
 def _make_read_block_coeff(block_type: BlockDType):
     """Creates a @wp.func for NZB coefficient access, handling scalar/vector/matrix block types."""
@@ -171,8 +199,8 @@ def _make_read_block_coeff(block_type: BlockDType):
     def read_block_coeff(
         i: wp.int32,
         j: wp.int32,
-        block: Any,  # block_type.warp_type
-    ) -> Any:  # block_type.dtype
+        block: block_type.warp_type,
+    ) -> block_type.dtype:
         if wp.static(len(shape) == 0):  # Scalar case
             return block
         elif wp.static(len(shape) == 1):  # Vector case
@@ -185,12 +213,25 @@ def _make_read_block_coeff(block_type: BlockDType):
     return read_block_coeff
 
 
+def _sparse_product_options(mode: wp.DeterministicMode, output_block_size: int) -> dict:
+    # Each block can scatter once per output component, even if Warp doesn't unroll the loop.
+    return {
+        "deterministic": mode,
+        "deterministic_max_records": output_block_size,
+        "enable_backward": False,
+        "default_grid_stride": False,
+    }
+
+
 @functools.cache
-def _make_block_sparse_matvec_kernel(block_type: BlockDType):
-    # Determine (static) block size for kernel.
+def _make_block_sparse_matvec_kernel(dtype, shape, deterministic):
+    block_type = BlockDType(dtype, shape)
     block_shape = block_type.shape_2d
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options=_sparse_product_options(deterministic, block_shape[0]),
+    )
     def block_sparse_matvec_kernel(
         # Matrix data:
         num_nzb: wp.array[wp.int32],
@@ -250,11 +291,14 @@ def _make_block_sparse_matvec_kernel(block_type: BlockDType):
 
 
 @functools.cache
-def _make_block_sparse_matvec_kernel_2d(block_type: BlockDType):
-    # Determine (static) block size for kernel.
+def _make_block_sparse_matvec_kernel_2d(dtype, shape, deterministic):
+    block_type = BlockDType(dtype, shape)
     block_shape = block_type.shape_2d
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options=_sparse_product_options(deterministic, block_shape[0]),
+    )
     def block_sparse_matvec_kernel(
         # Matrix data:
         num_nzb: wp.array[wp.int32],
@@ -311,11 +355,14 @@ def _make_block_sparse_matvec_kernel_2d(block_type: BlockDType):
 
 
 @functools.cache
-def _make_block_sparse_transpose_matvec_kernel(block_type: BlockDType):
-    # Determine (static) block size for kernel.
+def _make_block_sparse_transpose_matvec_kernel(dtype, shape, deterministic):
+    block_type = BlockDType(dtype, shape)
     block_shape = block_type.shape_2d
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options=_sparse_product_options(deterministic, block_shape[1]),
+    )
     def block_sparse_transpose_matvec_kernel(
         # Matrix data:
         num_nzb: wp.array[wp.int32],
@@ -373,11 +420,14 @@ def _make_block_sparse_transpose_matvec_kernel(block_type: BlockDType):
 
 
 @functools.cache
-def _make_block_sparse_transpose_matvec_kernel_2d(block_type: BlockDType):
-    # Determine (static) block size for kernel.
+def _make_block_sparse_transpose_matvec_kernel_2d(dtype, shape, deterministic):
+    block_type = BlockDType(dtype, shape)
     block_shape = block_type.shape_2d
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options=_sparse_product_options(deterministic, block_shape[1]),
+    )
     def block_sparse_transpose_matvec_kernel(
         # Matrix data:
         num_nzb: wp.array[wp.int32],
@@ -442,7 +492,14 @@ def _make_scale_vector_kernel(space_dim: int):
 
     sp_dim = wp.constant(space_dim)
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def scale_vector_kernel(
         # Matrix data:
         matrix_dims: wp.array2d[wp.int32],
@@ -482,7 +539,14 @@ def _make_scale_vector_kernel_2d(space_dim: int):
 
     sp_dim = wp.constant(space_dim)
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def scale_vector_kernel(
         # Matrix data:
         matrix_dims: wp.array2d[wp.int32],
@@ -504,11 +568,14 @@ def _make_scale_vector_kernel_2d(space_dim: int):
 
 
 @functools.cache
-def _make_block_sparse_gemv_kernel(block_type: BlockDType):
-    # Determine (static) block size for kernel.
+def _make_block_sparse_gemv_kernel(dtype, shape, deterministic):
+    block_type = BlockDType(dtype, shape)
     block_shape = block_type.shape_2d
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options=_sparse_product_options(deterministic, block_shape[0]),
+    )
     def block_sparse_gemv_kernel(
         # Matrix data:
         num_nzb: wp.array[wp.int32],
@@ -570,11 +637,14 @@ def _make_block_sparse_gemv_kernel(block_type: BlockDType):
 
 
 @functools.cache
-def _make_block_sparse_gemv_kernel_2d(block_type: BlockDType):
-    # Determine (static) block size for kernel.
+def _make_block_sparse_gemv_kernel_2d(dtype, shape, deterministic):
+    block_type = BlockDType(dtype, shape)
     block_shape = block_type.shape_2d
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options=_sparse_product_options(deterministic, block_shape[0]),
+    )
     def block_sparse_gemv_kernel(
         # Matrix data:
         num_nzb: wp.array[wp.int32],
@@ -637,7 +707,14 @@ def _make_block_sparse_transpose_gemv_kernel(block_type: BlockDType):
     # Determine (static) block size for kernel.
     block_shape = block_type.shape_2d
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def block_sparse_transpose_gemv_kernel(
         # Matrix data:
         num_nzb: wp.array[wp.int32],
@@ -701,7 +778,14 @@ def _make_block_sparse_transpose_gemv_kernel_2d(block_type: BlockDType):
     # Determine (static) block size for kernel.
     block_shape = block_type.shape_2d
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def block_sparse_transpose_gemv_kernel(
         # Matrix data:
         num_nzb: wp.array[wp.int32],
@@ -789,30 +873,29 @@ def _diag_gemv_kernel(
 def _dense_gemv_kernel(
     x: wp.array[wp.float32],
     y: wp.array[wp.float32],
-    A: wp.array[wp.float32],
+    A_storage: wp.array2d[wp.float32],
     active_dims: wp.array[wp.int32],
     world_active: wp.array[wp.bool],
     alpha: wp.float32,
     beta: wp.float32,
-    mio: wp.array[wp.int32],
     vio: wp.array[wp.int32],
     tile_size: int,
 ):
     """Computes y[w] = alpha * (A[w] @ x[w]) + beta * y[w] in-place for each world w."""
     world, row, lane = wp.tid()
+    A = A_storage[world]
     assert world < len(active_dims)
     dim = active_dims[world]
     if not world_active[world] or row >= dim:
         return
 
     row_stride = active_dims[world]
-    a_offset = mio[world]
     v_offset = vio[world]
     zero = type(alpha)(0)
     s = zero
     if alpha != zero:
         for col in range(lane, dim, tile_size):
-            s += A[a_offset + row * row_stride + col] * x[v_offset + col]
+            s += A[row * row_stride + col] * x[v_offset + col]
     row_tile = wp.tile_sum(wp.tile(s * alpha))
     if beta != zero:
         row_tile += beta * wp.tile_load(y, shape=1, offset=v_offset + row)
@@ -824,7 +907,14 @@ def _make_block_sparse_ATA_diagonal_kernel_2d(block_type: BlockDType):
     # Determine (static) block size for kernel.
     block_shape = block_type.shape_2d
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def block_sparse_ATA_diagonal_kernel(
         # Matrix data:
         num_nzb: wp.array[wp.int32],
@@ -928,7 +1018,14 @@ def block_sparse_ATA_diagonal_3_4_blocks_kernel_2d(
 
 @functools.cache
 def _make_cwise_inverse_kernel_2d(dtype: FloatType):
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def cwise_inverse_kernel(
         # Inputs
         offset: wp.float32,
@@ -1072,7 +1169,7 @@ def diag_gemv(
 
 
 def dense_gemv(
-    A: wp.array[wp.float32],
+    A: wp.array2d[wp.float32],
     x: wp.array[wp.float32],
     y: wp.array[wp.float32],
     active_dims: wp.array[wp.int32],
@@ -1080,7 +1177,6 @@ def dense_gemv(
     alpha: float,
     beta: float,
     max_dim: int,
-    mio: wp.array[wp.int32],
     vio: wp.array[wp.int32],
     block_dim: int = 64,
 ):
@@ -1088,7 +1184,7 @@ def dense_gemv(
     Launch kernel for dense matrix gemv: y = alpha * A @ x + beta * y
 
     Args:
-        A: Dense matrices stored as flat 1D array.
+        A: Dense matrix blocks stored one per row.
         x: Input vectors, flat 1D.
         y: Output vectors, flat 1D, modified in-place.
         active_dims: Active dimension per world.
@@ -1096,7 +1192,6 @@ def dense_gemv(
         alpha: Scalar multiplier for A * x.
         beta: Scalar multiplier for y.
         max_dim: Maximum dimension over all worlds (for launch grid).
-        mio: Matrix index offsets per world.
         vio: Vector index offsets per world.
         block_dim: Block dimension for tiled computation.
     """
@@ -1107,9 +1202,30 @@ def dense_gemv(
     wp.launch(
         _dense_gemv_kernel,
         dim=(n_worlds, max_dim, block_dim),
-        inputs=[x, y, A, active_dims, world_active, dtype(alpha), dtype(beta), mio, vio, block_dim],
+        inputs=[x, y, A, active_dims, world_active, dtype(alpha), dtype(beta), vio, block_dim],
         device=x.device,
         block_dim=block_dim,
+    )
+
+
+def zero_dense_blocks(
+    X: wp.array2d[Any],
+    rows: wp.array[Any],
+    cols: wp.array[Any],
+    max_block_size: int,
+):
+    """Clear active matrix entries without touching unused capacity or row padding."""
+    num_blocks = rows.shape[0]
+    if num_blocks == 0 or max_block_size <= 0:
+        return
+    # Spread a fixed thread budget across blocks in whole warps.
+    threads = min(-(-(1 << 22) // num_blocks), max_block_size)
+    threads = max(32, -(-threads // 32) * 32)
+    wp.launch(
+        _zero_dense_blocks,
+        dim=(num_blocks, threads),
+        inputs=[rows, cols, threads, X],
+        device=X.device,
     )
 
 
@@ -1118,6 +1234,8 @@ def block_sparse_matvec(
     x: wp.array[wp.float32] | wp.array2d[wp.float32],
     y: wp.array[wp.float32] | wp.array2d[wp.float32],
     matrix_mask: wp.array[wp.bool],
+    *,
+    deterministic: wp.DeterministicMode = wp.DeterministicMode.NOT_GUARANTEED,
 ):
     """
     Launch kernel for block-sparse matrix-vector product: y = A * x
@@ -1130,6 +1248,7 @@ def block_sparse_matvec(
             version; or shape (num_matrices, max_of_max_rows) for the 2D version.
         matrix_mask: Per-matrix boolean flag for whether to perform the operation. Blocks of `y`, that
             correspond to matrices for which the mask is `False`, are left unchanged.
+        deterministic: Warp reduction mode for the product's floating-point scatter.
     """
     if len(x.shape) == 1:
         wp.launch(
@@ -1139,7 +1258,7 @@ def block_sparse_matvec(
             device=A.device,
         )
         wp.launch(
-            kernel=_make_block_sparse_matvec_kernel(A.nzb_dtype),
+            kernel=_make_block_sparse_matvec_kernel(A.nzb_dtype.dtype, A.nzb_dtype.shape, deterministic),
             dim=(A.num_matrices, A.max_of_num_nzb),
             inputs=[
                 A.num_nzb,
@@ -1162,7 +1281,7 @@ def block_sparse_matvec(
             device=A.device,
         )
         wp.launch(
-            kernel=_make_block_sparse_matvec_kernel_2d(A.nzb_dtype),
+            kernel=_make_block_sparse_matvec_kernel_2d(A.nzb_dtype.dtype, A.nzb_dtype.shape, deterministic),
             dim=(A.num_matrices, A.max_of_num_nzb),
             inputs=[
                 A.num_nzb,
@@ -1182,6 +1301,8 @@ def block_sparse_transpose_matvec(
     y: wp.array[wp.float32] | wp.array2d[wp.float32],
     x: wp.array[wp.float32] | wp.array2d[wp.float32],
     matrix_mask: wp.array[wp.bool],
+    *,
+    deterministic: wp.DeterministicMode = wp.DeterministicMode.NOT_GUARANTEED,
 ):
     """
     Launch kernel for block-sparse transpose matrix-vector product: x = A^T * y
@@ -1194,6 +1315,7 @@ def block_sparse_transpose_matvec(
             version; or shape (num_matrices, max_of_max_cols) for the 2D version.
         matrix_mask: Per-matrix boolean flag for whether to perform the operation. Blocks of `x`, that
             correspond to matrices for which the mask is `False`, are left unchanged.
+        deterministic: Warp reduction mode for the product's floating-point scatter.
     """
     if len(x.shape) == 1:
         wp.launch(
@@ -1203,7 +1325,7 @@ def block_sparse_transpose_matvec(
             device=A.device,
         )
         wp.launch(
-            kernel=_make_block_sparse_transpose_matvec_kernel(A.nzb_dtype),
+            kernel=_make_block_sparse_transpose_matvec_kernel(A.nzb_dtype.dtype, A.nzb_dtype.shape, deterministic),
             dim=(A.num_matrices, A.max_of_num_nzb),
             inputs=[
                 A.num_nzb,
@@ -1226,7 +1348,7 @@ def block_sparse_transpose_matvec(
             device=A.device,
         )
         wp.launch(
-            kernel=_make_block_sparse_transpose_matvec_kernel_2d(A.nzb_dtype),
+            kernel=_make_block_sparse_transpose_matvec_kernel_2d(A.nzb_dtype.dtype, A.nzb_dtype.shape, deterministic),
             dim=(A.num_matrices, A.max_of_num_nzb),
             inputs=[
                 A.num_nzb,
@@ -1248,6 +1370,8 @@ def block_sparse_gemv(
     alpha: wp.float32,
     beta: wp.float32,
     matrix_mask: wp.array[wp.bool],
+    *,
+    deterministic: wp.DeterministicMode = wp.DeterministicMode.NOT_GUARANTEED,
 ):
     """
     Launch kernel for generalized block-sparse matrix-vector product: y = alpha * (A * x) + beta * y
@@ -1261,6 +1385,7 @@ def block_sparse_gemv(
         alpha: Input scaling for matrix-vector multiplication.
         beta: Input scaling for linear offset.
         matrix_mask: Boolean mask vector; matrices set to `False` are skipped.
+        deterministic: Warp reduction mode for the product's floating-point scatter.
     """
     if len(x.shape) == 1:
         # Compute y <= beta * y
@@ -1273,7 +1398,7 @@ def block_sparse_gemv(
 
         # Compute y += alpha * A @ x
         wp.launch(
-            kernel=_make_block_sparse_gemv_kernel(A.nzb_dtype),
+            kernel=_make_block_sparse_gemv_kernel(A.nzb_dtype.dtype, A.nzb_dtype.shape, deterministic),
             dim=(A.num_matrices, A.max_of_num_nzb),
             inputs=[
                 A.num_nzb,
@@ -1300,7 +1425,7 @@ def block_sparse_gemv(
 
         # Compute y += alpha * A @ x
         wp.launch(
-            kernel=_make_block_sparse_gemv_kernel_2d(A.nzb_dtype),
+            kernel=_make_block_sparse_gemv_kernel_2d(A.nzb_dtype.dtype, A.nzb_dtype.shape, deterministic),
             dim=(A.num_matrices, A.max_of_num_nzb),
             inputs=[
                 A.num_nzb,

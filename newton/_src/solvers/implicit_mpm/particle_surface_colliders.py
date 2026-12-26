@@ -17,7 +17,7 @@ _DEFAULT_COLLIDER_EXTRAPOLATION_DEPTH_SCALE = 4.0
 
 @wp.kernel
 def _mirror_sparse_sdf_into_colliders(
-    node_grid: wp.uint64,
+    node_grid: wp.handle,
     node_ijk: wp.array[wp.vec3i],
     node_world: wp.array[wp.int32],
     env_offsets: wp.array[wp.vec3i],

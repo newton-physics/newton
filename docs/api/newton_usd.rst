@@ -6,8 +6,9 @@ newton.usd
 
 Utilities for working with the Universal Scene Description (USD) format.
 
-This module provides both low-level USD utility helpers and public schema
-resolver types used by :meth:`newton.ModelBuilder.add_usd`.
+This module provides low-level USD utility helpers, the public schema resolver
+types used by :meth:`newton.ModelBuilder.add_usd`, and the rigid-body mass
+resolution that importers share.
 
 .. py:module:: newton.usd
 .. currentmodule:: newton.usd
@@ -18,6 +19,9 @@ resolver types used by :meth:`newton.ModelBuilder.add_usd`.
    :toctree: _generated
    :nosignatures:
 
+   MassAPIValues
+   MassInputBody
+   MassInputCollider
    PrimType
    SchemaResolver
    SchemaResolverMjc
@@ -47,6 +51,7 @@ resolver types used by :meth:`newton.ModelBuilder.add_usd`.
    get_transform
    has_applied_api_schema
    has_attribute
+   resolve_mass_properties
    type_to_warp
    value_to_warp
 

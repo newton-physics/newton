@@ -1,0 +1,1 @@
+Speed up `SensorTactile.update()` about 2x to 2.5x on scenes where few taxels touch, with identical readings: a light pass now writes the taxels that no object overlaps and lists the others, and the pressure-balance search runs only on that list.

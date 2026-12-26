@@ -14,6 +14,7 @@ Success criteria:
 
 Runs:
 - `python -m newton.examples newton_cradle`
+- `python -m newton.examples newton_cradle --solver style3d`
 """
 
 from __future__ import annotations
@@ -38,9 +39,10 @@ SUBSTEPS = {
     "mujoco": 10,
     "featherstone": 20,
     "kamino": 5,
+    "style3d": 4,
 }
-SOLVER_CHOICES = ("xpbd", "vbd", "mujoco", "featherstone", "kamino")
-NATIVE_CONTACT_SOLVERS = {"mujoco", "kamino"}
+SOLVER_CHOICES = ("xpbd", "vbd", "mujoco", "featherstone", "kamino", "style3d")
+NATIVE_CONTACT_SOLVERS = {"mujoco"}
 
 
 class Example:
@@ -154,9 +156,18 @@ class Example:
         elif self.solver_name == "featherstone":
             self.solver = newton.solvers.SolverFeatherstone(self.model, angular_damping=0.0)
         elif self.solver_name == "kamino":
-            solver_config = newton.solvers.SolverKamino.Config.from_model(self.model)
-            solver_config.use_collision_detector = True
-            self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
+            self.solver = newton.solvers.SolverKamino(self.model)
+        elif self.solver_name == "style3d":
+            self.solver = newton.solvers.SolverStyle3D(
+                self.model,
+                dynamics=newton.solvers.SolverStyle3D.Dynamics.ALL,
+                config=newton.solvers.SolverStyle3D.Config(
+                    affine_rigidity_ratio=1e4,
+                    joint_stiffness_ratio=1e4,
+                    linear_iterations=10,
+                    iterations=20,
+                ),
+            )
         else:
             raise ValueError(f"Unknown solver: {self.solver_name}")
         self.state_0 = self.model.state()
@@ -177,7 +188,7 @@ class Example:
             self.graph = None
 
     def simulate(self):
-        for _ in range(self.sim_substeps):
+        for substep in range(self.sim_substeps):
             self.state_0.clear_forces()
             self.viewer.apply_forces(self.state_0)
             if self.solver_name in NATIVE_CONTACT_SOLVERS:
@@ -186,7 +197,12 @@ class Example:
                 self.collision_pipeline.collide(self.state_0, self.contacts)
                 contacts = self.contacts
             self.solver.step(self.state_0, self.state_1, self.control, contacts, self.sim_dt)
-            self.state_0, self.state_1 = self.state_1, self.state_0
+            # With an odd substep count, copy instead of swapping on the last
+            # substep so every CUDA graph replay starts from state_0.
+            if self.sim_substeps % 2 == 1 and substep == self.sim_substeps - 1:
+                self.state_0.assign(self.state_1)
+            else:
+                self.state_0, self.state_1 = self.state_1, self.state_0
 
     def step(self):
         if self.graph:

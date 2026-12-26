@@ -1,0 +1,1 @@
+Speed up `SolverMuJoCo` construction for replicated worlds: the check that each body has a usable inertia now skips massless bodies and reuses world 0's result for bodies whose inertia matches it. No migration is required.

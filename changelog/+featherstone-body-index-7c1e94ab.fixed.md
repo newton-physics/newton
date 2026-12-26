@@ -1,0 +1,1 @@
+Fix `SolverFeatherstone` using the inertia of the wrong bodies when joint and body indices differ, for example when links are created in another order than their joints, or when a mechanism with a loop joint precedes the articulation.

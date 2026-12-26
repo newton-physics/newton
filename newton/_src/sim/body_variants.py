@@ -119,6 +119,8 @@ class _BodyVariants:
     """First of the body's contiguous variant shape rows."""
     initial: int
     """Variant selected in the finalized model."""
+    material_ids: tuple[int, ...] = ()
+    """Map shared shapes' material IDs into this body's registry."""
 
     def shifted(self, shape_offset: int) -> _BodyVariants:
         return replace(self, row_start=self.row_start + shape_offset)
@@ -134,6 +136,8 @@ class _VariantRow:
     """Variant shapes the row can hold."""
     label: str
     """Label of the row."""
+    friction_mode: int
+    """Friction mode of the row, which its colliding candidates share."""
 
 
 def _custom_shape_value(attribute: Any, shape: int) -> Any:
@@ -197,7 +201,14 @@ def _snapshot_variants(
                 tuple(
                     _VariantShape(
                         variant.shape_label[shape],
-                        {name: getattr(variant, name)[shape] for name in shape_attributes},
+                        {
+                            **{name: getattr(variant, name)[shape] for name in shape_attributes},
+                            **(
+                                {"shape_material_id": variant._shape_material_id[shape]}
+                                if variant._shape_material_id is not None
+                                else {}
+                            ),
+                        },
                         tuple(
                             (key, replace(attribute, values=None), value)
                             for key, attribute in variant.custom_attributes.items()
@@ -222,7 +233,8 @@ def _plan_variant_rows(variant_set: _VariantSet, initial: int, body_label: str) 
 
     A row is built from the shape the initial variant places there, or from the first variant that
     places one, until the first selection. A collider row keeps its collision group, so its shapes
-    must agree on one.
+    must agree on one, and every row keeps its friction mode, so its colliding shapes must agree
+    on that.
     """
     rows = []
     role_rows = [0] * len(_VARIANT_ROW_ROLES)
@@ -241,9 +253,22 @@ def _plan_variant_rows(variant_set: _VariantSet, initial: int, body_label: str) 
                 f"Variant shapes held by row '{label}' have different collision groups {sorted(groups)}; "
                 "the i-th colliders of all variants must share a collision group."
             )
+        # Solvers build their friction constraints from the mode, so a selection cannot change it.
+        collides = int(ShapeFlags.COLLIDE_SHAPES | ShapeFlags.COLLIDE_PARTICLES)
+        modes = {
+            int(candidate.values["shape_material_friction_mode"])
+            for candidate in candidates
+            if int(candidate.values["shape_flags"]) & collides
+        }
+        if len(modes) > 1:
+            raise ValueError(
+                f"Variant shapes held by row '{label}' have different friction modes {sorted(modes)}; "
+                "the colliders a row can hold must share a friction mode."
+            )
         initial_shape = variant_set.row_shapes[initial][r]
         seed = variant_set.variants[initial].shapes[initial_shape] if initial_shape >= 0 else candidates[0]
-        rows.append(_VariantRow(seed, candidates, label))
+        friction_mode = modes.pop() if modes else int(seed.values["shape_material_friction_mode"])
+        rows.append(_VariantRow(seed, candidates, label, friction_mode))
     return rows
 
 
@@ -275,6 +300,8 @@ class _VariantShapeRows:
             return
         for name in builder._shape_row_attributes():
             del getattr(builder, name)[self.start :]
+        if builder._shape_material_id is not None:
+            del builder._shape_material_id[self.start :]
         for attribute in builder.custom_attributes.values():
             if attribute.frequency == Model.AttributeFrequency.SHAPE and isinstance(attribute.values, dict):
                 for key in [k for k in attribute.values if k >= self.start]:
@@ -347,7 +374,8 @@ class _VariantShapeRows:
             ):
                 continue
             owner = getattr(m, attribute.namespace, None) if attribute.namespace else m
-            values = getattr(owner, attribute.name, None)
+            # Stored arrays only: a deprecated alias has none to copy.
+            values = vars(owner).get(attribute.name) if owner is not None else None
             if not isinstance(values, wp.array) or values.ndim != 1:
                 continue
             variant_values = {
@@ -421,6 +449,19 @@ class _VariantShapeRows:
         m._body_variant_first = wp.array(body_first, dtype=wp.int32, device=device)
         m._body_variant_rows = wp.array(body_rows, dtype=wp.vec2i, device=device)
         m._body_variant_inertia_start = wp.array(body_inertia_start, dtype=wp.int32, device=device)
+        if m.shape_material_id is not None:
+            material_maps = {}
+            material_ids = []
+            material_starts = []
+            for body in range(builder.body_count):
+                variants = builder._body_variants.get(body)
+                mapping = variants.material_ids if variants is not None else ()
+                if mapping not in material_maps:
+                    material_maps[mapping] = len(material_ids)
+                    material_ids.extend(mapping)
+                material_starts.append(material_maps[mapping])
+            m._body_variant_material_start = wp.array(material_starts, dtype=wp.int32, device=device)
+            m._variant_material_ids = wp.array(material_ids, dtype=wp.int32, device=device)
         m._variant_mass = wp.array(masses, dtype=wp.float32, device=device)
         m._variant_com = wp.array(np.asarray(coms, dtype=np.float32).reshape(-1, 3), dtype=wp.vec3, device=device)
         m._variant_inertia = wp.array(

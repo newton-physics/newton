@@ -1,0 +1,1 @@
+Select equivalent joint angles and quaternion signs in Kamino resets using the requested joint or actuator coordinates, or the current coordinates when preserving body poses. General D6 joints use the angle reference when `rotation_correction` is `"twopi"` or `"continuous"`.

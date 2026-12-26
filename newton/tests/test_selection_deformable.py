@@ -16,7 +16,13 @@ import newton
 from newton.selection import ArticulationView, DeformableCurveView, DeformableSurfaceView, DeformableVolumeView
 from newton.solvers import SolverVBD
 from newton.solvers.experimental.coupled import SolverCoupled
-from newton.tests._deformable_test_utils import _add_curve, _add_surface, _add_test_anchored_cable, _add_volume
+from newton.tests._deformable_test_utils import (
+    _add_curve,
+    _add_point_set,
+    _add_surface,
+    _add_test_anchored_cable,
+    _add_volume,
+)
 from newton.tests._usd_deformable_test_utils import (
     _add_cable_curve,
     _add_cloth_mesh,
@@ -25,7 +31,12 @@ from newton.tests._usd_deformable_test_utils import (
     _bind_deformable_material,
     _deformable_stage,
 )
-from newton.tests.unittest_utils import USD_AVAILABLE, add_function_test, get_cuda_test_devices, get_test_devices
+from newton.tests.unittest_utils import (
+    add_function_test,
+    get_cuda_test_devices,
+    get_test_devices,
+    requires,
+)
 
 _CABLE_PTS = [(0.0, 0.0, 1.0), (0.1, 0.0, 1.0), (0.2, 0.0, 1.0), (0.3, 0.0, 1.0)]
 _MIXED_ASSET = os.path.join(os.path.dirname(__file__), "assets", "deformables_mixed.usda")
@@ -70,7 +81,6 @@ def _add_test_cable(builder, label="cable"):
     builder.add_rod(
         rod=newton.Rod(_CABLE_PTS, radius=0.02),
         label=label,
-        body_frame_origin="com",
     )
 
 
@@ -161,6 +171,7 @@ class TestDeformableFamilyViews(unittest.TestCase):
         _add_test_cable(builder, label="object")
         _add_test_cloth(builder, label="object")
         _add_test_soft_body(builder, label="object")
+        _add_point_set(builder, label="object")
         scene = newton.ModelBuilder()
         scene.replicate(builder, 2)
         model = scene.finalize(device="cpu")
@@ -183,8 +194,9 @@ class TestDeformableFamilyViews(unittest.TestCase):
                 view.ranges(kind)
 
         for view_type, family, ranges in (
-            (newton.selection.DeformableSurfaceView, "surface", [(0, 4), (8, 12)]),
-            (newton.selection.DeformableVolumeView, "volume", [(4, 8), (12, 16)]),
+            (newton.selection.DeformableSurfaceView, "surface", [(0, 4), (12, 16)]),
+            (newton.selection.DeformableVolumeView, "volume", [(4, 8), (16, 20)]),
+            (newton.selection.DeformablePointSetView, "point_set", [(8, 12), (20, 24)]),
         ):
             with self.subTest(family=family):
                 view = view_type(model, "*")
@@ -479,7 +491,6 @@ class TestDeformableBuilderObjects(unittest.TestCase):
             rod=newton.Rod([(0.0, 2.0, 1.0), (0.1, 2.0, 1.0), (0.2, 2.0, 1.0)], radius=0.02),
             label="cable_proto",
             wrap_in_articulation=True,
-            body_frame_origin="com",
         )
 
         scene = newton.ModelBuilder()
@@ -567,7 +578,6 @@ class TestDeformableBuilderObjects(unittest.TestCase):
             rod=newton.Rod(_CABLE_PTS[:3], radius=0.02),
             label="anchored_curve",
             wrap_in_articulation=False,
-            body_frame_origin="com",
         )
         anchor = builder.add_joint_fixed(parent, bodies[0])
         builder.add_articulation([root, *joints, anchor], label="robot_with_cable")
@@ -736,7 +746,6 @@ class TestDeformableAndArticulationViews(unittest.TestCase):
         cable_bodies, _cable_joints = builder.add_rod(
             rod=newton.Rod([(0.0, 2.0, 1.0), (0.1, 2.0, 1.0), (0.2, 2.0, 1.0)], radius=0.02),
             label="cable",
-            body_frame_origin="com",
         )
         _add_test_cloth(builder)
         _add_test_soft_body(builder)
@@ -1720,7 +1729,7 @@ def test_compact_cable_requires_its_generated_root(test, device):
     stage = _deformable_stage()
     _add_cable_curve(stage, "/World/Cable", _CABLE_PTS)
     builder = newton.ModelBuilder()
-    builder.add_rod(rod=newton.Rod(_CABLE_PTS, radius=0.01), label="background", body_frame_origin="com")
+    builder.add_rod(rod=newton.Rod(_CABLE_PTS, radius=0.01), label="background")
     result = builder.add_usd(stage, return_deformable_results=True)
     bodies, rod_joints = result["path_cable_map"]["/World/Cable"]
     test.assertEqual(rod_joints, [4, 5])
@@ -1749,7 +1758,7 @@ def test_compact_cable_requires_its_generated_root(test, device):
             test.assertEqual(cable.ranges("joint"), [(3, 6)])
 
 
-@unittest.skipUnless(USD_AVAILABLE, "Requires usd-core")
+@requires("pxr.Usd")
 class TestUSDDeformableObjects(unittest.TestCase):
     """Prim-path deformable object lookup on the finalized Model across lifecycle transformations."""
 
@@ -1909,7 +1918,6 @@ class TestUSDDeformableObjects(unittest.TestCase):
             rod=newton.Rod(_CABLE_PTS[:3], radius=0.02),
             label="/World/Cable",
             wrap_in_articulation=False,
-            body_frame_origin="com",
         )
         anchor = native.add_joint_ball(
             -1,

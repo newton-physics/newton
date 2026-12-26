@@ -4,6 +4,7 @@
 import os
 import tempfile
 import unittest
+import warnings
 
 import numpy as np
 import warp as wp
@@ -12,7 +13,7 @@ import newton
 from newton import Heightfield
 from newton._src.utils import is_graph_capture_allocation_enabled
 from newton.solvers import SolverMuJoCo
-from newton.tests.unittest_utils import assert_np_equal
+from newton.tests.unittest_utils import MUJOCO_MODULES, assert_np_equal, requires
 
 _cuda_available = wp.is_cuda_available()
 
@@ -223,13 +224,9 @@ class TestHeightfield(unittest.TestCase):
         self.assertAlmostEqual(hfield.min_z, 0.0)  # The base does not shift the surface.
         self.assertAlmostEqual(hfield.max_z, 1.0)  # size_z=1 → max_z=1
 
+    @requires(*MUJOCO_MODULES)
     def test_solver_mujoco_hfield(self):
         """Test converting Newton model with heightfield to MuJoCo."""
-        try:
-            SolverMuJoCo.import_mujoco()
-        except ImportError:
-            self.skipTest("MuJoCo not installed")
-
         builder = newton.ModelBuilder()
 
         nrow, ncol = 5, 5
@@ -248,13 +245,9 @@ class TestHeightfield(unittest.TestCase):
         except Exception as e:
             self.fail(f"Failed to create MuJoCo solver with heightfield: {e}")
 
+    @requires(*MUJOCO_MODULES)
     def test_heightfield_collision(self):
         """Test that a sphere doesn't fall through a heightfield."""
-        try:
-            SolverMuJoCo.import_mujoco()
-        except ImportError:
-            self.skipTest("MuJoCo not installed")
-
         builder = newton.ModelBuilder()
 
         nrow, ncol = 10, 10
@@ -268,22 +261,28 @@ class TestHeightfield(unittest.TestCase):
         builder.add_shape_sphere(body=sphere_body, radius=sphere_radius)
 
         model = builder.finalize()
-        solver = newton.solvers.SolverMuJoCo(model)
+        solver = newton.solvers.SolverMuJoCo(model, use_mujoco_contacts=False)
+        pipeline = newton.CollisionPipeline(model)
+        contacts = pipeline.contacts()
 
         state_in = model.state()
         state_out = model.state()
         control = model.control()
         sim_dt = 1.0 / 240.0
 
+        def step(state_in, state_out):
+            pipeline.collide(state_in, contacts)
+            solver.step(state_in, state_out, control, contacts, sim_dt)
+
         device = model.device
         use_graph = is_graph_capture_allocation_enabled(device)
         if use_graph:
             # warmup (2 steps for full ping-pong cycle)
-            solver.step(state_in, state_out, control, None, sim_dt)
-            solver.step(state_out, state_in, control, None, sim_dt)
+            step(state_in, state_out)
+            step(state_out, state_in)
             with wp.ScopedCapture(device) as capture:
-                solver.step(state_in, state_out, control, None, sim_dt)
-                solver.step(state_out, state_in, control, None, sim_dt)
+                step(state_in, state_out)
+                step(state_out, state_in)
             graph = capture.graph
 
         remaining = 500 - (4 if use_graph else 0)
@@ -291,10 +290,10 @@ class TestHeightfield(unittest.TestCase):
             if use_graph:
                 wp.capture_launch(graph)
             else:
-                solver.step(state_in, state_out, control, None, sim_dt)
+                step(state_in, state_out)
                 state_in, state_out = state_out, state_in
         if use_graph and remaining % 2 == 1:
-            solver.step(state_in, state_out, control, None, sim_dt)
+            step(state_in, state_out)
             state_in, state_out = state_out, state_in
 
         final_z = float(state_in.body_q.numpy()[sphere_body, 2])
@@ -305,6 +304,7 @@ class TestHeightfield(unittest.TestCase):
             f"Sphere fell through heightfield: z={final_z:.4f}",
         )
 
+    @requires(*MUJOCO_MODULES)
     def test_solver_mujoco_hfield_pose_and_size_honor_min_z_and_scale(self):
         """Place the MuJoCo heightfield at the scaled min_z, at compile time and after every geom sync.
 
@@ -313,10 +313,6 @@ class TestHeightfield(unittest.TestCase):
         scale applies to hx, hy, min_z, and max_z. The heightfield is rotated
         so a shift along world z instead would be caught.
         """
-        try:
-            SolverMuJoCo.import_mujoco()
-        except ImportError:
-            self.skipTest("MuJoCo not installed")
         import mujoco
 
         builder = newton.ModelBuilder()
@@ -347,13 +343,9 @@ class TestHeightfield(unittest.TestCase):
         np.testing.assert_allclose(runtime_pos, expected_pos, atol=1e-6)
 
     @unittest.skipUnless(_cuda_available, "graph capture requires CUDA")
+    @requires(*MUJOCO_MODULES)
     def test_solver_mujoco_hfield_shape_update_is_graph_capturable(self):
         """Capture a SHAPE_PROPERTIES notification for a scene with an offset heightfield."""
-        try:
-            SolverMuJoCo.import_mujoco()
-        except ImportError:
-            self.skipTest("MuJoCo not installed")
-
         builder = newton.ModelBuilder()
         elevation = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.float32)
         builder.add_shape_heightfield(
@@ -368,12 +360,9 @@ class TestHeightfield(unittest.TestCase):
             solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
         wp.capture_launch(capture.graph)
 
+    @requires(*MUJOCO_MODULES)
     def test_solver_mujoco_hfield_rescale_after_construction_keeps_compiled_geometry(self):
         """Keep the heightfield offset at its construction-time scale, matching MuJoCo's compiled hfield_size."""
-        try:
-            SolverMuJoCo.import_mujoco()
-        except ImportError:
-            self.skipTest("MuJoCo not installed")
         import mujoco
 
         builder = newton.ModelBuilder()
@@ -400,13 +389,9 @@ class TestHeightfield(unittest.TestCase):
         np.testing.assert_allclose(runtime_pos, compiled_pos, atol=1e-6)
         np.testing.assert_allclose(compiled_pos, [0.0, 0.0, 0.5], atol=1e-6)
 
+    @requires(*MUJOCO_MODULES)
     def test_solver_mujoco_sphere_settles_at_negative_min_z(self):
         """Settle a sphere at the bottom of a bowl whose lowest point is below the heightfield origin."""
-        try:
-            SolverMuJoCo.import_mujoco()
-        except ImportError:
-            self.skipTest("MuJoCo not installed")
-
         builder = newton.ModelBuilder()
         # A bowl from z = -0.3 at its center up to z = 0.3 at its rim.
         n = 21
@@ -419,7 +404,7 @@ class TestHeightfield(unittest.TestCase):
         builder.add_shape_sphere(body=sphere_body, radius=sphere_radius)
         model = builder.finalize()
 
-        solver = SolverMuJoCo(model)
+        solver = SolverMuJoCo(model, use_mujoco_contacts=True)
         state_in, state_out, control = model.state(), model.state(), model.control()
         for _ in range(600):
             solver.step(state_in, state_out, control, None, 1.0 / 240.0)
@@ -430,6 +415,95 @@ class TestHeightfield(unittest.TestCase):
         final_z = float(state_in.body_q.numpy()[sphere_body, 2])
         self.assertGreater(final_z, -0.3 + sphere_radius - 0.01)
         self.assertLess(final_z, -0.3 + sphere_radius + 0.03)
+
+    @staticmethod
+    def _per_world_hfield_model(heightfields, sphere_starts):
+        """Build one world per heightfield, each dropping a sphere of radius 0.05 above a ground plane at z = -1."""
+        builder = newton.ModelBuilder()
+        builder.add_ground_plane(height=-1.0)
+        for heightfield, start in zip(heightfields, sphere_starts, strict=True):
+            world = newton.ModelBuilder()
+            world.add_shape_heightfield(heightfield=heightfield)
+            body = world.add_body(xform=wp.transform(start, wp.quat_identity()))
+            world.add_shape_sphere(body, radius=0.05)
+            builder.add_world(world)
+        # Heightfields in different worlds never collide, but finalize() warns
+        # about any model that holds more than one.
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="Heightfield-vs-heightfield collision is not supported")
+            return builder.finalize()
+
+    @staticmethod
+    def _sphere_heights(model, steps):
+        """Return each body's final height after stepping with native MuJoCo contacts."""
+        solver = SolverMuJoCo(model, use_mujoco_contacts=True)
+        state_in, state_out, control = model.state(), model.state(), model.control()
+        for _ in range(steps):
+            solver.step(state_in, state_out, control, None, 0.002)
+            state_in, state_out = state_out, state_in
+        return state_in.body_q.numpy()[:, 2]
+
+    @requires(*MUJOCO_MODULES)
+    def test_solver_mujoco_hfield_per_world_bounds(self):
+        """Bound each world's heightfield geom by that world's terrain, so the broadphase keeps its contacts."""
+        mujoco, _ = SolverMuJoCo.import_mujoco()
+
+        # Flat terrains 1 m and 4 m wide. A sphere dropped 1.5 m off center misses
+        # world 0's terrain and lands on world 1's.
+        heightfields = [
+            Heightfield(data=np.zeros((5, 5), dtype=np.float32), nrow=5, ncol=5, hx=hx, hy=hx, min_z=0.0, max_z=0.2)
+            for hx in (0.5, 2.0)
+        ]
+        start = (1.5, 0.0, 0.1)
+        model = self._per_world_hfield_model(heightfields, [start, start])
+
+        solver = SolverMuJoCo(model)
+        geom = np.flatnonzero(solver.mj_model.geom_type == mujoco.mjtGeom.mjGEOM_HFIELD)[0]
+        aabb = solver.mjw_model.geom_aabb.numpy()
+        rbound = solver.mjw_model.geom_rbound.numpy()
+        for world, heightfield in enumerate(heightfields):
+            # The bounds MuJoCo compiles for this world's terrain on its own.
+            reference = SolverMuJoCo(self._per_world_hfield_model([heightfield], [start])).mj_model
+            reference_geom = np.flatnonzero(reference.geom_type == mujoco.mjtGeom.mjGEOM_HFIELD)[0]
+            # MuJoCo Warp reads world w's entry from row w % rows of a model field.
+            np.testing.assert_allclose(
+                aabb[world % aabb.shape[0], geom], reference.geom_aabb[reference_geom].reshape(2, 3), rtol=1e-6
+            )
+            np.testing.assert_allclose(
+                rbound[world % rbound.shape[0], geom], reference.geom_rbound[reference_geom], rtol=1e-6
+            )
+
+        heights = self._sphere_heights(model, steps=300)
+        self.assertLess(heights[0], -0.5)
+        self.assertAlmostEqual(float(heights[1]), 0.05, delta=0.01)
+
+    @requires(*MUJOCO_MODULES)
+    def test_solver_mujoco_hfield_identical_worlds_share_asset(self):
+        """Keep one MuJoCo heightfield and a shared ``geom_dataid`` when every world has the same terrain."""
+        elevation = np.random.default_rng(0).random((6, 6)).astype(np.float32)
+        # Equal terrains in distinct objects, as when each world builds its own.
+        heightfields = [Heightfield(data=elevation, nrow=6, ncol=6, hx=1.0, hy=1.0) for _ in range(3)]
+        model = self._per_world_hfield_model(heightfields, [(0.0, 0.0, 1.5)] * 3)
+
+        solver = SolverMuJoCo(model)
+        self.assertEqual(solver.mj_model.nhfield, 1)
+        self.assertEqual(solver.mjw_model.geom_dataid.shape[0], 1)
+
+    @requires(*MUJOCO_MODULES)
+    def test_solver_mujoco_hfield_per_world_after_in_place_edit(self):
+        """Collide each world against its heightfield's current data after an in-place edit keeps its cached hash."""
+        heightfields = [
+            Heightfield(data=np.zeros((5, 5), dtype=np.float32), nrow=5, ncol=5, hx=0.5, hy=0.5, min_z=0.0, max_z=0.3)
+            for _ in range(2)
+        ]
+        starts = [(0.0, 0.0, 0.42)] * 2
+        # finalize() caches each heightfield's hash while both terrains are flat.
+        self._per_world_hfield_model(heightfields, starts)
+        # Raise world 0's center to 0.3 m in place, which keeps the cached hash.
+        heightfields[0].data[1:-1, 1:-1] = 1.0
+        model = self._per_world_hfield_model(heightfields, starts)
+
+        np.testing.assert_allclose(self._sphere_heights(model, steps=400), [0.35, 0.05], atol=0.01)
 
     def test_heightfield_always_static(self):
         """Test that heightfields are always static (zero mass, zero inertia)."""
@@ -670,6 +744,38 @@ class TestHeightfield(unittest.TestCase):
                     self.assertGreater(float(normal[deepest][2]), 0.999)
                     self.assertAlmostEqual(float(point0[deepest][2]), 0.0, places=5)
 
+    def test_heightfield_sunken_sphere_has_no_skirt_contact(self):
+        """Verify a sphere sunk past its radius does not collide with the neighboring cells' extruded walls.
+
+        Once the sphere's center is below the surface it lies inside one cell's prism but beside its
+        neighbors', within a radius of their extruded side walls. Those walls are inside the terrain;
+        a contact on one has a horizontal normal that pushes the sphere sideways instead of up.
+        """
+        radius = 0.034
+        for reduce_contacts in (False, True):
+            for x, y in ((0.0, 0.0), (0.037, 0.012), (0.051, 0.049), (0.013, 0.081)):
+                for depth in (0.04, 0.06, 0.1):
+                    with self.subTest(reduce_contacts=reduce_contacts, x=x, y=y, depth=depth):
+                        builder = newton.ModelBuilder()
+                        self._add_flat_heightfield(builder)
+
+                        body = builder.add_body(xform=wp.transform((x, y, radius - depth), wp.quat_identity()))
+                        builder.add_shape_sphere(body=body, radius=radius)
+
+                        model = builder.finalize()
+                        distance, normal, _point0 = self._get_contact_kinematics(
+                            model, model.state(), reduce_contacts=reduce_contacts
+                        )
+
+                        penetrating = distance < 0.0
+                        self.assertTrue(np.any(penetrating), "no penetrating contact between sphere and heightfield")
+                        self.assertGreater(
+                            float(np.min(normal[penetrating, 2])),
+                            0.999,
+                            f"a penetrating contact is not along the surface normal: {normal[penetrating]}",
+                        )
+                        self.assertAlmostEqual(float(np.min(distance)), -depth, places=3)
+
     def test_heightfield_sloped_penetration_uses_surface(self):
         """Verify penetration follows a sloped heightfield face normal."""
         slope = 0.25
@@ -696,6 +802,302 @@ class TestHeightfield(unittest.TestCase):
         self.assertAlmostEqual(float(distance[deepest]), -depth, places=3)
         self.assertGreater(float(np.dot(normal[deepest], expected_normal)), 0.999)
         self.assertAlmostEqual(float(point0[deepest][2] - slope * point0[deepest][0]), 0.0, places=5)
+
+    def test_heightfield_recovers_buried_sphere(self):
+        """Recover from deep burial along the face normal on planar terrain and vertically in a steep valley."""
+        radius = 0.034
+        grid = np.linspace(-1.0, 1.0, 21, dtype=np.float32)
+        for slope, depth, valley in ((0.0, 1.1, False), (40.0, 0.95, False), (40.0, 1.1, False), (40.0, 0.06, True)):
+            with self.subTest(slope=slope, depth=depth, valley=valley):
+                builder = newton.ModelBuilder()
+                builder.rigid_gap = 0.002
+                heightfield = Heightfield(np.tile(slope * (np.abs(grid) if valley else grid), (21, 1)), 21, 21)
+                builder.add_shape_heightfield(heightfield=heightfield)
+                x = 0.0 if valley or slope == 0.0 else 0.037
+                y = 0.0 if slope == 0.0 else 0.012
+                body = builder.add_body(xform=wp.transform((x, y, slope * x - depth), wp.quat_identity()))
+                builder.add_shape_sphere(body=body, radius=radius)
+                model = builder.finalize()
+                state = model.state()
+                if valley:
+                    # The opposing faces of the valley leave only the vertical way out.
+                    escape = np.array((0.0, 0.0, 1.0))
+                    expected_lift = depth + radius * np.hypot(slope, 1.0)
+                else:
+                    escape = np.array((-slope, 0.0, 1.0)) / np.hypot(slope, 1.0)
+                    expected_lift = depth / np.hypot(slope, 1.0) + radius
+                center = np.array((x, y, slope * x - depth))
+                for reduce_contacts in (False, True):
+                    distance, normal, point0 = self._get_contact_kinematics(
+                        model, state, reduce_contacts=reduce_contacts
+                    )
+                    self.assertGreater(len(distance), 0)
+                    deepest = int(np.argmin(distance))
+                    self.assertAlmostEqual(float(distance[deepest]), -expected_lift, places=3)
+                    np.testing.assert_allclose(normal[deepest], escape, atol=1.0e-5)
+                    # The push acts on the sphere point opposite the escape direction.
+                    np.testing.assert_allclose(point0[deepest], center + (expected_lift - radius) * escape, atol=2.0e-4)
+
+    def test_heightfield_buried_escape_stays_on_grid(self):
+        """Verify a buried sphere leaves along +Z when the face-normal path would carry it off the grid."""
+        radius = 0.05
+        depth = 1.0
+        grid = np.linspace(-1.0, 1.0, 21, dtype=np.float32)
+        face_normal = np.array((-1.0, 0.0, 1.0)) / np.sqrt(2.0)
+        # The face normal points toward -X, so the path from x = -0.9 leaves the grid.
+        for x, escape, expected_lift in (
+            (0.5, face_normal, depth / np.sqrt(2.0) + radius),
+            (-0.9, np.array((0.0, 0.0, 1.0)), depth + radius * np.sqrt(2.0)),
+        ):
+            with self.subTest(x=x):
+                builder = newton.ModelBuilder()
+                builder.add_shape_heightfield(heightfield=Heightfield(np.tile(grid, (21, 1)), 21, 21))
+                body = builder.add_body(xform=wp.transform((x, 0.012, x - depth), wp.quat_identity()))
+                builder.add_shape_sphere(body=body, radius=radius)
+                model = builder.finalize()
+                distance, normal, _point0 = self._get_contact_kinematics(model, model.state(), reduce_contacts=False)
+                self.assertGreater(len(distance), 0)
+                deepest = int(np.argmin(distance))
+                self.assertAlmostEqual(float(distance[deepest]), -expected_lift, places=3)
+                np.testing.assert_allclose(normal[deepest], escape, atol=1.0e-5)
+
+    def test_heightfield_buried_escape_bounds_whole_sweep(self):
+        """Verify a neighboring face whose lift carries the shape off the grid also forces a +Z escape."""
+        # The face under the sphere alone would keep the tilted path on the grid.
+        data = np.tile(np.array((0.2, 0.0, 2.0, 4.0, 6.0), dtype=np.float32), (5, 1))
+        builder = newton.ModelBuilder()
+        builder.add_shape_heightfield(heightfield=Heightfield(data, 5, 5, hx=2.0, hy=1.0))
+        body = builder.add_body(xform=wp.transform((-0.85, 0.25, -1.35), wp.quat_identity()))
+        builder.add_shape_sphere(body=body, radius=0.3)
+        model = builder.finalize()
+        for reduce_contacts in (False, True):
+            with self.subTest(reduce_contacts=reduce_contacts):
+                distance, normal, _point0 = self._get_contact_kinematics(
+                    model, model.state(), reduce_contacts=reduce_contacts
+                )
+                self.assertGreater(len(distance), 0)
+                np.testing.assert_allclose(normal, np.tile((0.0, 0.0, 1.0), (len(normal), 1)), atol=1.0e-6)
+
+    def test_heightfield_recovered_capsule_contact_acts_on_axis(self):
+        """Verify capsule recovery contacts act on the capsule axis."""
+        radius = 0.034
+        half_height = 0.1
+        slope = 40.0
+        x = 0.037
+        grid = np.linspace(-1.0, 1.0, 21, dtype=np.float32)
+        builder = newton.ModelBuilder()
+        builder.add_shape_heightfield(heightfield=Heightfield(np.tile(slope * grid, (21, 1)), 21, 21))
+        body = builder.add_body(xform=wp.transform((x, 0.012, slope * x - 1.1), wp.quat_identity()))
+        builder.add_shape_capsule(body=body, radius=radius, half_height=half_height)
+        model = builder.finalize()
+        for reduce_contacts in (False, True):
+            with self.subTest(reduce_contacts=reduce_contacts):
+                pipeline = newton.CollisionPipeline(model, reduce_contacts=reduce_contacts)
+                contacts = pipeline.contacts()
+                pipeline.collide(model.state(), contacts)
+                count = int(contacts.rigid_contact_count.numpy()[0])
+                self.assertGreater(count, 0)
+                # The capsule axis is its local Z; an anchor off it would spin the capsule.
+                point1 = contacts.rigid_contact_point1.numpy()[:count]
+                np.testing.assert_allclose(point1[:, :2], 0.0, atol=1.0e-5)
+                self.assertTrue(np.all(np.abs(point1[:, 2]) <= half_height + 1.0e-5))
+
+    def test_heightfield_recovers_buried_tilted_box(self):
+        """Recover a thin box buried parallel to a steep slope whose top rises above the surface over its center."""
+        slope = 2.0
+        half_extents = (2.0, 0.1, 0.02)
+        depth = 1.2
+        grid = np.linspace(-2.0, 2.0, 41, dtype=np.float32)
+        # Align the box's long axis with the slope direction (1, 0, slope).
+        rotation = wp.quat_from_axis_angle(wp.vec3(0.0, -1.0, 0.0), float(np.arctan(slope)))
+        face_normal = np.array((-slope, 0.0, 1.0)) / np.hypot(slope, 1.0)
+        expected_lift = depth / np.hypot(slope, 1.0) + half_extents[2]
+        for reduce_contacts in (False, True):
+            with self.subTest(reduce_contacts=reduce_contacts):
+                builder = newton.ModelBuilder()
+                builder.add_shape_heightfield(
+                    heightfield=Heightfield(np.tile(slope * grid, (41, 1)), 41, 41, hx=2.0, hy=2.0)
+                )
+                body = builder.add_body(xform=wp.transform((0.0, 0.0, -depth), rotation))
+                builder.add_shape_box(body=body, hx=half_extents[0], hy=half_extents[1], hz=half_extents[2])
+                model = builder.finalize()
+                distance, normal, _point0 = self._get_contact_kinematics(
+                    model, model.state(), reduce_contacts=reduce_contacts
+                )
+                self.assertGreater(len(distance), 0, "buried box has no contact")
+                self.assertAlmostEqual(float(np.min(distance)), -expected_lift, places=3)
+                np.testing.assert_allclose(normal, np.tile(face_normal, (len(normal), 1)), atol=1.0e-5)
+
+    def test_heightfield_recovered_sphere_contact_acts_through_center(self):
+        """Verify sphere recovery contacts act through the center and stay valid when the sphere rotates."""
+        radius = 0.034
+        slope = 40.0
+        depth = 1.1
+        x, y = 0.037, 0.012
+        grid = np.linspace(-1.0, 1.0, 21, dtype=np.float32)
+        expected_lift = depth / np.hypot(slope, 1.0) + radius
+        for reduce_contacts in (False, True):
+            with self.subTest(reduce_contacts=reduce_contacts):
+                builder = newton.ModelBuilder()
+                builder.rigid_gap = 0.002
+                builder.add_shape_heightfield(heightfield=Heightfield(np.tile(slope * grid, (21, 1)), 21, 21))
+                body = builder.add_body(xform=wp.transform((x, y, slope * x - depth), wp.quat_identity()))
+                builder.add_shape_sphere(body=body, radius=radius)
+                model = builder.finalize()
+                state = model.state()
+
+                pipeline = newton.CollisionPipeline(model, reduce_contacts=reduce_contacts)
+                contacts = pipeline.contacts()
+                distance = wp.empty(contacts.rigid_contact_max, dtype=float, device=model.device)
+                pipeline.collide(state, contacts)
+                newton.eval_rigid_contact_kinematics(model, state, contacts, out_distance=distance)
+                count = int(contacts.rigid_contact_count.numpy()[0])
+                self.assertGreater(count, 0)
+                before = distance.numpy()[:count]
+                deepest = int(np.argmin(before))
+                self.assertAlmostEqual(float(before[deepest]), -expected_lift, places=3)
+                # A push off the line through the center would spin the sphere.
+                point1 = contacts.rigid_contact_point1.numpy()[deepest]
+                np.testing.assert_allclose(point1, 0.0, atol=1.0e-5)
+
+                # Rotating a sphere in place must not change its contact distances.
+                rotated = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.5 * np.pi)
+                state.body_q.assign(
+                    np.array(((x, y, slope * x - depth, *rotated),), dtype=np.float32),
+                )
+                newton.eval_rigid_contact_kinematics(model, state, contacts, out_distance=distance)
+                np.testing.assert_allclose(distance.numpy()[:count], before, atol=1.0e-4)
+
+    def test_heightfield_recovers_sphere_touching_top_edge(self):
+        """Recover a sphere that intersects the real rim and ignore a sphere below it."""
+        builder = newton.ModelBuilder()
+        self._add_flat_heightfield(builder)
+        radius = 0.034
+        body = builder.add_body(xform=wp.transform((1.01, 0.025, -0.01), wp.quat_identity()))
+        builder.add_shape_sphere(body=body, radius=radius)
+        model = builder.finalize()
+        state = model.state()
+        distance, normal, point0 = self._get_contact_kinematics(model, state)
+        self.assertGreater(len(distance), 0)
+        deepest = int(np.argmin(distance))
+        self.assertAlmostEqual(float(distance[deepest]), -0.01 - np.sqrt(radius**2 - 0.01**2), places=3)
+        np.testing.assert_allclose(normal[deepest], (0.0, 0.0, 1.0), atol=1.0e-6)
+        np.testing.assert_allclose(point0[deepest, :2], (1.01, 0.025), atol=1.0e-5)
+
+        state.body_q.assign(np.array(((1.01, 0.025, -0.06, 0.0, 0.0, 0.0, 1.0),), dtype=np.float32))
+        distance, _, _ = self._get_contact_kinematics(model, state)
+        self.assertTrue(np.all(distance >= 0.0))
+
+    def test_heightfield_xpbd_limits_push_out_speed(self):
+        """Lift a buried sphere without launching it in a single step."""
+        self._check_heightfield_push_out_speed(newton.solvers.SolverXPBD)
+
+    def test_heightfield_recovery_refreshes_shape_pairs(self):
+        """Refresh recovery eligibility independently for multiple terrain pairs."""
+        builder = newton.ModelBuilder()
+        bodies = []
+        for x in (-2.0, 2.0):
+            self._add_flat_heightfield(builder, xform=wp.transform((x, 0.0, 0.0), wp.quat_identity()))
+            body = builder.add_body(xform=wp.transform((x, 0.0, -0.2), wp.quat_identity()))
+            builder.add_shape_sphere(body=body, radius=0.05)
+            bodies.append(body)
+        # Both terrains are static, so they never collide, but finalize()
+        # warns about any model that holds more than one heightfield.
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="Heightfield-vs-heightfield collision is not supported")
+            model = builder.finalize()
+        state = model.state()
+        for reduced in (False, True):
+            pipeline = newton.CollisionPipeline(model, reduce_contacts=reduced)
+            contacts = pipeline.contacts()
+            for buried in (0, 1, 0):
+                with self.subTest(reduced=reduced, buried=buried):
+                    poses = state.body_q.numpy()
+                    poses[bodies[buried], 2] = -0.2
+                    poses[bodies[1 - buried], 2] = 0.5
+                    state.body_q.assign(poses)
+                    pipeline.collide(state, contacts)
+                    count = int(contacts.rigid_contact_count.numpy()[0])
+                    self.assertGreater(count, 0)
+                    shapes = contacts.rigid_contact_shape1.numpy()[:count]
+                    np.testing.assert_array_equal(model.shape_body.numpy()[shapes], bodies[buried])
+                    np.testing.assert_allclose(
+                        contacts.rigid_contact_normal.numpy()[:count],
+                        np.tile((0.0, 0.0, 1.0), (count, 1)),
+                        atol=1.0e-6,
+                    )
+
+    def test_heightfield_kamino_limits_push_out_speed(self):
+        """Bound heightfield penetration recovery in every Kamino backend."""
+        for backend in ("scc", "padmm", "lox"):
+            with self.subTest(backend=backend):
+                self._check_heightfield_push_out_speed(
+                    newton.solvers.SolverKamino,
+                    config=newton.solvers.SolverKamino.Config(dynamics_solver=backend),
+                )
+
+    @requires(*MUJOCO_MODULES)
+    def test_heightfield_mujoco_limits_push_out_speed(self):
+        """Bound MuJoCo recovery from Newton heightfield contacts across substeps."""
+        self._check_heightfield_push_out_speed(SolverMuJoCo, use_mujoco_contacts=False)
+
+    @requires(*MUJOCO_MODULES)
+    def test_heightfield_mujoco_reused_contact_restores_stiffness(self):
+        """Limit a reused MuJoCo contact from its material stiffness at the current depth."""
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        self._add_flat_heightfield(builder)
+        radius = 0.034
+        body = builder.add_body(xform=wp.transform((0.037, 0.012, -1.1), wp.quat_identity()))
+        builder.add_shape_sphere(body=body, radius=radius)
+        model = builder.finalize()
+        pipeline = newton.CollisionPipeline(model, reduce_contacts=False)
+        contacts = pipeline.contacts()
+
+        def converted_solref(solver, state):
+            solver.step(state, model.state(), None, contacts, 1.0 / 240.0)
+            count = int(solver.mjw_data.nacon.numpy()[0])
+            self.assertGreater(count, 0)
+            # Copy: on CPU, numpy() aliases the buffer that the next step overwrites.
+            return solver.mjw_data.contact.solref.numpy()[:count].copy()
+
+        deep = model.state()
+        pipeline.collide(deep, contacts)
+        shallow = model.state()
+        poses = shallow.body_q.numpy()
+        poses[body, 2] = radius - 0.005
+        shallow.body_q.assign(poses)
+
+        # Without a new collide() call, the solver reuses the deep contacts.
+        solver = SolverMuJoCo(model, use_mujoco_contacts=False)
+        deep_solref = converted_solref(solver, deep)
+        reused_solref = converted_solref(solver, shallow)
+        # A new solver fully converts the same contacts at the shallow pose.
+        full_solref = converted_solref(SolverMuJoCo(model, use_mujoco_contacts=False), shallow)
+
+        self.assertFalse(np.allclose(deep_solref, full_solref))
+        np.testing.assert_allclose(reused_solref, full_solref, rtol=1.0e-5)
+
+    def _check_heightfield_push_out_speed(self, solver_type, **kwargs):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        self._add_flat_heightfield(builder)
+        depth = 1.1
+        body = builder.add_body(xform=wp.transform((0.037, 0.012, -depth), wp.quat_identity()))
+        builder.add_shape_sphere(body=body, radius=0.034)
+        model = builder.finalize()
+        pipeline = newton.CollisionPipeline(model, reduce_contacts=False)
+        contacts = pipeline.contacts()
+        solver = solver_type(model, **kwargs)
+        state_0, state_1 = model.state(), model.state()
+        dt = 1.0 / 240.0
+
+        pipeline.collide(state_0, contacts)
+        for _ in range(2):
+            start_z = float(state_0.body_q.numpy()[body, 2])
+            solver.step(state_0, state_1, None, contacts, dt)
+            lift = float(state_1.body_q.numpy()[body, 2]) - start_z
+            self.assertGreater(lift, 0.0)
+            self.assertLessEqual(lift / dt, 1.001)
+            state_0, state_1 = state_1, state_0
 
     def test_heightfield_rotated_penetration_uses_surface(self):
         """Verify penetration follows a transformed heightfield surface normal."""

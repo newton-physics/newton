@@ -1,0 +1,1 @@
+Fix `SolverVBD` letting fast thin rigid bodies pass through thin supports when rigid contacts have damping (`kd > 0`): normal damping now acts only on the penetration gained after touching, so the iterations no longer alternate between bouncing clear and free flight.

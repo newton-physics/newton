@@ -10,10 +10,24 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton.solvers import SolverFeatherstone, SolverMuJoCo, SolverSemiImplicit
+from newton.solvers import SolverFeatherstone, SolverMuJoCo, SolverSemiImplicit, SolverSteel
 from newton.solvers.experimental.coupled import ModelView, SolverCoupled
-from newton.tests.unittest_utils import USD_AVAILABLE, add_function_test, get_cuda_test_devices, get_test_devices
+from newton.tests.unittest_utils import (
+    MUJOCO_MODULES,
+    add_function_test,
+    get_cuda_test_devices,
+    get_test_devices,
+    requires,
+)
 from newton.usd import SchemaResolverMjc, SchemaResolverNewton
+
+# Construction arguments of each solver on the CPU.
+CPU_SOLVER_KWARGS = {
+    SolverFeatherstone: {},
+    SolverSemiImplicit: {},
+    SolverMuJoCo: {"use_mujoco_cpu": True},
+    SolverSteel: {},
+}
 
 
 def _slider_builder(*, register=False):
@@ -118,7 +132,7 @@ class TestJointSprings(unittest.TestCase):
             )
         np.testing.assert_allclose(builder.joint_rest_q, [0, 0, 0, 1])
 
-    @unittest.skipUnless(USD_AVAILABLE, "Requires usd-core")
+    @requires("pxr.Usd", "newton_usd_schemas")
     def test_usd_without_solver_registration(self):
         """Read MuJoCo USD spring properties into core fields without solver registration."""
         from pxr import Sdf, Usd, UsdPhysics
@@ -172,8 +186,133 @@ class TestJointSprings(unittest.TestCase):
                     np.testing.assert_allclose(model.joint_limit_lower.numpy()[-1], -np.pi / 6 - offset, atol=1e-6)
                     np.testing.assert_allclose(model.joint_limit_upper.numpy()[-1], np.pi / 6 - offset, atol=1e-6)
 
+    @requires("pxr.Usd", "newton_usd_schemas")
+    def test_usd_subtree_import_uses_stage_scene_angle_units(self):
+        """Resolve MuJoCo angle units from the stage scene when the imported subtree has none.
+
+        Units come from scenes on the composed stage, not from uncomposed referenced prims.
+        """
+        from pxr import Sdf, Usd, UsdPhysics
+
+        def scene(angle):
+            units = f'uniform token mjc:compiler:angle = "{angle}"' if angle is not None else ""
+            return (
+                f'def PhysicsScene "physicsScene" (prepend apiSchemas = ["MjcSceneAPI"]) {{\n'
+                f"{units}\nfloat physics:gravityMagnitude = 3.0\n}}"
+            )
+
+        cases = [
+            (f"{angle}-{register}-{merged}", scene(angle), [], angle, register, merged)
+            for angle in ("degree", "radian", None)
+            for register in (False, True)
+            for merged in ((False, True) if angle == "radian" else (False,))
+        ]
+        cases.append(("no-scene", "", [], "degree", False, False))
+        # Explicitly ignored scenes stay ignored, and scenes below instanceable prims are found.
+        ignored_scene = f'def Xform "Ignored" {{\n{scene("radian")}\n}}'
+        cases.append(("ignored", ignored_scene, ["/Ignored"], "degree", True, False))
+        # An end-anchored pattern can match an ancestor without matching the scene itself.
+        cases.append(("ignored-anchored-ancestor", ignored_scene, ["/Ignored(?:_[^/]+)?$"], "degree", True, False))
+        cases.append(("ignored-scene", ignored_scene, ["/Ignored.*/physicsScene$"], "degree", True, False))
+        ignored_degree = f'def Xform "Ignored" {{\n{scene("degree")}\n}}'
+        later_radian = f'def Xform "Later" {{\n{scene("radian")}\n}}'
+        scenes = f"{ignored_degree}\n{later_radian}"
+        cases.extend(
+            [
+                ("ignored-anchored-next", scenes, ["/Ignored(?:_[^/]+)?$"], "radian", True, False),
+                ("selected-subtree", scene("radian"), [], "degree", True, False),
+                ("ignored-subtree", scene("radian"), ["/World/root/localScene.*"], "radian", True, False),
+                ("full-stage", scene("radian"), [], "radian", True, False),
+                ("full-stage-skips-ignored", scenes, ["/Ignored.*"], "radian", True, False),
+                (
+                    "full-stage-all-ignored",
+                    f"{ignored_scene}\n{later_radian}",
+                    ["/Ignored.*", "/Later.*"],
+                    "degree",
+                    True,
+                    False,
+                ),
+            ]
+        )
+        instanced = f"""class Xform "Prototype" {{\n{scene("radian")}\n}}
+        def Xform "Instance" (\ninstanceable = true\nprepend references = </Prototype>\n) {{\n}}"""
+        cases.append(("instanced", instanced, [], "radian", True, False))
+        instanced_degree = f"""class Xform "Prototype" {{\n{scene("degree")}\n}}
+        def Xform "Instance" (\ninstanceable = true\nprepend references = </Prototype>\n) {{\n}}
+        def Xform "Later" {{\n{scene("radian")}\n}}"""
+        cases.append(("instanced-first", instanced_degree, [], "degree", True, False))
+        for name, scene_layer, ignore_paths, angle, register, merged in cases:
+            ref, springref, rest = (0.4, 0.7, 0.3) if angle == "radian" else (30, 45, np.pi / 12)
+            with self.subTest(case=name):
+                stage = Usd.Stage.CreateInMemory()
+                stage.GetRootLayer().ImportFromString(f"""#usda 1.0
+                {scene_layer}
+                def Xform "World" {{
+                    def Xform "root" (prepend apiSchemas = ["PhysicsArticulationRootAPI"]) {{
+                        def Cube "body" (prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]) {{
+                            float physics:mass = 1
+                            float3 physics:diagonalInertia = (0.01, 0.01, 0.01)
+                            double size = 0.1
+                        }}
+                        def PhysicsRevoluteJoint "hinge" (prepend apiSchemas = ["MjcJointAPI"]) {{
+                            rel physics:body1 = </World/root/body>
+                            token physics:axis = "Z"
+                            float physics:lowerLimit = -30
+                            float physics:upperLimit = 30
+                            float mjc:ref = {ref}
+                            float mjc:springref = {springref}
+                            double mjc:stiffness = 3
+                        }}
+                    }}
+                }}""")
+                if name in ("selected-subtree", "ignored-subtree"):
+                    local_scene = UsdPhysics.Scene.Define(stage, "/World/root/localScene")
+                    local_scene.CreateGravityMagnitudeAttr(5.0)
+                    local_prim = local_scene.GetPrim()
+                    local_prim.AddAppliedSchema("MjcSceneAPI")
+                    local_prim.CreateAttribute("mjc:compiler:angle", Sdf.ValueTypeNames.Token).Set("degree")
+                if merged:
+                    slide = UsdPhysics.PrismaticJoint.Define(stage, "/World/root/slide")
+                    slide.CreateBody1Rel().SetTargets(["/World/root/body"])
+                    slide.CreateAxisAttr().Set("X")
+                    prim = slide.GetPrim()
+                    prim.AddAppliedSchema("MjcJointAPI")
+                    prim.CreateAttribute("mjc:stiffness", Sdf.ValueTypeNames.Double).Set(5)
+                    prim.CreateAttribute("mjc:ref", Sdf.ValueTypeNames.Float).Set(0.1)
+                    prim.CreateAttribute("mjc:springref", Sdf.ValueTypeNames.Float).Set(0.3)
+                builder = newton.ModelBuilder(gravity=(0.0, 0.0, -4.0))
+                if register:
+                    SolverMuJoCo.register_custom_attributes(builder)
+                result = builder.add_usd(
+                    stage,
+                    root_path="/" if name.startswith("full-stage") else "/World/root",
+                    ignore_paths=ignore_paths,
+                    schema_resolvers=[SchemaResolverMjc(), SchemaResolverNewton()],
+                )
+                expected_scene_path = {
+                    "selected-subtree": "/World/root/localScene",
+                    "full-stage": "/physicsScene",
+                    "full-stage-skips-ignored": "/Later/physicsScene",
+                }.get(name)
+                self.assertEqual(result["physics_scene_path"], expected_scene_path)
+                if expected_scene_path is None:
+                    self.assertEqual(result["scene_attributes"], {})
+                    self.assertIsNone(result["physics_dt"])
+                    np.testing.assert_allclose(builder.gravity, (0.0, 0.0, -4.0))
+                else:
+                    self.assertEqual(result["scene_attributes"]["mjc:compiler:angle"], angle)
+                    self.assertIsNotNone(result["physics_dt"])
+                    self.assertAlmostEqual(
+                        float(wp.length(builder.gravity)), 5.0 if name == "selected-subtree" else 3.0, places=5
+                    )
+                model = builder.finalize(device="cpu")
+                np.testing.assert_allclose(model.joint_rest_q.numpy(), [0.2, rest] if merged else [rest], atol=1e-6)
+                offset = ref if angle == "radian" else np.deg2rad(ref)
+                np.testing.assert_allclose(model.joint_limit_lower.numpy()[-1], -np.pi / 6 - offset, atol=1e-6)
+                np.testing.assert_allclose(model.joint_limit_upper.numpy()[-1], np.pi / 6 - offset, atol=1e-6)
+
     def test_legacy_spring_runtime_compatibility(self):
-        """Keep stiffness edits live through the warning alias and reject removed rest-reference access."""
+        """Keep stiffness edits live through the warning alias."""
         model = _slider_builder(register=True).finalize(device="cpu")
         view = ModelView(model, "spring")
         view.joint_stiffness = wp.clone(model.joint_stiffness)
@@ -188,17 +327,45 @@ class TestJointSprings(unittest.TestCase):
                 with self.assertWarns(DeprecationWarning):
                     owner.mujoco.dof_passive_stiffness = [5.0]
                 np.testing.assert_array_equal(owner.joint_stiffness.numpy(), [5.0])
-                with self.assertRaisesRegex(AttributeError, "joint_rest_q.*springref - ref"):
-                    _ = owner.mujoco.dof_springref
-                with self.assertRaisesRegex(AttributeError, "joint_rest_q.*springref - ref"):
-                    owner.mujoco.dof_springref = [0.5]
-                with self.assertRaisesRegex(AttributeError, "joint_rest_q.*springref - ref"):
-                    del owner.mujoco.dof_springref
         view.joint_stiffness.assign([7.0])
         np.testing.assert_array_equal(model.joint_stiffness.numpy(), [5.0])
         self.assertTrue(model._attribute_spec("mujoco:dof_passive_stiffness").deprecated)
         self.assertNotIn("mujoco:dof_passive_stiffness", dict(model._iter_attribute_specs()))
         self.assertIsNone(model._attribute_spec("mujoco:dof_springref"))
+
+    def test_legacy_springref_alias(self):
+        """Alias springref to joint_rest_q only when both share layout and values."""
+        for ball in (False, True):
+            with self.subTest(ball=ball):
+                builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                SolverMuJoCo.register_custom_attributes(builder)
+                body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)), label="arm/link")
+                joint = builder.add_joint_prismatic(-1, body, stiffness=2.0, rest_q=0.3, label="arm/slide")
+                joints = [joint]
+                if ball:
+                    child = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+                    joints.append(builder.add_joint_ball(body, child))
+                builder.add_articulation(joints, label="arm")
+                model = builder.finalize(device="cpu")
+                if ball:
+                    self.assertFalse(hasattr(model.mujoco, "dof_springref"))
+                    continue
+                view = ModelView(model, "spring")
+                for owner in (model, view):
+                    with self.assertWarnsRegex(DeprecationWarning, "joint_rest_q") as warning:
+                        self.assertIs(owner.mujoco.dof_springref, owner.joint_rest_q)
+                    self.assertEqual(warning.filename, __file__)
+                view.joint_rest_q = wp.array([0.25], dtype=wp.float32, device="cpu")
+                with self.assertWarns(DeprecationWarning):
+                    self.assertIs(view.mujoco.dof_springref, view.joint_rest_q)
+                with self.assertWarns(DeprecationWarning):
+                    model.mujoco.dof_springref = [0.5]
+                np.testing.assert_allclose(model.joint_rest_q.numpy(), [0.5])
+                articulations = newton.selection.ArticulationView(model, "arm")
+                with self.assertWarns(DeprecationWarning) as warning:
+                    rest = articulations.get_attribute("mujoco.dof_springref", model)
+                self.assertEqual(warning.filename, __file__)
+                np.testing.assert_allclose(rest.numpy().ravel(), [0.5])
 
     def test_builder_composition_and_coordinate_layout(self):
         """Preserve spring data through fixed-joint collapse and world replication with quaternion joints."""
@@ -211,15 +378,18 @@ class TestJointSprings(unittest.TestCase):
         fixed = builder.add_joint_fixed(ball_body, fixed_body)
         slider_body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
         slider = builder.add_joint_prismatic(fixed_body, slider_body, stiffness=4.0, rest_q=0.6)
-        builder.add_articulation([free, ball, fixed, slider])
+        rod_body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        rod_rest = wp.quat_from_axis_angle(wp.normalize(wp.vec3(1, 2, 3)), 0.4)
+        rod = builder.add_joint_rod(slider_body, rod_body, rest_rotation=rod_rest)
+        builder.add_articulation([free, ball, fixed, slider, rod])
         builder.collapse_fixed_joints()
-        expected_rest = np.array([0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0.6])
+        expected_rest = np.array([0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0.6, 0, 0, 0, *rod_rest])
         combined = newton.ModelBuilder()
         combined.replicate(builder, 2)
         model = combined.finalize(device="cpu")
         self.assertEqual(model.joint_rest_q.shape, model.joint_q.shape)
         np.testing.assert_allclose(model.joint_rest_q.numpy(), np.tile(expected_rest, 2))
-        np.testing.assert_allclose(model.joint_stiffness.numpy(), np.tile([0] * 9 + [4], 2))
+        np.testing.assert_allclose(model.joint_stiffness.numpy(), np.tile([0] * 9 + [4] + [0] * 6, 2))
 
     def test_target_keyword_alias_conflicts(self):
         """Accept deprecated targets and reject contradictory old and new keyword values."""
@@ -270,6 +440,7 @@ class TestJointSprings(unittest.TestCase):
                         model = combined.finalize(device="cpu")
                         np.testing.assert_allclose(model.joint_rest_q.numpy(), [0.0, 0.0], atol=1e-7)
 
+    @requires(*MUJOCO_MODULES)
     def test_imported_core_edits_are_authoritative(self):
         """Allow core edits after registered import and preserve the rest pose when only ref changes."""
         builder = _slider_builder(register=True)
@@ -283,6 +454,7 @@ class TestJointSprings(unittest.TestCase):
         np.testing.assert_allclose(solver.mj_model.qpos_spring, [1.0], atol=1e-6)
         np.testing.assert_allclose(solver.mj_model.jnt_stiffness, [5.0])
 
+    @requires(*MUJOCO_MODULES)
     def test_legacy_authored_values_and_conflicts(self):
         """Convert legacy inputs once, preserve them through replication, and reject core conflicts."""
         for conflict in (None, "stiffness", "rest_q"):
@@ -325,6 +497,7 @@ class TestJointSprings(unittest.TestCase):
                 np.testing.assert_allclose(replicated.joint_stiffness.numpy(), [3, 3])
                 np.testing.assert_allclose(replicated.joint_rest_q.numpy(), [0.5, 0.5], atol=1e-7)
 
+    @requires(*MUJOCO_MODULES)
     def test_legacy_springref_default(self):
         """Default legacy springref to zero without changing core-authored rest coordinates."""
         for joint_type, legacy, rest_q in product(("revolute", "prismatic"), (False, True), (None, 0.0, 0.4)):
@@ -355,7 +528,7 @@ class TestJointSprings(unittest.TestCase):
                     replicated.joint_rest_q.numpy(), np.tile([0, 0, 0, 1, expected_rest], 2), atol=1e-7
                 )
 
-    @unittest.skipUnless(USD_AVAILABLE, "Requires usd-core")
+    @requires("pxr.Usd", "newton_usd_schemas", *MUJOCO_MODULES)
     def test_usd_legacy_springref_default(self):
         """Preserve MuJoCo's omitted springref with default USD schema resolvers."""
         from pxr import Usd
@@ -378,7 +551,6 @@ class TestJointSprings(unittest.TestCase):
         builder = newton.ModelBuilder()
         SolverMuJoCo.register_custom_attributes(builder)
         builder.add_usd(stage)
-        builder.add_articulation([0])
         with warnings.catch_warnings():
             warnings.simplefilter("error", DeprecationWarning)
             model = builder.finalize(device="cpu")
@@ -389,22 +561,31 @@ class TestJointSprings(unittest.TestCase):
 
 
 class TestJointSpringDynamics(unittest.TestCase):
+    def _check_imported_spring_force(self, solver_cls, **kwargs):
+        model = _slider_builder(register=True).finalize(device="cpu")
+        solver = solver_cls(model, **kwargs)
+        state, out = model.state(), model.state()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+        solver.step(state, out, model.control(), None, 0.001)
+        newton.eval_ik(model, out, out.joint_q, out.joint_qd)
+        np.testing.assert_allclose(out.joint_qd.numpy(), [0.0005], rtol=1e-4, atol=1e-7)
+
     def test_imported_spring_force(self):
         """Accelerate an undriven unit-mass slider using its imported spring."""
-        for solver_cls in (SolverFeatherstone, SolverSemiImplicit, SolverMuJoCo):
-            with self.subTest(solver=solver_cls.__name__):
-                model = _slider_builder(register=True).finalize(device="cpu")
-                kwargs = {"use_mujoco_cpu": True} if solver_cls == SolverMuJoCo else {}
-                solver = solver_cls(model, **kwargs)
-                state, out = model.state(), model.state()
-                newton.eval_fk(model, model.joint_q, model.joint_qd, state)
-                solver.step(state, out, model.control(), None, 0.001)
-                newton.eval_ik(model, out, out.joint_q, out.joint_qd)
-                np.testing.assert_allclose(out.joint_qd.numpy(), [0.0005], rtol=1e-4, atol=1e-7)
+        for solver_cls, kwargs in CPU_SOLVER_KWARGS.items():
+            if solver_cls is not SolverMuJoCo:
+                with self.subTest(solver=solver_cls.__name__):
+                    self._check_imported_spring_force(solver_cls, **kwargs)
 
+    @requires(*MUJOCO_MODULES)
+    def test_imported_spring_force_mujoco(self):
+        """Accelerate an undriven unit-mass slider using its imported spring in MuJoCo."""
+        self._check_imported_spring_force(SolverMuJoCo, **CPU_SOLVER_KWARGS[SolverMuJoCo])
+
+    @requires(*MUJOCO_MODULES)
     def test_coupled_spring_updates(self):
         """Apply core rest edits to compacted solvers with core or legacy builder inputs."""
-        for solver_cls, legacy in product((SolverFeatherstone, SolverSemiImplicit, SolverMuJoCo), (False, True)):
+        for solver_cls, legacy in product(CPU_SOLVER_KWARGS, (False, True)):
             with self.subTest(solver=solver_cls.__name__, legacy=legacy):
                 builder = newton.ModelBuilder(gravity=(0, 0, 0))
                 SolverMuJoCo.register_custom_attributes(builder)
@@ -423,9 +604,10 @@ class TestJointSpringDynamics(unittest.TestCase):
                 builder.add_articulation([joint])
                 with self.assertWarns(DeprecationWarning) if legacy else nullcontext():
                     model = builder.finalize(device="cpu")
-                factory = (
-                    (lambda view: SolverMuJoCo(view, use_mujoco_cpu=True)) if solver_cls == SolverMuJoCo else solver_cls
-                )
+
+                def factory(view, solver_cls=solver_cls):
+                    return solver_cls(view, **CPU_SOLVER_KWARGS[solver_cls])
+
                 solver = SolverCoupled(
                     model, entries=[SolverCoupled.Entry(name="slider", solver=factory, bodies=[body], joints=[joint])]
                 )
@@ -443,8 +625,6 @@ class TestJointSpringDynamics(unittest.TestCase):
                     with self.assertWarns(DeprecationWarning):
                         compact_view.mujoco.dof_passive_stiffness = [3.0]
                     np.testing.assert_allclose(model.joint_stiffness.numpy()[-1], 4.0)
-                    with self.assertRaisesRegex(AttributeError, "joint_rest_q"):
-                        compact_view.mujoco.dof_springref = [0.5]
                 rest = model.joint_rest_q.numpy()
                 rest[-1] = 0.5
                 model.joint_rest_q.assign(rest)
@@ -491,9 +671,10 @@ class TestJointSpringDynamics(unittest.TestCase):
                 force = 2 * (2 - q) - 0.5 * 0.1 + (0 if outside else 3 * (0.5 - q))
                 np.testing.assert_allclose(out.joint_qd.numpy(), [0.1 + 0.001 * force], atol=1e-6)
 
+    @requires(*MUJOCO_MODULES)
     def test_d6_springs_after_quaternion_joint(self):
         """Index D6 rest coordinates correctly after a ball joint changes the coordinate offset."""
-        for solver_cls in (SolverFeatherstone, SolverSemiImplicit, SolverMuJoCo):
+        for solver_cls, kwargs in CPU_SOLVER_KWARGS.items():
             with self.subTest(solver=solver_cls.__name__):
                 builder = newton.ModelBuilder(gravity=(0, 0, 0))
                 ball = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)), lock_inertia=True)
@@ -514,7 +695,6 @@ class TestJointSpringDynamics(unittest.TestCase):
                 )
                 builder.add_articulation([joint])
                 model = builder.finalize(device="cpu")
-                kwargs = {"use_mujoco_cpu": True} if solver_cls == SolverMuJoCo else {}
                 solver = solver_cls(model, **kwargs)
                 state, out = model.state(), model.state()
                 newton.eval_fk(model, model.joint_q, model.joint_qd, state)
@@ -536,11 +716,10 @@ class TestJointSpringDynamics(unittest.TestCase):
         np.testing.assert_allclose(model.joint_stiffness.grad.numpy(), [0.00025], atol=1e-7)
         np.testing.assert_allclose(model.joint_rest_q.grad.numpy(), [0.002], atol=1e-7)
 
+    @requires(*MUJOCO_MODULES)
     def test_spring_equilibrium(self):
         """Keep scalar joints at their spring rest coordinates without installing drives."""
-        for solver_cls, joint_type in product(
-            (SolverFeatherstone, SolverSemiImplicit, SolverMuJoCo), ("revolute", "prismatic")
-        ):
+        for solver_cls, joint_type in product(CPU_SOLVER_KWARGS, ("revolute", "prismatic")):
             with self.subTest(solver=solver_cls.__name__, joint_type=joint_type):
                 builder = newton.ModelBuilder(gravity=(0, 0, 0))
                 body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)), lock_inertia=True)
@@ -548,8 +727,7 @@ class TestJointSpringDynamics(unittest.TestCase):
                 builder.add_articulation([joint])
                 builder.joint_q[0] = 0.4
                 model = builder.finalize(device="cpu")
-                kwargs = {"use_mujoco_cpu": True} if solver_cls == SolverMuJoCo else {}
-                solver = solver_cls(model, **kwargs)
+                solver = solver_cls(model, **CPU_SOLVER_KWARGS[solver_cls])
                 state, out = model.state(), model.state()
                 newton.eval_fk(model, model.joint_q, model.joint_qd, state)
                 solver.step(state, out, model.control(), None, 0.001)
@@ -592,9 +770,10 @@ def test_angular_spring_quaternion_sign_and_preload(test, device):
                 np.testing.assert_allclose(out.joint_qd.numpy(), [0.01 * (rest - angle)], atol=1e-6)
 
 
+@requires(*MUJOCO_MODULES)
 def test_cuda_graph_runtime_updates(test, device):
     """Apply core spring updates to already captured solver steps."""
-    for solver_cls in (SolverFeatherstone, SolverSemiImplicit, SolverMuJoCo):
+    for solver_cls in (SolverFeatherstone, SolverSemiImplicit, SolverMuJoCo, SolverSteel):
         with test.subTest(solver=solver_cls.__name__):
             model = _slider_builder(register=True).finalize(device=device)
             kwargs = {"use_mujoco_cpu": False} if solver_cls == SolverMuJoCo else {}

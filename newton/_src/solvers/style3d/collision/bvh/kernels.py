@@ -76,7 +76,7 @@ def compute_edge_aabbs_kernel(
 
 @wp.kernel
 def aabb_vs_aabb_kernel(
-    bvh_id: wp.uint64,
+    bvh_id: wp.handle,
     query_list_rows: int,
     query_radius: float,
     ignore_self_hits: bool,
@@ -103,7 +103,7 @@ def aabb_vs_aabb_kernel(
 
 @wp.kernel
 def aabb_vs_line_kernel(
-    bvh_id: wp.uint64,
+    bvh_id: wp.handle,
     query_list_rows: int,
     ignore_self_hits: bool,
     vertices: wp.array[wp.vec3],
@@ -132,7 +132,7 @@ def aabb_vs_line_kernel(
 
 @wp.kernel
 def triangle_vs_point_kernel(
-    bvh_id: wp.uint64,
+    bvh_id: wp.handle,
     query_list_rows: int,
     query_radius: float,
     max_dist: float,
@@ -173,7 +173,7 @@ def triangle_vs_point_kernel(
 
 @wp.kernel
 def edge_vs_edge_kernel(
-    bvh_id: wp.uint64,
+    bvh_id: wp.handle,
     query_list_rows: int,
     query_radius: float,
     max_dist: float,

@@ -7,8 +7,6 @@ Provides batched torch rotation operations, stacked-index bookkeeping,
 and periodic phase encoding — no external RL-framework dependency.
 """
 
-from __future__ import annotations
-
 # Thirdparty
 import numpy as np
 import torch  # noqa: TID253

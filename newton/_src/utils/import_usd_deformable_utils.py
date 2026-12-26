@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 
     from ..sim.builder import ModelBuilder
     from ..usd._resolution_policy import _PhysicsMaterial
+    from .import_usd_deformable_cable import _CableRodMaterial
 
 # AOUSD SI fallbacks: density [kg/m^3], thickness [m], Young's modulus [Pa],
 # and dimensionless Poisson's ratio.
@@ -42,6 +43,9 @@ _AOUSD_DEFAULT_THICKNESS = 1.0e-3
 _AOUSD_DEFAULT_YOUNGS_MODULUS = 1.0e6
 _AOUSD_DEFAULT_POISSONS_RATIO = 0.3
 _USD_FLOAT_MAX = float(np.finfo(np.float32).max)
+# ModelBuilder's stock default_particle_radius (newton/_src/sim/builder.py). Only a
+# comparison reference to detect a user override; never a fallback value.
+_BUILDER_STOCK_PARTICLE_RADIUS = 0.1
 
 
 def _is_usd_float_representable(value: float) -> bool:
@@ -428,6 +432,23 @@ def _warn_subset_material_bindings(prim, path: str) -> None:
         )
 
 
+def _has_graphics_material_subsets(prim) -> bool:
+    """Whether a non-empty ``UsdGeomSubset`` of ``prim`` carries its own graphics (non-physics) material binding."""
+    from pxr import UsdShade
+
+    physics_bindings = ("material:binding:physics", "material:binding:collection:physics:")
+    return any(
+        subset.GetIndicesAttr().Get()
+        and any(
+            rel.GetName().startswith("material:binding")
+            and not rel.GetName().startswith(physics_bindings)
+            and rel.GetTargets()
+            for rel in subset.GetPrim().GetRelationships()
+        )
+        for subset in UsdShade.MaterialBindingAPI(prim).GetMaterialBindSubsets()
+    )
+
+
 def _enabled_collider_prim(prim) -> bool:
     """Whether a prim carries an enabled ``PhysicsCollisionAPI``.
 
@@ -753,15 +774,6 @@ def _deformable_body_skip_reason(prim: Usd.Prim, read_attr: Callable) -> str | N
     return None
 
 
-def _builder_body_xform(builder: ModelBuilder, body_id: int) -> wp.transform:
-    """Return body ``body_id``'s current world transform from the builder's ``body_q``."""
-    body_q = builder.body_q[body_id]
-    return wp.transform(
-        wp.vec3(float(body_q[0]), float(body_q[1]), float(body_q[2])),
-        wp.quat(float(body_q[3]), float(body_q[4]), float(body_q[5]), float(body_q[6])),
-    )
-
-
 def _resolve_attachment_target(
     ctx: _DeformableImportContext, target_path: str, local_point: wp.vec3
 ) -> tuple[int, wp.vec3] | None:
@@ -783,7 +795,10 @@ def _resolve_attachment_target(
     body = ctx.path_body_map.get(body_path)
     if body is None:
         return None
-    body_point = wp.transform_point(wp.transform_inverse(_builder_body_xform(ctx.builder, body)), world_point)
+    from ..usd import utils as usd  # noqa: PLC0415
+
+    body_xform = ctx.incoming_world_xform * usd.get_transform(ctx.stage.GetPrimAtPath(body_path), local=False)
+    body_point = wp.transform_point(wp.transform_inverse(body_xform), world_point)
     return body, body_point
 
 
@@ -819,37 +834,8 @@ def _resolve_deformable_density(
     return _AOUSD_DEFAULT_DENSITY * linear_unit**3
 
 
-def _set_body_mass(builder: ModelBuilder, b: int, m: float) -> None:
-    """Set body ``b``'s mass and scale its inertia tensor to match (keeps the segment's shape)."""
-    orig = builder.body_mass[b]
-    if orig > 0.0:
-        builder.body_inertia[b] = builder.body_inertia[b] * (m / orig)
-    elif m > 0.0:
-        # No original mass to scale from (e.g. a zero preexisting mass): rebuild the inertia
-        # from the segment's capsule geometry at the new mass. Scaling by m/orig would zero
-        # the tensor and poison its inverse below.
-        from ..geometry.inertia import compute_inertia_capsule  # noqa: PLC0415
-
-        shapes = builder.body_shapes[b]
-        if shapes:
-            radius = float(builder.shape_scale[shapes[0]][0])
-            half_height = float(builder.shape_scale[shapes[0]][1])
-            unit_mass, _, unit_inertia = compute_inertia_capsule(1.0, radius, half_height)
-            if unit_mass > 0.0:
-                builder.body_inertia[b] = unit_inertia * (m / unit_mass)
-    else:
-        builder.body_inertia[b] = wp.mat33(0.0)
-    builder.body_mass[b] = m
-    builder.body_inv_mass[b] = (1.0 / m) if m > 0.0 else 0.0
-    # Guard the inverse on the tensor, not just the mass: a singular inertia (shapeless or
-    # degenerate segment) must not produce a non-finite inverse.
-    invertible = m > 0.0 and abs(float(wp.determinant(builder.body_inertia[b]))) > 0.0
-    builder.body_inv_inertia[b] = wp.inverse(builder.body_inertia[b]) if invertible else wp.mat33(0.0)
-
-
 def _set_cable_body_radius(builder: ModelBuilder, body: int, radius: float) -> None:
-    """Set one cable segment's collision radius and rebuild its capsule inertia."""
-    from ..geometry.inertia import compute_inertia_capsule  # noqa: PLC0415
+    """Set one cable segment's collision radius and rebuild its cylinder inertia."""
     from ..geometry.utils import compute_shape_radius  # noqa: PLC0415
 
     shapes = builder.body_shapes[body]
@@ -861,14 +847,7 @@ def _set_cable_body_radius(builder: ModelBuilder, body: int, radius: float) -> N
     builder.shape_collision_radius[shape] = compute_shape_radius(
         builder.shape_type[shape], builder.shape_scale[shape], builder.shape_source[shape]
     )
-    mass = float(builder.body_mass[body])
-    unit_mass, _, unit_inertia = compute_inertia_capsule(1.0, radius, half_height)
-    if mass > 0.0 and unit_mass > 0.0:
-        builder.body_inertia[body] = unit_inertia * (mass / unit_mass)
-        builder.body_inv_inertia[body] = wp.inverse(builder.body_inertia[body])
-    else:
-        builder.body_inertia[body] = wp.mat33(0.0)
-        builder.body_inv_inertia[body] = wp.mat33(0.0)
+    builder._set_rod_segment_mass(body, float(builder.body_mass[body]))
 
 
 def _element_masses_from_points_ragged(
@@ -1169,7 +1148,7 @@ def _apply_cable_masses(
 
     for bodies, masses in resolved_runs:
         for body, mass in zip(bodies, masses, strict=True):
-            _set_body_mass(builder, body, mass)
+            builder._set_rod_segment_mass(body, mass)
     return authored
 
 
@@ -1513,3 +1492,4 @@ class _DeformableImportContext:
     cable_visual_sim_paths: set[str] = field(default_factory=set)
     cable_visual_bind_points: dict[str, np.ndarray | None] = field(default_factory=dict)
     path_deformable_visual_map: dict[str, int] = field(default_factory=dict)
+    rod_materials: dict[str, _CableRodMaterial] = field(default_factory=dict)

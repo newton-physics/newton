@@ -10,7 +10,7 @@ import warnings
 import weakref
 from fnmatch import fnmatch
 from types import NoneType
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import numpy as np
 import warp as wp
@@ -223,6 +223,15 @@ for _dtype in [float, wp.transform, wp.spatial_vector]:
 # Actuator scatter/gather kernels
 
 
+def _check_actuator_parameter_shape(actuator: Any, component: Any, name: str, values: Any) -> None:
+    """Raise ValueError unless *values* is a 1-D array with one entry per actuator."""
+    if values.ndim != 1 or values.shape[0] != actuator.num_actuators:
+        raise ValueError(
+            f"{type(component).__name__}.{name} has shape {values.shape}; only parameters with one entry per "
+            f"actuator ({actuator.num_actuators},) are supported"
+        )
+
+
 @wp.kernel
 def _build_actuator_dof_lookup_kernel(actuator_dofs: wp.array[wp.uint32], lookup: wp.array[int]):
     """Scatter ``lookup[actuator_dofs[i]] = i``, skipping DOFs beyond the lookup range.
@@ -426,7 +435,7 @@ class FrequencyLayout:
 
     A regular layout addresses row ``offset + world * stride_between_worlds + articulation *
     stride_within_worlds + index`` for each selected ``index``. When the articulations' start rows
-    are not regularly spaced across worlds, ``model_starts`` gives the absolute start row of each
+    are not regularly spaced within or between worlds, ``model_starts`` gives the absolute start row of each
     ``(world, articulation)`` instead, and attributes are gathered and scattered through
     :meth:`get_model_indices`. When the selected values are not at the same offsets in every
     articulation, ``model_indices`` gives the absolute row of each selected value of each
@@ -725,9 +734,9 @@ def _check_layout(
     """Check one frequency of every selected articulation against the first one.
 
     Each articulation (slot) must select the same number of values, with the same offsets from its
-    origin and the same owning joint or link, and origins must be uniformly strided within worlds.
-    Origins that are not uniformly strided between worlds yield a layout with explicit model indices,
-    or, with ``homogeneous``, make the frequency unavailable.
+    origin and the same owning joint or link. Origins that are not uniformly strided, within or between
+    worlds, yield a layout with explicit model indices, or, with ``homogeneous``, make the frequency
+    unavailable.
 
     With ``explicit_values``, matching counts and owners suffice: when the offsets differ between
     articulations or the origins are irregular within worlds, the layout records the absolute row
@@ -775,8 +784,8 @@ def _check_layout(
                     reasons.append("selected rows differ between worlds")
                     failed |= np.repeat(irregular_worlds, count_per_world)
         elif misplaced.any():
-            if regular_within and not homogeneous:
-                # only the world origins are irregular (e.g. worlds holding different articulations):
+            if not homogeneous:
+                # irregular origins (e.g. other articulations between or among the selected ones):
                 # address every articulation's rows through explicit model indices
                 model_starts = grid
             else:
@@ -927,13 +936,6 @@ def _validate_layouts(
     return results
 
 
-def get_world_offset(world_ids):
-    for i in range(len(world_ids)):
-        if world_ids[i] > -1:
-            return i
-    return None
-
-
 def is_contiguous_slice(indices):
     n = len(indices)
     if n > 1:
@@ -988,9 +990,9 @@ class ArticulationView:
     articulations, in model order, so worlds holding other articulations are skipped
     (``is_sparse``). ``world_ids`` maps each view world to its model world, and
     masks and returned arrays use the view's world axis. When the selected articulations'
-    rows are not regularly spaced between worlds, for example when worlds hold different
-    articulations, the affected attributes are addressed through explicit absolute model
-    indices (``uses_explicit_model_indices``).
+    rows are not regularly spaced within or between worlds, for example when other
+    articulations sit between them, the affected attributes are addressed through explicit
+    absolute model indices (``uses_explicit_model_indices``).
 
     Getters may return a copy instead of a view of the source array, for example when a joint or link filter leaves
     gaps in the selection or rows are addressed through explicit model indices. Write changes back with the matching
@@ -1193,8 +1195,9 @@ class ArticulationView:
             arti_shape_ids.extend(model.body_shapes[link_id])
 
         # use shape order as they appear in the model
-        arti_shape_ids = sorted(arti_shape_ids)
-        for shape_id in arti_shape_ids:
+        shape_id_to_index = {}
+        for shape_idx, shape_id in enumerate(sorted(arti_shape_ids)):
+            shape_id_to_index[shape_id] = shape_idx
             arti_shape_labels.append(model.shape_label[shape_id])
             arti_shape_names.append(get_name_from_label(model.shape_label[shape_id]))
 
@@ -1308,7 +1311,7 @@ class ArticulationView:
             self.link_labels.append(arti_link_labels[arti_link_idx])
             shape_ids = model.body_shapes[body_id]
             for shape_id in shape_ids:
-                arti_shape_idx = arti_shape_ids.index(shape_id)
+                arti_shape_idx = shape_id_to_index[shape_id]
                 selected_shape_indices.append(arti_shape_idx)
                 shape_link_idx[arti_shape_idx] = link_idx
             self.link_shapes.append([])
@@ -1409,20 +1412,22 @@ class ArticulationView:
         # articulation ownership on the model.
         self.custom_frequency_counts: dict[str, int | None] = {}
         self.custom_frequency_labels: dict[str, list[str] | None] = {}
+        slot_ids = np.asarray(articulation_ids).ravel()
         for frequency, owner_array in model.custom_frequency_articulation.items():
+            # each selected articulation's rows, in row order: one sort over all rows instead of a loop
             owners = owner_array.numpy()
-            rows_by_articulation: dict[int, list[int]] = {}
-            for row, owner in enumerate(owners):
-                if owner >= 0:
-                    rows_by_articulation.setdefault(int(owner), []).append(row)
-
-            articulation_rows = [
-                [rows_by_articulation.get(articulation_id, []) for articulation_id in world_articulations]
-                for world_articulations in articulation_ids
-            ]
-            row_counts = [[len(rows) for rows in world_rows] for world_rows in articulation_rows]
-            flat_row_counts = [count for world_counts in row_counts for count in world_counts]
-            if not all_equal(flat_row_counts):
+            owned = np.flatnonzero(owners >= 0)
+            if owned.size == 0:
+                self.custom_frequency_counts[frequency] = 0
+                self.custom_frequency_labels[frequency] = []
+                continue
+            grouped = owned[np.argsort(owners[owned], kind="stable")]
+            owner_ids, group_starts, group_counts = np.unique(owners[grouped], return_index=True, return_counts=True)
+            group = np.searchsorted(owner_ids, slot_ids).clip(max=max(len(owner_ids) - 1, 0))
+            found = owner_ids[group] == slot_ids if len(owner_ids) else np.zeros(len(slot_ids), dtype=bool)
+            slot_counts = np.where(found, group_counts[group] if len(owner_ids) else 0, 0)
+            if not np.all(slot_counts == slot_counts[0]):
+                row_counts = slot_counts.reshape(world_count, count_per_world).tolist()
                 reason = f"Articulations have different row counts for custom frequency '{frequency}': {row_counts}"
                 if homogeneous:
                     raise ValueError(reason)
@@ -1431,36 +1436,40 @@ class ArticulationView:
                 self.custom_frequency_labels[frequency] = None
                 continue
 
-            value_count = flat_row_counts[0]
+            value_count = int(slot_counts[0])
             self.custom_frequency_counts[frequency] = value_count
             self.custom_frequency_labels[frequency] = []
             if value_count == 0:
                 continue
 
-            template_rows = articulation_rows[0][0]
-            offset = template_rows[0]
-            selected_indices = [row - offset for row in template_rows]
+            rows = grouped[group_starts[group][:, None] + np.arange(value_count)]
+            template_rows = rows[0]
+            offset = int(template_rows[0])
+            selected_indices = (template_rows - offset).tolist()
             # The addressable extent includes gaps between selected rows.
-            value_extent = template_rows[-1] - offset + 1
-            starts = [[rows[0] for rows in world_rows] for world_rows in articulation_rows]
+            value_extent = int(template_rows[-1]) - offset + 1
+            starts = rows[:, 0].reshape(world_count, count_per_world)
             reason = None
             model_starts = None
 
             if count_per_world > 1:
-                inner_strides = [
-                    starts[world][articulation] - starts[world][articulation - 1]
-                    for world in range(world_count)
-                    for articulation in range(1, count_per_world)
-                ]
-                if not all_equal(inner_strides):
-                    reason = f"Non-uniform strides within worlds for custom frequency '{frequency}' are not supported"
-                inner_stride = inner_strides[0]
+                inner_strides = np.diff(starts, axis=1)
+                if np.any(inner_strides != inner_strides[0, 0]):
+                    if homogeneous:
+                        reason = (
+                            f"Custom frequency '{frequency}' has non-uniform strides within worlds, "
+                            "which requires `homogeneous=False`"
+                        )
+                    else:
+                        # irregular articulation origins are addressed through explicit model indices
+                        model_starts = starts.tolist()
+                inner_stride = int(inner_strides[0, 0])
             else:
                 inner_stride = value_extent
 
             if world_count > 1:
-                outer_strides = [starts[world][0] - starts[world - 1][0] for world in range(1, world_count)]
-                if not all_equal(outer_strides):
+                outer_strides = np.diff(starts[:, 0])
+                if np.any(outer_strides != outer_strides[0]):
                     if homogeneous:
                         reason = (
                             f"Custom frequency '{frequency}' has non-uniform strides between worlds, "
@@ -1468,18 +1477,13 @@ class ArticulationView:
                         )
                     else:
                         # irregular world origins are addressed through explicit model indices
-                        model_starts = starts
-                outer_stride = outer_strides[0]
+                        model_starts = starts.tolist()
+                outer_stride = int(outer_strides[0])
             else:
                 outer_stride = inner_stride * count_per_world
 
-            for world in range(world_count):
-                for articulation in range(count_per_world):
-                    relative_rows = [
-                        row - starts[world][articulation] for row in articulation_rows[world][articulation]
-                    ]
-                    if relative_rows != selected_indices:
-                        reason = f"Custom frequency '{frequency}' has inconsistent row ordering between articulations"
+            if np.any(rows - rows[:, :1] != rows[0] - offset):
+                reason = f"Custom frequency '{frequency}' has inconsistent row ordering between articulations"
 
             if reason is None:
                 self.frequency_layouts[frequency] = FrequencyLayout(
@@ -2483,7 +2487,7 @@ class ArticulationView:
         during CUDA graph capture when the device's memory pool is enabled.
 
         Note:
-            Assumes one DOF per actuator.
+            Maps each actuator to the DOF of its first joint.
 
         Returns array of shape (world_count * dofs_per_world,) where each element is:
         - actuator parameter index if that DOF is actuated
@@ -2513,11 +2517,11 @@ class ArticulationView:
         lookup = wp.full(
             dof_layout.max_model_index(self.world_count, self.count_per_world) + 1, -1, dtype=int, device=device
         )
-        if actuator.indices.shape[0] > 0:
+        if actuator.num_actuators > 0:
             wp.launch(
                 _build_actuator_dof_lookup_kernel,
-                dim=actuator.indices.shape[0],
-                inputs=[actuator.indices],
+                dim=actuator.num_actuators,
+                inputs=[actuator._indices[0]],
                 outputs=[lookup],
                 device=device,
             )
@@ -2555,9 +2559,12 @@ class ArticulationView:
         """Read an actuator-component parameter for every DOF in this view.
 
         The returned array covers all DOFs selected by the view (one column
-        per DOF, one row per world).  DOFs that are not driven by
-        *actuator* are left at zero; driven DOFs contain the
-        corresponding value gathered from ``component.<name>``.
+        per DOF, one row per world).  Each actuator maps to the first DOF of
+        its joints, which contains the corresponding value gathered from
+        ``component.<name>``; all other
+        DOFs, including further joints of an actuator with a transmission,
+        are left at zero.  If several actuators of *actuator* share that
+        first DOF, the one with the highest index wins.
 
         The first eager :meth:`get_actuator_parameter` or :meth:`set_actuator_parameter` call for
         an actuator builds the view's DOF mapping for it with device kernels and caches it. A call
@@ -2570,9 +2577,10 @@ class ArticulationView:
             actuator: Actuator instance whose DOF indices determine which
                 view DOFs are considered actuated.
             component: The component that owns the parameter — a
-                :class:`~newton.actuators.DriveBase`,
-                :class:`~newton.actuators.ClampingBase`, or
-                :class:`~newton.actuators.Delay` instance.
+                :class:`~newton.actuators.ActuatorControlBase`,
+                :class:`~newton.actuators.ClampingBase`,
+                :class:`~newton.actuators.MotorDC`, or
+                :class:`~newton.actuators.CommandInterfaceDelay` instance.
             name: Attribute name on *component* (e.g. ``"kp"``, ``"max_effort"``,
                 ``"delay_steps"``).
 
@@ -2580,12 +2588,18 @@ class ArticulationView:
             Parameter values shaped ``(world_count, dofs_per_world)`` where
             ``dofs_per_world`` is the total number of DOFs in the view (not
             just the actuated subset).
+
+        Raises:
+            ValueError: The parameter does not hold one entry per actuator,
+                e.g. the per-joint ``gear`` of a
+                :class:`~newton.actuators.TransmissionFixed`.
         """
         mapping = self._get_actuator_dof_mapping(actuator)
         if len(mapping) == 0:
             return wp.empty((self.world_count, 0), dtype=float, device=self.device)
 
         src = getattr(component, name)
+        _check_actuator_parameter_shape(actuator, component, name, src)
         dofs_per_world = len(mapping) // self.world_count
 
         dst = wp.zeros(len(mapping), dtype=src.dtype, device=self.device)
@@ -2611,6 +2625,9 @@ class ArticulationView:
         *values* must cover all DOFs in the view (one column per DOF, one row
         per world).  Only entries whose DOFs are actually driven by *actuator*
         are written back to ``component.<name>``; the rest are ignored.
+        As in :meth:`get_actuator_parameter`, each actuator maps to the first
+        DOF of its joints, and the actuator with the
+        highest index wins if several share it.
 
         The first eager :meth:`get_actuator_parameter` or :meth:`set_actuator_parameter` call for
         an actuator builds the view's DOF mapping for it with device kernels and caches it. A call
@@ -2622,14 +2639,20 @@ class ArticulationView:
             actuator: Actuator instance whose DOF indices determine which
                 view DOFs are considered actuated.
             component: The component that owns the parameter — a
-                :class:`~newton.actuators.DriveBase`,
-                :class:`~newton.actuators.ClampingBase`, or
-                :class:`~newton.actuators.Delay` instance.
+                :class:`~newton.actuators.ActuatorControlBase`,
+                :class:`~newton.actuators.ClampingBase`,
+                :class:`~newton.actuators.MotorDC`, or
+                :class:`~newton.actuators.CommandInterfaceDelay` instance.
             name: Attribute name on *component* (e.g. ``"kp"``, ``"max_effort"``,
                 ``"delay_steps"``).
             values: New parameter values shaped ``(world_count, dofs_per_world)``
                 where ``dofs_per_world`` is the total number of DOFs in the view.
             mask: Per-world mask ``(world_count,)``. Only masked worlds are updated.
+
+        Raises:
+            ValueError: The parameter does not hold one entry per actuator,
+                e.g. the per-joint ``gear`` of a
+                :class:`~newton.actuators.TransmissionFixed`.
         """
         mask = self._resolve_world_mask(mask)
         mapping = self._get_actuator_dof_mapping(actuator)
@@ -2637,6 +2660,7 @@ class ArticulationView:
             return
 
         dst = getattr(component, name)
+        _check_actuator_parameter_shape(actuator, component, name, dst)
         dofs_per_world = len(mapping) // self.world_count
         expected_shape = (self.world_count, dofs_per_world, *dst.shape[1:])
 
@@ -2725,16 +2749,25 @@ _scatter_object_spatial_kernel = wp.overload(
 
 
 class _DeformableViewBase:
-    """Share family-filtered selection, element ranges, and state-array access."""
+    """Share family-filtered selection, element ranges, and state-array access.
+
+    Subclasses name their geometric family and the element ranges it records.
+    State accessors come from the particle and body state mixins.
+    """
+
+    _family: ClassVar[Literal["curve", "surface", "volume", "point_set"]]
+    """Geometric family whose ``Model`` labels, worlds, and ranges this view selects."""
+    _range_attributes: ClassVar[tuple[tuple[str, str], ...]]
+    """Pairs of element kind and the infix of its ``Model.<family>_<infix>_start/end`` range arrays."""
 
     def __init__(
         self,
         model: Model,
         pattern: str | list[str] | re.Pattern[str] | list[int],
         *,
-        family: Literal["curve", "surface", "volume"],
         verbose: bool | None = None,
     ) -> None:
+        family = self._family
         self.model = model
         self.device = model.device
 
@@ -2817,13 +2850,8 @@ class _DeformableViewBase:
         self._required_lengths: dict[str, int] = {}
         # Key by the container, not the array: cached array views retain their backing arrays.
         self._attribute_arrays = weakref.WeakKeyDictionary()
-        range_attributes = {
-            "curve": {"body": "body", "joint": "joint"},
-            "surface": {"particle": "particle", "triangle": "tri", "edge": "edge"},
-            "volume": {"particle": "particle", "tetrahedron": "tet"},
-        }[family]
-        self._kinds = tuple(range_attributes)
-        for kind, attribute in range_attributes.items():
+        self._kinds = tuple(kind for kind, _attribute in self._range_attributes)
+        for kind, attribute in self._range_attributes:
             starts = getattr(model, f"{family}_{attribute}_start").numpy()
             ends = getattr(model, f"{family}_{attribute}_end").numpy()
             kind_ranges = [(int(starts[i]), int(ends[i])) for i in flat_ids]
@@ -2875,8 +2903,9 @@ class _DeformableViewBase:
         """Elements of ``kind`` per selected deformable object, or ``None`` when counts differ.
 
         Current rods record ``body``/``joint`` ranges, triangle surfaces record
-        ``particle``/``triangle``/``edge`` ranges, and tetrahedral volumes record
-        ``particle``/``tetrahedron`` ranges. Batched reads and writes require a
+        ``particle``/``triangle``/``edge`` ranges, tetrahedral volumes record
+        ``particle``/``tetrahedron`` ranges, and point sets record ``particle``
+        ranges. Batched reads and writes require a
         common count; :meth:`ranges` remains available when counts differ.
         ``particle_count`` and ``body_count`` are convenience properties for
         this query on their corresponding state element kinds.
@@ -3195,8 +3224,12 @@ class _DeformableViewBase:
         )
 
 
-class _DeformableParticleView(_DeformableViewBase):
-    """Share particle state and property access without prescribing a geometric family."""
+class _ParticleStateMixin:
+    """Read and write particle state for deformable views whose family records particle ranges.
+
+    Combine with :class:`_DeformableViewBase`, which provides the selection and
+    the gather/scatter helpers used here.
+    """
 
     @property
     def particle_count(self) -> int | None:
@@ -3340,8 +3373,12 @@ class _DeformableParticleView(_DeformableViewBase):
         self._scatter("particle", values, _scatter_object_vec3_kernel, target.particle_qd, wp.vec3, mask)
 
 
-class _DeformableBodyView(_DeformableViewBase):
-    """Read and write body state for selected deformable objects."""
+class _BodyStateMixin:
+    """Read and write body state for deformable views whose family records body ranges.
+
+    Combine with :class:`_DeformableViewBase`, which provides the selection and
+    the gather/scatter helpers used here.
+    """
 
     @property
     def body_count(self) -> int | None:
@@ -3451,7 +3488,7 @@ class _DeformableBodyView(_DeformableViewBase):
         self._scatter("body", values, _scatter_object_spatial_kernel, target.body_qd, wp.spatial_vector, mask)
 
 
-class DeformableCurveView(_DeformableBodyView):
+class DeformableCurveView(_BodyStateMixin, _DeformableViewBase):
     """Select curves by label and read or update their segment body state.
 
     .. experimental::
@@ -3460,7 +3497,7 @@ class DeformableCurveView(_DeformableBodyView):
 
     Currently supports rod-backed curves with body and joint ranges. The family
     describes geometry, not a solver: particle-based curves are not supported yet.
-    Matching surfaces and volumes are excluded from the selection.
+    Matching surfaces, volumes, and point sets are excluded from the selection.
 
     After fixed-joint collapse, the view describes the curve's surviving segment
     bodies and joints. Curves with no remaining bodies are omitted. Use
@@ -3478,17 +3515,11 @@ class DeformableCurveView(_DeformableBodyView):
             logging level.
     """
 
-    def __init__(
-        self,
-        model: Model,
-        pattern: str | list[str] | re.Pattern[str] | list[int],
-        *,
-        verbose: bool | None = None,
-    ) -> None:
-        super().__init__(model, pattern, family="curve", verbose=verbose)
+    _family = "curve"
+    _range_attributes = (("body", "body"), ("joint", "joint"))
 
 
-class DeformableSurfaceView(_DeformableParticleView):
+class DeformableSurfaceView(_ParticleStateMixin, _DeformableViewBase):
     """Select surfaces by label and read or update their particle state.
 
     .. experimental::
@@ -3497,8 +3528,8 @@ class DeformableSurfaceView(_DeformableParticleView):
 
     Currently supports triangle surfaces with particle, triangle, and edge ranges.
     Particle getters also read inverse masses and flags from the Model.
-    The family describes geometry, not a solver. Matching curves and volumes are
-    excluded from the selection.
+    The family describes geometry, not a solver. Matching curves, volumes, and
+    point sets are excluded from the selection.
 
     See :ref:`deformable-selection` for world layout, getter-result lifetime,
     masked writes, and CUDA graph capture.
@@ -3511,17 +3542,11 @@ class DeformableSurfaceView(_DeformableParticleView):
             logging level.
     """
 
-    def __init__(
-        self,
-        model: Model,
-        pattern: str | list[str] | re.Pattern[str] | list[int],
-        *,
-        verbose: bool | None = None,
-    ) -> None:
-        super().__init__(model, pattern, family="surface", verbose=verbose)
+    _family = "surface"
+    _range_attributes = (("particle", "particle"), ("triangle", "tri"), ("edge", "edge"))
 
 
-class DeformableVolumeView(_DeformableParticleView):
+class DeformableVolumeView(_ParticleStateMixin, _DeformableViewBase):
     """Select volumes by label and read or update their particle state.
 
     .. experimental::
@@ -3530,8 +3555,9 @@ class DeformableVolumeView(_DeformableParticleView):
 
     Currently supports tetrahedral volumes with particle and tetrahedron ranges.
     Particle getters also read inverse masses and flags from the Model.
-    The family describes geometry, not a solver: solver-owned MPM data is not
-    supported. Matching curves and surfaces are excluded from the selection.
+    The family describes geometry, not a solver. Particle-only objects such as
+    MPM materials are point sets; use :class:`DeformablePointSetView` for them.
+    Matching curves, surfaces, and point sets are excluded from the selection.
 
     See :ref:`deformable-selection` for world layout, getter-result lifetime,
     masked writes, and CUDA graph capture.
@@ -3544,11 +3570,37 @@ class DeformableVolumeView(_DeformableParticleView):
             logging level.
     """
 
-    def __init__(
-        self,
-        model: Model,
-        pattern: str | list[str] | re.Pattern[str] | list[int],
-        *,
-        verbose: bool | None = None,
-    ) -> None:
-        super().__init__(model, pattern, family="volume", verbose=verbose)
+    _family = "volume"
+    _range_attributes = (("particle", "particle"), ("tetrahedron", "tet"))
+
+
+class DeformablePointSetView(_ParticleStateMixin, _DeformableViewBase):
+    """Select point sets by label and read or update their particle state.
+
+    .. experimental::
+
+       This API may change while deformable selection is developed.
+
+    Point sets are particle-only deformable objects, such as granular, snow, or
+    fluid materials, with particle ranges and no connectivity. They are recorded
+    by :meth:`~newton.ModelBuilder.add_particle_grid`, by
+    :meth:`~newton.ModelBuilder.add_particles` with a ``label``, and by USD
+    simulation ``Points`` imports. Particle getters also read inverse masses and
+    flags from the Model. Solver-owned per-particle state, such as MPM
+    deformation history, is not covered by the view's accessors; use
+    :meth:`ranges` to address it. Matching curves, surfaces, and volumes are
+    excluded from the selection.
+
+    See :ref:`deformable-selection` for world layout, getter-result lifetime,
+    masked writes, and CUDA graph capture.
+
+    Args:
+        model: Model containing the finalized deformable objects.
+        pattern: Label glob, list of label globs, compiled regular expression,
+            or unique ascending indices into :attr:`~newton.Model.point_set_label`.
+        verbose: If True, log a short selection summary. If None, follow Warp's
+            logging level.
+    """
+
+    _family = "point_set"
+    _range_attributes = (("particle", "particle"),)

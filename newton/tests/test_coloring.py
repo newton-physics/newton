@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import array
 import itertools
 import os
 import unittest
@@ -17,7 +18,7 @@ from newton._src.sim.graph_coloring import (
     convert_to_color_groups,
     validate_graph_coloring,
 )
-from newton.tests.unittest_utils import USD_AVAILABLE, add_function_test, assert_np_equal, get_test_devices
+from newton.tests.unittest_utils import add_function_test, assert_np_equal, get_test_devices, requires
 
 
 def create_lattice_grid(N):
@@ -118,7 +119,7 @@ def test_color_graph_returns_valid_color_groups(test, device):
             test.assertNotEqual(node_colors[edge[0]], node_colors[edge[1]])
 
 
-@unittest.skipUnless(USD_AVAILABLE, "Requires usd-core")
+@requires("pxr.Usd")
 def test_coloring_trimesh(test, device):
     from pxr import Usd, UsdGeom
 
@@ -173,7 +174,9 @@ def test_coloring_trimesh(test, device):
         )
 
         # coloring with bending
-        edge_indices_cpu_with_bending = construct_trimesh_graph_edges(model.edge_indices, True)
+        edge_indices_cpu_with_bending = construct_trimesh_graph_edges(
+            model.tri_indices, bending_edge_indices=model.edge_indices.numpy()
+        )
         num_colors_greedy = wp.utils.graph_coloring_assign(
             edge_indices_cpu_with_bending,
             particle_colors,
@@ -232,7 +235,7 @@ def test_coloring_trimesh(test, device):
         builder.color(include_bending=True)
 
 
-@unittest.skipUnless(USD_AVAILABLE, "Requires usd-core")
+@requires("pxr.Usd")
 def test_combine_coloring(test, device):
     from pxr import Usd, UsdGeom
 
@@ -350,7 +353,6 @@ def test_coloring_rigid_body_cable_chain(test, device):
             stretch_stiffness=1.0e6,
             stretch_damping=1.0e-2,
             label="test_cable",
-            body_frame_origin="com",
         )
 
         # Apply coloring
@@ -423,7 +425,6 @@ def test_coloring_rigid_body_color_algorithms(test, device):
                 stretch_stiffness=1.0e6,
                 stretch_damping=1.0e-2,
                 label="test_cable",
-                body_frame_origin="com",
             )
 
         # Test MCS algorithm
@@ -555,7 +556,34 @@ devices = get_test_devices()
 
 
 class TestColoring(unittest.TestCase):
-    pass
+    def test_set_coloring_copies_non_numpy_groups(self):
+        """Keep particle indices independent of later edits to a caller's buffer."""
+        builder = ModelBuilder()
+        builder.add_particles([(0.0, 0.0, 0.0)] * 2, [(0.0, 0.0, 0.0)] * 2, [1.0] * 2)
+        group = array.array("i", [0])
+        builder.set_coloring([group])
+        group[0] = 1
+
+        model = builder.finalize(device="cpu")
+        np.testing.assert_array_equal(model.particle_colors.numpy(), [0, -1])
+        np.testing.assert_array_equal(model.particle_color_groups[0].numpy(), [0])
+
+    def test_finalize_partial_particle_colors(self):
+        """Mark particles outside all color groups as unassigned."""
+        builder = ModelBuilder()
+        builder.add_particles([(0.0, 0.0, 0.0)] * 4, [(0.0, 0.0, 0.0)] * 4, [1.0] * 4)
+        for groups, expected in (
+            ([], [-1, -1, -1, -1]),
+            ([[]], [-1, -1, -1, -1]),
+            ([[3], [0, 2]], [1, -1, 1, 0]),
+            ([[3], [], [0, 2]], [2, -1, 2, 0]),
+        ):
+            with self.subTest(groups=groups):
+                builder.set_coloring(groups)
+                model = builder.finalize(device="cpu")
+                for actual, original in zip(model.particle_color_groups, groups, strict=True):
+                    np.testing.assert_array_equal(actual.numpy(), original)
+                np.testing.assert_array_equal(model.particle_colors.numpy(), expected)
 
 
 add_function_test(TestColoring, "test_coloring_trimesh", test_coloring_trimesh, devices=devices, check_output=False)

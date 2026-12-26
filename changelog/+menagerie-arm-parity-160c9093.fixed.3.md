@@ -1,0 +1,1 @@
+Compute the second anchor of `SolverMuJoCo` CONNECT constraints from the joints between the two bodies and their common ancestor instead of from world poses, so stiff constraints between bodies deep in a chain no longer act on single-precision anchor error.

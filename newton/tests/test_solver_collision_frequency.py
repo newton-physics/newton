@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import unittest
+import warnings
 from unittest.mock import patch
 
 import numpy as np
@@ -111,7 +112,7 @@ def test_frequency_validation_and_ownership(test, device):
         _StubSolver(model, collision_pipeline=other_pipeline)
 
     with test.assertRaisesRegex(ValueError, "requires contact matching"):
-        SolverVBD(model, collision_pipeline=pipeline, rigid_contact_history=True, rigid_compliant_alm=False)
+        SolverVBD(model, collision_pipeline=pipeline, rigid_contact_history=True)
 
     # Non-owning solver: contacts property is None, external contacts pass through.
     plain = _NonOwning(model)
@@ -129,15 +130,13 @@ def test_frequency_validation_and_ownership(test, device):
         _NonOwning(model, collision_frequency_type={Slot.RIGID: Frequency.PRE_INIT})
 
     # VBD supports rigid detection on both sides of solver initialization.
-    with test.assertWarns(DeprecationWarning):
-        SolverVBD(
-            model,
-            iterations=1,
-            collision_pipeline=pipeline,
-            rigid_contact_history=False,
-            rigid_compliant_alm=False,
-            collision_frequency_type={Slot.RIGID: Frequency.PRE_POST_INIT},
-        )
+    SolverVBD(
+        model,
+        iterations=1,
+        collision_pipeline=pipeline,
+        rigid_contact_history=False,
+        collision_frequency_type={Slot.RIGID: Frequency.PRE_POST_INIT},
+    )
     with test.assertRaisesRegex(ValueError, "requires contact matching"):
         _StubSolver(
             model,
@@ -175,15 +174,13 @@ def test_vbd_rigid_none_refreshes_external_contacts(test, device):
     """Refresh externally populated owned contacts while rigid detection is disabled."""
     model = _build_model(device)
     pipeline = newton.CollisionPipeline(model, broad_phase="nxn")
-    with test.assertWarns(DeprecationWarning):
-        solver = SolverVBD(
-            model,
-            iterations=1,
-            collision_pipeline=pipeline,
-            rigid_contact_history=False,
-            rigid_compliant_alm=False,
-            collision_frequency_type={Slot.RIGID: Frequency.NONE, Slot.SOFT_SELF_CONTACT: Frequency.NONE},
-        )
+    solver = SolverVBD(
+        model,
+        iterations=1,
+        collision_pipeline=pipeline,
+        rigid_contact_history=False,
+        collision_frequency_type={Slot.RIGID: Frequency.NONE, Slot.SOFT_SELF_CONTACT: Frequency.NONE},
+    )
     state_a, state_b = model.state(), model.state()
     observables = solver.observables(kinds=set())
 
@@ -215,15 +212,13 @@ def test_vbd_rigid_iterations_mode(test, device):
         builder.color()
         model = builder.finalize(device=device)
         pipeline = newton.CollisionPipeline(model, broad_phase="nxn", contact_matching="latest")
-        with test.assertWarns(DeprecationWarning):
-            solver = SolverVBD(
-                model,
-                iterations=3,
-                collision_pipeline=pipeline,
-                rigid_compliant_alm=False,
-                collision_frequency={Slot.RIGID: freq},
-                collision_frequency_type={Slot.RIGID: mode, Slot.SOFT_SELF_CONTACT: Frequency.NONE},
-            )
+        solver = SolverVBD(
+            model,
+            iterations=3,
+            collision_pipeline=pipeline,
+            collision_frequency={Slot.RIGID: freq},
+            collision_frequency_type={Slot.RIGID: mode, Slot.SOFT_SELF_CONTACT: Frequency.NONE},
+        )
         s0, s1 = model.state(), model.state()
         for _ in range(3):
             solver.step(s0, s1, None, None, 1e-3)
@@ -251,15 +246,13 @@ def test_vbd_rigid_pre_post_init_mode(test, device):
 
     model = _build_model(device)
     pipeline = newton.CollisionPipeline(model, broad_phase="nxn")
-    with test.assertWarns(DeprecationWarning):
-        solver = _TrackingSolver(
-            model,
-            iterations=1,
-            collision_pipeline=pipeline,
-            rigid_contact_history=False,
-            rigid_compliant_alm=False,
-            collision_frequency_type={Slot.RIGID: Frequency.PRE_POST_INIT},
-        )
+    solver = _TrackingSolver(
+        model,
+        iterations=1,
+        collision_pipeline=pipeline,
+        rigid_contact_history=False,
+        collision_frequency_type={Slot.RIGID: Frequency.PRE_POST_INIT},
+    )
 
     solver.step(model.state(), model.state(), None, None, 1e-3)
 
@@ -319,16 +312,14 @@ def test_vbd_rigid_iterations_preserves_contact_duals(test, device):
 
     model = _build_model(device)
     pipeline = newton.CollisionPipeline(model, broad_phase="nxn", contact_matching="latest")
-    with test.assertWarns(DeprecationWarning):
-        solver = _TrackingSolver(
-            model,
-            iterations=3,
-            collision_pipeline=pipeline,
-            rigid_contact_history=False,
-            rigid_compliant_alm=False,
-            collision_frequency={Slot.RIGID: 1},
-            collision_frequency_type={Slot.RIGID: Frequency.ITERATIONS},
-        )
+    solver = _TrackingSolver(
+        model,
+        iterations=3,
+        collision_pipeline=pipeline,
+        rigid_contact_history=False,
+        collision_frequency={Slot.RIGID: 1},
+        collision_frequency_type={Slot.RIGID: Frequency.ITERATIONS},
+    )
 
     solver.step(model.state(), model.state(), None, None, 1e-3)
 
@@ -348,9 +339,9 @@ def test_vbd_rigid_iterations_refreshes_contact_frame(test, device):
             self.contact_frame_steps = []
             super().__init__(*args, **kwargs)
 
-        def _step_body_body_contact_frame(self, contacts, body_q, dt, lambda_retention, penalty_decay):
-            self.contact_frame_steps.append((lambda_retention, penalty_decay))
-            super()._step_body_body_contact_frame(contacts, body_q, dt, lambda_retention, penalty_decay)
+        def _step_body_body_contact_frame(self, contacts, body_q, dt, lambda_retention, **kwargs):
+            self.contact_frame_steps.append(lambda_retention)
+            super()._step_body_body_contact_frame(contacts, body_q, dt, lambda_retention, **kwargs)
 
     model = _build_model(device)
     pipeline = newton.CollisionPipeline(model, broad_phase="nxn", contact_matching="latest")
@@ -358,7 +349,6 @@ def test_vbd_rigid_iterations_refreshes_contact_frame(test, device):
         model,
         iterations=3,
         collision_pipeline=pipeline,
-        rigid_compliant_alm=True,
         collision_frequency={Slot.RIGID: 1},
         collision_frequency_type={Slot.RIGID: Frequency.ITERATIONS},
     )
@@ -366,7 +356,7 @@ def test_vbd_rigid_iterations_refreshes_contact_frame(test, device):
     solver.step(model.state(), model.state(), None, None, 1e-3)
 
     test.assertEqual(len(solver.contact_frame_steps), 4)
-    test.assertEqual(solver.contact_frame_steps[1:], [(1.0, 1.0), (1.0, 1.0), (1.0, 1.0)])
+    test.assertEqual(solver.contact_frame_steps[1:], [1.0, 1.0, 1.0])
 
 
 def test_vbd_rigid_iterations_refreshes_body_particle_contacts(test, device):
@@ -388,16 +378,14 @@ def test_vbd_rigid_iterations_refreshes_body_particle_contacts(test, device):
     builder.color()
     model = builder.finalize(device=device)
     pipeline = newton.CollisionPipeline(model, broad_phase="nxn", soft_contact_gap=0.1, contact_matching="latest")
-    with test.assertWarns(DeprecationWarning):
-        solver = _TrackingSolver(
-            model,
-            iterations=3,
-            collision_pipeline=pipeline,
-            rigid_contact_history=False,
-            rigid_compliant_alm=False,
-            collision_frequency={Slot.RIGID: 1},
-            collision_frequency_type={Slot.RIGID: Frequency.ITERATIONS, Slot.SOFT_SELF_CONTACT: Frequency.NONE},
-        )
+    solver = _TrackingSolver(
+        model,
+        iterations=3,
+        collision_pipeline=pipeline,
+        rigid_contact_history=False,
+        collision_frequency={Slot.RIGID: 1},
+        collision_frequency_type={Slot.RIGID: Frequency.ITERATIONS, Slot.SOFT_SELF_CONTACT: Frequency.NONE},
+    )
 
     state_a, state_b = model.state(), model.state()
     solver.step(state_a, state_b, None, None, 1e-3)
@@ -751,13 +739,13 @@ def _build_cloth_model(device):
     return builder.finalize(device=device)
 
 
-def test_vbd_pipeline_parity_and_deprecations(test, device):
-    """Verify SolverVBD's pipeline path matches the legacy path and old params warn.
+def test_vbd_pipeline_parity_and_self_contact_margin(test, device):
+    """Verify SolverVBD's pipeline path matches the legacy path and margin-only calls resolve.
 
     Steps one cloth twice — once with the legacy externally-driven setup and
     once with a solver-owned pipeline under AUTO scheduling — and compares
-    particle positions; also asserts the deprecation and conflict paths of the
-    legacy self-contact parameters.
+    particle positions; also asserts how a lone and a negative self-contact
+    margin resolve.
     """
     kwargs = {
         "iterations": 2,
@@ -785,62 +773,19 @@ def test_vbd_pipeline_parity_and_deprecations(test, device):
     q_b = run(model_b, solver_b, None)
     assert_np_equal(q_b, q_a, tol=1e-6)
 
-    # Deprecated radius selects the legacy interpretation and warns.
-    with test.assertWarns(DeprecationWarning):
-        SolverVBD(
-            _build_cloth_model(device),
-            iterations=1,
-            particle_enable_self_contact=True,
-            particle_self_contact_radius=0.02,
-            particle_self_contact_margin=0.04,
-        )
-    # Margin-only calls retain their old query-radius meaning during deprecation.
-    with test.assertWarns(DeprecationWarning):
-        legacy_margin = SolverVBD(
-            _build_cloth_model(device),
-            iterations=1,
-            particle_enable_self_contact=True,
-            particle_self_contact_margin=0.4,
-        )
-    test.assertEqual(legacy_margin.particle_self_contact_margin, 0.2)
-    test.assertEqual(legacy_margin.particle_self_contact_gap, 0.2)
-    # Invalid ignored legacy geometry still warns but is not rejected.
-    with test.assertWarns(DeprecationWarning):
-        SolverVBD(_build_model(device), iterations=1, particle_self_contact_margin=0.1)
-    with test.assertWarns(DeprecationWarning):
-        SolverVBD(
-            _build_cloth_model(device),
-            iterations=1,
-            particle_enable_self_contact=False,
-            particle_self_contact_margin=0.1,
-        )
-    # The same geometry remains invalid when self-contact is active.
-    with test.assertRaises(ValueError):
-        SolverVBD(
+    # Margin-only calls set the interaction distance, with no gap and no warning.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        margin_only = SolverVBD(
             _build_cloth_model(device),
             iterations=1,
             particle_enable_self_contact=True,
             particle_self_contact_margin=0.1,
         )
-    # Deprecated interval warns; combining it with an explicit slot raises.
-    with test.assertWarns(DeprecationWarning):
-        SolverVBD(_build_cloth_model(device), iterations=1, particle_collision_detection_interval=2)
+    test.assertEqual(margin_only.particle_self_contact_margin, 0.1)
+    test.assertEqual(margin_only.particle_self_contact_gap, 0.0)
     with test.assertRaises(ValueError):
-        SolverVBD(
-            _build_cloth_model(device),
-            iterations=1,
-            particle_collision_detection_interval=2,
-            collision_frequency_type={Slot.SOFT_SELF_CONTACT: Frequency.ITERATIONS},
-        )
-    # gap cannot be combined with the deprecated radius.
-    with test.assertRaises(ValueError):
-        SolverVBD(
-            _build_cloth_model(device),
-            iterations=1,
-            particle_enable_self_contact=True,
-            particle_self_contact_radius=0.02,
-            particle_self_contact_gap=0.01,
-        )
+        SolverVBD(_build_cloth_model(device), iterations=1, particle_self_contact_margin=-0.1)
 
 
 devices = get_test_devices()
@@ -948,8 +893,8 @@ add_function_test(
 )
 add_function_test(
     TestSolverCollisionFrequency,
-    "test_vbd_pipeline_parity_and_deprecations",
-    test_vbd_pipeline_parity_and_deprecations,
+    "test_vbd_pipeline_parity_and_self_contact_margin",
+    test_vbd_pipeline_parity_and_self_contact_margin,
     devices=devices,
 )
 

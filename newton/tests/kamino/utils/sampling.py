@@ -5,8 +5,6 @@
 KAMINO: UNIT TESTS: Various utilities for sampling model quantities such as states, coordinates, masks etc
 """
 
-from __future__ import annotations
-
 import numpy as np
 
 from newton._src.solvers.kamino._src.core.model import ModelKamino
