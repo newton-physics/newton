@@ -3642,6 +3642,26 @@ class TestModelJoints(unittest.TestCase):
         assert_np_equal(after[0], before[0], tol=1.0e-6)
         assert_np_equal(after[1], 0.5 * (before[1] + before[2]), tol=1.0e-6)
 
+    def test_collapse_fixed_joints_shifts_remapped_loop_joint_velocity(self):
+        """Shift a loop joint's velocity from the removed child's COM to the merged COM."""
+        builder = ModelBuilder()
+        base = builder.add_link(mass=1.0, inertia=wp.mat33(1.0))
+        tip = builder.add_link(mass=1.0, inertia=wp.mat33(1.0), com=wp.vec3(0.5, 0.0, 0.0))
+        tip_xform = wp.transform(wp.vec3(2.0, 0.0, 0.0), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.5 * wp.pi))
+        free_joint = builder.add_joint_free(base)
+        fixed_joint = builder.add_joint_fixed(parent=base, child=tip, parent_xform=tip_xform)
+        builder.add_articulation([free_joint, fixed_joint])
+        builder.add_joint_distance(parent=-1, child=tip, max_distance=3.0)
+        builder.joint_q[7:] = [*tip_xform]
+        # The pair spins about z at the base COM; the tip COM is at (2, 0.5, 0).
+        builder.joint_qd[:] = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, -0.5, 2.0, 0.0, 0.0, 0.0, 1.0]
+
+        builder.collapse_fixed_joints()
+
+        # Both joints now refer to the merged COM at (1, 0.25, 0).
+        merged_qd = [-0.25, 1.0, 0.0, 0.0, 0.0, 1.0]
+        assert_np_equal(np.array(builder.joint_qd), np.array(merged_qd * 2), tol=1.0e-6)
+
     def test_collapse_fixed_joints_remaps_custom_body_and_joint_references(self):
         # A custom attribute declaring references="body"/"joint" must have its indices remapped
         # when fixed joints are collapsed, just like the built-in arrays. This is the generic path

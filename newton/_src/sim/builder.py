@@ -9116,6 +9116,11 @@ class ModelBuilder:
             Fixed joints between bodies with different :attr:`body_gravity_scale` values are kept, since
             one merged body cannot carry two scales.
 
+            Merging moves the center of mass that free, distance, and rod joint velocities refer to.
+            A nonzero :attr:`joint_qd` keeps the authored motion, expressed at the merged center of
+            mass, and takes precedence over :attr:`body_qd`. If a joint's :attr:`joint_qd` is all
+            zeros, it is derived from :attr:`body_qd` instead.
+
             Deformable labels do not change which fixed joints are collapsed. A curve's
             record describes its surviving segment bodies and joints. It is omitted with
             a warning only when no segment bodies remain. Pass the relevant fixed joints
@@ -9233,6 +9238,7 @@ class ModelBuilder:
                 "parent": parent,
                 "original_parent": parent,
                 "child": child,
+                "original_child": child,
                 "original_id": i,
             }
             num_lin_axes, num_ang_axes = self.joint_dof_dim[i]
@@ -9543,11 +9549,16 @@ class ModelBuilder:
             child = joint["child"]
             if any(joint["qd"]):
                 # Shift the authored joint velocity to the merged COM; parent terms cancel.
+                original_child = joint["original_child"]
+                original_com = axis_to_vec3(self.body_com[original_child])
+                if original_child in body_merged_transform:
+                    # A remapped loop joint refers to the COM of the body it was attached to.
+                    original_com = wp.transform_point(body_merged_transform[original_child], original_com)
                 joint_rotation = wp.transform_get_rotation(wp.transform(*joint["q"]))
                 child_rotation = wp.transform_get_rotation(joint["child_xform"])
                 com_offset = wp.quat_rotate(
                     joint_rotation * wp.quat_inverse(child_rotation),
-                    body_data[child]["com"] - axis_to_vec3(self.body_com[child]),
+                    body_data[child]["com"] - original_com,
                 )
                 linear_velocity = wp.vec3(*joint["qd"][:3]) + wp.cross(wp.vec3(*joint["qd"][3:]), com_offset)
                 joint["qd"] = [*linear_velocity, *joint["qd"][3:]]
