@@ -365,12 +365,17 @@ def _eval_body_contact(
         X_com_a = body_com[body_a]
         bx_a = wp.transform_point(X_wb_a, bx_a) - margin_a * n
         r_a = bx_a - wp.transform_point(X_wb_a, X_com_a)
+    else:
+        # Margins hold the radius of spheres and capsules, so static shapes need them too.
+        bx_a -= margin_a * n
 
     if body_b >= 0:
         X_wb_b = body_q[body_b]
         X_com_b = body_com[body_b]
         bx_b = wp.transform_point(X_wb_b, bx_b) + margin_b * n
         r_b = bx_b - wp.transform_point(X_wb_b, X_com_b)
+    else:
+        bx_b += margin_b * n
 
     d = wp.dot(n, bx_a - bx_b)
 
