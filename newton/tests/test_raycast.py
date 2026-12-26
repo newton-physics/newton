@@ -1084,6 +1084,8 @@ def test_intersect_ray_distant_side_normals(test: TestRaycast, device: str):
     translated = wp.transform(wp.vec3(0.0, 0.0, z), wp.quat_identity())
     raised = wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity())
     rotated = wp.transform(wp.vec3(0.0), wp.quat(0.5, 0.5, 0.5, 0.5))
+    tiny = 2.0**-48
+    offset = wp.transform(wp.vec3(0.75 * tiny, -0.75 * tiny, 0.0), wp.quat_identity())
     for add_shape, radius, height, pose in (
         (builder.add_shape_capsule, 1.0, half_height, None),
         (builder.add_shape_cylinder, 1.0, half_height, None),
@@ -1093,6 +1095,7 @@ def test_intersect_ray_distant_side_normals(test: TestRaycast, device: str):
         (builder.add_shape_cylinder, 1.0, 2.0**56, None),
         (builder.add_shape_cylinder, 1.0, far, raised),
         (builder.add_shape_cylinder, 1.0, 1.0, rotated),
+        (builder.add_shape_cylinder, tiny, half_height, offset),
     ):
         builder.begin_world()
         add_shape(-1, radius=radius, half_height=height, xform=pose)
@@ -1100,6 +1103,7 @@ def test_intersect_ray_distant_side_normals(test: TestRaycast, device: str):
     model = builder.finalize(device=device)
 
     dx = np.sqrt(0.75)
+    dz = np.sqrt(0.5)
     # World, origin, direction, expected distance and normal.
     cases = [
         (0, (-far, 0, 2 * far), (0.5, 0, dx), 2 * far, (-1, 0, 0)),
@@ -1113,10 +1117,18 @@ def test_intersect_ray_distant_side_normals(test: TestRaycast, device: str):
         # From inside a very tall shape the side is only one unit away.
         (4, (0.5, 0, 2**55), (0.5, 0, dx), 1.0, (1, 0, 0)),
         (5, (0.5, 0, 2**55), (0.5, 0, -dx), 1.0, (1, 0, 0)),
+        # Outside the expanded box, the large axial offset must not obscure a short entry distance.
+        (4, (3, 0, 2**55), (-0.5, 0, dx), 4.0, (1, 0, 0)),
+        (5, (3, 0, 2**55), (-0.5, 0, dx), 4.0, (1, 0, 0)),
         # The origin is one unit below the cap even though float32 rounds its local Z to far.
         (6, (0, 0, far), (0, 0, 1), 1.0, (0, 0, 1)),
         # The rotated cylinder has its axis along world X.
         (7, (0, 0, -far), (0, 0, 1), far, (0, 0, -1)),
+        # Inside the bounding sphere, a diagonal ray still misses the thin side by a sub-ULP offset.
+        (8, (-0.5 * far, -0.5 * far, -dz * far), (0.5, 0.5, dz), -1.0, (0, 0, 0)),
+        (8, (-0.5 * far, -0.5 * far, 0.5 * half_height), (0.5, 0.5, dz), -1.0, (0, 0, 0)),
+        # The same miss must survive a transverse crossing time that rounds in float32.
+        (8, (-2 * far, -2 * far, 0), (0.6, 0.6, np.sqrt(0.28)), -1.0, (0, 0, 0)),
     ]
     worlds, origins, directions, distances, normals = zip(*cases, strict=True)
     dist = wp.empty(len(cases), dtype=float, device=device)

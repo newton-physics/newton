@@ -709,36 +709,51 @@ def ray_intersect_shape_local(
     const bool rotated = _pose.q.x != 0.0f || _pose.q.y != 0.0f || _pose.q.z != 0.0f;
     const double radius = double(_size[0]) + (_size[2] > 0.0f ? _size[1] : 0.0f);
     const wp::vec3 offset = wp::sub(_pose.p, _origin);
-    // Inside the expanded box, a round trip to the anchor can erase a nearby side offset.
     // A sphere enclosing the box cheaply excludes distant origins (2*sqrt(3) < 4).
     const float bound = _size[1] + 4.0f * static_cast<float>(radius);
-    if (wp::dot(offset, offset) <= bound * bound) {
-        wp::vec3d p = wp::sub(wp::vec3d(_origin), wp::vec3d(_pose.p));
+    double anchor = wp::dot(offset, _direction);
+    bool rebase = true;
+    wp::vec3d o;
+    const bool nearby = wp::dot(offset, offset) <= bound * bound;
+    if (nearby) {
+        o = wp::sub(wp::vec3d(_origin), wp::vec3d(_pose.p));
         if (rotated) {
-            p = wp::quat_rotate_inv(wp::quat_t<double>(_pose.q), p);
+            o = wp::quat_rotate_inv(wp::quat_t<double>(_pose.q), o);
         }
-        if (::fabs(p[0]) <= 2.0 * radius && ::fabs(p[1]) <= 2.0 * radius && ::fabs(p[2]) <= _size[1] + 2.0 * radius) {
-            return wp::vec4d(p[0], p[1], p[2], 0.0);
+        if (::fabs(o[0]) <= 2.0 * radius && ::fabs(o[1]) <= 2.0 * radius && ::fabs(o[2]) <= _size[1] + 2.0 * radius) {
+            return wp::vec4d(o[0], o[1], o[2], 0.0);
+        }
+
+        // Projecting to the center of a tall shape can erase a nearby side hit.
+        // Keep the local origin while float resolves the radius, otherwise
+        // use the dominant transverse plane crossing, not the axial offset.
+        const double limit = (1 << 24) * radius;
+        rebase = ::fabs(o[0]) >= limit || ::fabs(o[1]) >= limit;
+        anchor = 0.0;
+        if (rebase) {
+            const wp::vec3d local_d = wp::quat_rotate_inv(wp::quat_t<double>(_pose.q), wp::vec3d(_direction));
+            const int i = ::fabs(local_d[0]) >= ::fabs(local_d[1]) ? 0 : 1;
+            anchor = local_d[i] != 0.0 ? -o[i] / local_d[i] : 0.0;
         }
     }
 
-    const double anchor = wp::dot(offset, _direction);
-    wp::vec3d residual;
-    for (int i = 0; i < 3; ++i) {
-        // Subtract shared translations first, retaining any sub-ULP offset (FastTwoSum).
-        const float a = _origin[i], b = _pose.p[i];
-        const float delta = a - b;
-        const float low = ::fabsf(a) >= ::fabsf(b) ? (a - delta) - b : a - (delta + b);
-        residual[i] = ::fma(anchor, double(_direction[i]), double(delta)) + low;
+    // For compact shapes, rotate just the point after the world-space shift.
+    const bool rotate_after = rotated && !nearby && _size[1] <= radius;
+    if (rebase) {
+        for (int i = 0; i < 3; ++i) {
+            // Subtract shared translations first, retaining any sub-ULP offset (FastTwoSum).
+            const float a = _origin[i], b = _pose.p[i];
+            const float delta = a - b;
+            const float low = ::fabsf(a) >= ::fabsf(b) ? (a - delta) - b : a - (delta + b);
+            o[i] = ::fma(anchor, double(_direction[i]), double(delta)) + low;
+        }
     }
-
-    // A compact shape fits tightly in a world-space cube; rotate just the
-    // shifted point. For long shapes use local bounds to stay near the side.
-    const bool rotate_after = rotated && _size[1] <= radius;
-    wp::vec3d o = residual, d(_direction);
+    wp::vec3d d(_direction);
     if (rotated && !rotate_after) {
         const wp::quat_t<double> q(_pose.q);
-        o = wp::quat_rotate_inv(q, o);
+        if (rebase) {
+            o = wp::quat_rotate_inv(q, o);
+        }
         d = wp::quat_rotate_inv(q, d);
     }
     // Compare entry parameters as ratios and divide only for the limiting slab.
@@ -1177,6 +1192,9 @@ def intersect_ray(
 
     wp.launch(
         kernel=_intersect_ray_kernel,
+        # One warp per block reduces shared BVH stack storage per block
+        # without reducing the traversal depth per ray.
+        block_dim=32 if model.device.is_cuda else None,
         dim=ray_origins.shape[0],
         inputs=[
             model.bvh_shapes.id,
