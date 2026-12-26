@@ -239,7 +239,13 @@ def test_sdf_gradient_blocks_nearest_face_at_corner(test, device):
         model = builder.finalize(device=device)
         # Keep the contacts of every particle, including those behind others
         solver = SolverImplicitMPM(
-            model, config=_config(0.1, collider_normal_from_sdf_gradient=True, collider_contact_shielding=False)
+            model,
+            config=_config(
+                0.1,
+                collider_basis="pic",
+                collider_normal_from_sdf_gradient=True,
+                collider_contact_shielding=False,
+            ),
         )
         contacts = _capture_contacts(solver)
         state = model.state()
@@ -323,16 +329,16 @@ def test_capped_contacts_rank_eligible_particles(test, device):
     forces: a particle at rest that a force pushes into the floor outranks particles falling from beyond the band.
     """
     with wp.ScopedDevice(device):
-        # (position, velocity, radius, active, force) per particle; all share the cell spanning z in [0.05, 0.15]
-        inactive_resting = [((x, 0.52, 0.06), (0.0, 0.0, 0.0), 0.07, False, 0.0) for x in (0.51, 0.53)]
-        out_of_band = [((x, 0.52, 0.145), (0.0, 0.0, -5.0), 0.001, True, 0.0) for x in (0.51, 0.53)]
+        # (position, velocity, radius, active, force) per particle; all share the cell spanning z in [0.1, 0.2]
+        inactive_resting = [((x, 0.52, 0.11), (0.0, 0.0, 0.0), 0.07, False, 0.0) for x in (0.51, 0.53)]
+        out_of_band = [((x, 0.52, 0.195), (0.0, 0.0, -5.0), 0.001, True, 0.0) for x in (0.51, 0.53)]
         for others, particle in (
-            (inactive_resting, ((0.52, 0.52, 0.12), (0.0, 0.0, -10.0), 0.03, True, 0.0)),
-            (out_of_band, ((0.52, 0.52, 0.06), (0.0, 0.0, 0.0), 0.05, True, 500.0)),
+            (inactive_resting, ((0.52, 0.52, 0.17), (0.0, 0.0, -10.0), 0.03, True, 0.0)),
+            (out_of_band, ((0.52, 0.52, 0.11), (0.0, 0.0, 0.0), 0.05, True, 500.0)),
         ):
             builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
             SolverImplicitMPM.register_custom_attributes(builder)
-            builder.add_ground_plane()
+            builder.add_ground_plane(height=0.05)
             forces = []
             for position, velocity, radius, active, force in (*others, particle):
                 flags = newton.ParticleFlags.ACTIVE if active else 0

@@ -300,9 +300,6 @@ class _NodalSolver(SolverImplicitMPM):
 def _make_solver(device, basis, *, active_particle_count=8, **kwargs):
     a = (0.5 - 0.5 / np.sqrt(3.0), 0.5 + 0.5 / np.sqrt(3.0))
     positions = np.array(np.meshgrid(a, a, a)).reshape(3, -1).T
-    if kwargs.get("grid_type") == "sparse":
-        # Nanogrid cells are centered at integer voxel coordinates.
-        positions -= 0.5
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     SolverImplicitMPM.register_custom_attributes(builder)
     for i, position in enumerate(positions):
