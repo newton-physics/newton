@@ -1190,7 +1190,8 @@ recovery contact. VBD can support an external load while limiting the outward
 correction per step using a temporary hard normal constraint. Steel bounds
 the penetration used for its corrective velocity and skips restitution on
 recovery contacts. The semi-implicit and Featherstone solvers use a bounded
-penetration depth for the elastic contact force. Kamino and Style3D have no
+penetration depth for the elastic contact force and always damp the full closing
+velocity. Kamino and Style3D have no
 recovery-specific handling and resolve these contacts like any other.
 MuJoCo Warp with Newton contacts temporarily
 uses recovery stiffness and damping to limit its separation speed, then resumes
@@ -2550,7 +2551,9 @@ This section covers rigid shape-shape contacts in the penalty contact model of
 ``kf``, ``ka`` and ``mu`` of the two shapes. Particle-shape contacts in these
 solvers work differently: ``kf`` is averaged with ``Model.soft_contact_kf``, the
 shape's ``ka`` is ignored in favor of ``Model.particle_adhesion``, and damping
-and friction also act inside the adhesion zone. For
+and friction also act inside the adhesion zone. The term :math:`d / \Delta t` in
+the damping force below then uses the distance from the edge of that zone,
+:math:`d` minus ``Model.particle_adhesion``. For
 :class:`~newton.solvers.SolverMuJoCo`, see
 :ref:`mujoco-contact-friction-solreffriction`.
 
@@ -2565,8 +2568,13 @@ normal and tangential relative velocities. Per contact, the normal force
 .. math::
 
    f_n &= k_e \, d \qquad (d < k_a) \\
-   f_d &= k_d \, \min(v_n, 0) \qquad (d < 0) \\
+   f_d &= k_d \, \min(\max(v_n,\, d / \Delta t),\, 0) \qquad (d < 0) \\
    \lVert f_t \rVert &= \min(k_f \, \lVert v_t \rVert,\, \mu |f_n + f_d|) \qquad (d < 0)
+
+Where the penetration is smaller than the approach in one step, as in the first
+step after touchdown, :math:`d / \Delta t` limits the damping force to the motion
+since the surfaces touched. The force then grows from zero, which gradients
+through a touchdown need.
 
 **Friction gain** ``kf`` **[N·s/m]** is the slope of a viscous regularization
 of Coulomb friction: at low slip speed the friction force is
@@ -2604,7 +2612,8 @@ no force. Damping and friction only act while :math:`d < 0`.
 - Adhesion only acts on contacts the collision pipeline reports, so the pair
   gap ``gap_a + gap_b`` (see :ref:`margin and gap semantics <margin-gap-semantics>`)
   must be at least the pair's averaged ``ka``.
-- The force jumps from about :math:`k_e \, k_a` to zero at the cutoff. Shapes
+- The force jumps from about :math:`k_e \, k_a` to zero at the cutoff.
+  Gradients through a crossing of the cutoff are wrong at any time step. Shapes
   that enter the zone are pulled in and bounce, and damping only acts for
   :math:`d < 0`, so large values make contacts lively. Explicit stepping across
   the cutoff also adds an error of order :math:`k_e \, k_a \, |v_n| \, \Delta t`
