@@ -2043,6 +2043,30 @@ class TestNarrowPhase(_NarrowPhaseSetupMixin, unittest.TestCase):
             msg="Normal should point from ellipsoid 0 toward ellipsoid 1",
         )
 
+    def test_ellipsoid_ball_contact_follows_line_of_centers(self):
+        """Resolve overlapping balls authored as ellipsoids along the line of centers at every size."""
+        directions = np.random.default_rng(0).normal(size=(20, 3))
+        directions /= np.linalg.norm(directions, axis=1, keepdims=True)
+        geom_list = []
+        expected_normals = []
+        expected_depths = []
+        for radius in (1.5, 0.15, 0.015):
+            for direction in directions:
+                ball = {"type": GeoType.ELLIPSOID, "data": ([radius, radius, radius], 0.0)}
+                geom_list.append(ball)
+                position = (1.95 * radius * direction).tolist()
+                geom_list.append({**ball, "transform": (position, [0.0, 0.0, 0.0, 1.0])})
+                expected_normals.append(direction)
+                expected_depths.append(-0.05 * radius)
+        pairs = np.arange(len(geom_list)).reshape(-1, 2)
+
+        count, contact_pairs, _positions, normals, depths, _tangents = self._run_narrow_phase(geom_list, pairs)
+
+        self.assertEqual(count, len(pairs))
+        order = contact_pairs[:, 0] // 2
+        np.testing.assert_allclose(normals, np.array(expected_normals)[order], atol=3.0e-2)
+        np.testing.assert_allclose(depths, np.array(expected_depths)[order], rtol=2.0e-2)
+
     def test_ellipsoid_sphere_penetrating(self):
         """Test ellipsoid-sphere collision with penetration."""
         # Ellipsoid at origin, sphere approaching from +X
