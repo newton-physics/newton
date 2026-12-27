@@ -2186,10 +2186,106 @@ class TestSensorCamera(unittest.TestCase):
         self.assertEqual((lit_index, shadowed_index), (box, box))
         self.assertTrue(np.all(shadowed < lit))
 
+        with self.assertRaisesRegex(ValueError, "Unknown shape group 'missing'"):
+            SensorCamera(model, shape_group="missing")
         with self.assertRaisesRegex(ValueError, "'markers' is not in the shape BVH"):
             SensorCamera(model, shape_group="markers")
         with self.assertRaisesRegex(ValueError, "OptiX camera backend does not support shape_group"):
             SensorCamera(model, shape_group="no_markers", backend="optix")
+
+    def test_shape_groups_per_update_and_view(self) -> None:
+        """Match a sensor per group when one sensor's updates or views select groups, in worlds that differ."""
+
+        def world(boxes) -> newton.ModelBuilder:
+            builder = newton.ModelBuilder()
+            for name, z, visible in boxes:
+                cfg = newton.ModelBuilder.ShapeConfig(is_visible=visible, groups=(name,))
+                xform = wp.transform((0.0, 0.0, z), wp.quat_identity())
+                builder.add_shape_box(-1, xform=xform, hx=0.3, hy=0.3, hz=0.05, cfg=cfg)
+            builder.add_camera(-1, fov=math.radians(60.0), label="wrist")
+            builder.add_camera(-1, xform=wp.transform((0.2, 0.0, 0.0), wp.quat_identity()), label="head")
+            return builder
+
+        builder = newton.ModelBuilder()
+        builder.add_shape_plane(
+            xform=wp.transform((0.0, 0.0, -4.0), wp.quat_identity()),
+            width=0.0,
+            length=0.0,
+            cfg=newton.ModelBuilder.ShapeConfig(groups=("robot", "props")),
+        )
+        builder.add_world(world([("robot", -1.5, True), ("props", -2.0, True), ("colliders", -1.0, False)]))
+        builder.add_world(world([("props", -2.5, True)]))
+        builder.default_bvh_cfg.shape_groups = ("robot", "props", "colliders")
+        width, height = 16, 16
+        modes = ((SensorCamera.AntiAliasing.NONE, 1), (SensorCamera.AntiAliasing.MSAA, 4))
+
+        for device in get_test_devices():
+            for mode, samples in modes:
+                with self.subTest(device=str(device), anti_aliasing=mode.name):
+                    model = builder.finalize(device=device)
+                    state = model.state()
+
+                    def make_sensor(shape_group=None, model=model, mode=mode, samples=samples) -> SensorCamera:
+                        config = SensorCamera.RenderConfig(anti_aliasing=mode, enable_shadows=True)
+                        sensor = SensorCamera(
+                            model, cameras="*", width=width, height=height, sample_count=samples,
+                            default_render_config=config, shape_group=shape_group,
+                        )  # fmt: skip
+                        sensor.create_default_light(enable_shadows=True, direction=wp.vec3(-0.3, 0.0, -1.0))
+                        return sensor
+
+                    def render(sensor, state=state, **kwargs) -> tuple[np.ndarray, np.ndarray]:
+                        depth, color = sensor.allocate_image_depth(), sensor.allocate_image_color()
+                        sensor.update(state, depth_image=depth, color_image=color, **kwargs)
+                        return depth.numpy(), color.numpy()
+
+                    camera = make_sensor()
+                    camera.set_shape_group("robot", cameras="wrist")
+                    names = (None, "robot", "props", "colliders")
+                    expected = {name: render(make_sensor(name)) for name in names}
+                    self.assertEqual(len({images[0].tobytes() for images in expected.values()}), len(names))
+
+                    for name in names[1:]:
+                        for actual, reference in zip(render(camera, shape_group=name), expected[name], strict=True):
+                            np.testing.assert_array_equal(actual, reference)
+
+                    is_wrist = np.array([model.camera_label[c].endswith("wrist") for c in camera.view_camera.numpy()])
+
+                    def check_views(images, wrist, head, is_wrist=is_wrist, expected=expected) -> None:
+                        for actual, wrist_image, head_image in zip(
+                            images, expected[wrist], expected[head], strict=True
+                        ):
+                            np.testing.assert_array_equal(actual[is_wrist], wrist_image[is_wrist])
+                            np.testing.assert_array_equal(actual[~is_wrist], head_image[~is_wrist])
+
+                    check_views(render(camera), "robot", None)
+                    camera.set_shape_group("colliders", cameras="head")
+                    check_views(render(camera), "robot", "colliders")
+                    # The views follow a rebuild, which may drop groups they no longer render.
+                    camera.set_shape_group("props", cameras="head")
+                    model.bvh_build_shapes(state, shape_groups=["props", "robot"])
+                    check_views(render(camera), "robot", "props")
+                    with self.assertRaisesRegex(ValueError, "'colliders' is not in the shape BVH"):
+                        camera.set_shape_group("colliders", cameras="head")
+                    with self.assertRaisesRegex(ValueError, "'colliders' is not in the shape BVH"):
+                        render(camera, shape_group="colliders")
+                    check_views(render(camera), "robot", "props")
+
+                    if wp.get_device(device).is_cuda and wp.is_mempool_enabled(device):
+                        depth = camera.allocate_image_depth()
+                        with wp.ScopedCapture(device=device) as capture:
+                            camera.update(state, depth_image=depth)
+                        depth.zero_()
+                        wp.capture_launch(capture.graph)
+                        check_views((depth.numpy(), render(camera)[1]), "robot", "props")
+
+                    camera.set_shape_group("props")
+                    check_views(render(camera), "props", "props")
+
+        with self.assertRaisesRegex(ValueError, "No views match"):
+            camera.set_shape_group("robot", cameras="missing")
+        with self.assertRaisesRegex(RuntimeError, "constructed with cameras or sites"):
+            SensorCamera(model).set_shape_group("robot")
 
     # --- Rendering output channels ---
 

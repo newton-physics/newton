@@ -25,6 +25,7 @@ from .types import (
     RenderConfig,
     RenderOrder,
     RenderState,
+    ShapeQuery,
     TextureData,
 )
 
@@ -74,7 +75,6 @@ class RenderContext:
         *,
         backend: Literal["warp", "optix"] = "warp",
         deformable_surface_mode: DeformableSurfaceMode = DeformableSurfaceMode.BOTH,
-        shape_group: str | None = None,
     ):
         """Create a render context for a Newton simulation model.
 
@@ -92,15 +92,8 @@ class RenderContext:
             backend: ``"warp"`` or ``"optix"``.
             deformable_surface_mode: Which deformable surfaces to upload: the simulation triangles,
                 the visual meshes, or both.
-            shape_group: Shape group to render, which must be in the shape BVH, or ``None`` for the
-                shapes of the ``shape_flags`` of :meth:`~newton.Model.bvh_build_shapes`. Requires ``backend="warp"``.
         """
-        if shape_group is not None:
-            if backend == "optix":
-                raise ValueError("The OptiX camera backend does not support shape_group")
-            model._get_bvh_query_shapes(shape_group)
         self._model = model
-        self._shape_group = shape_group
         self._deformable_surface_mode = deformable_surface_mode
         self._render_state = RenderState()
 
@@ -467,6 +460,8 @@ class RenderContext:
         view_ray_bundle: wp.array[wp.int32] | None = None,
         view_pinhole: wp.array[wp.vec4f] | None = None,
         view_clip: wp.array[wp.vec3f] | None = None,
+        shape_group: str | None = None,
+        view_shape_queries: wp.array[ShapeQuery] | None = None,
     ):
         """Raytrace the scene into the provided output images.
 
@@ -510,6 +505,9 @@ class RenderContext:
             hdr_color_image: Output linear HDR color buffer.
             config: Render settings for this render call. If ``None``, uses
                 default :class:`RenderConfig` settings.
+            shape_group: Shape group to render, or ``None`` for the shapes of the ``shape_flags`` of
+                :meth:`~newton.Model.bvh_build_shapes`. Requires ``backend="warp"``.
+            view_shape_queries: Shapes rendered by each view, shape ``(view_count,)``, instead of ``shape_group``.
         """
         model = self.model
         optix = None
@@ -552,7 +550,7 @@ class RenderContext:
                     "call model.bvh_build_shapes(state) for manually populated models."
                 )
             if model.shape_count > 0:
-                query_shapes = model._get_bvh_query_shapes(self._shape_group)
+                query_shapes = model._get_bvh_query_shapes(shape_group)
             has_shapes = model.bvh_shape_count_enabled > 0
             if has_shapes and (model.bvh_shapes is None or model.bvh_shapes_group_roots is None):
                 raise RuntimeError("Shape BVH is incomplete; rebuild it with model.bvh_build_shapes(state).")
@@ -589,6 +587,7 @@ class RenderContext:
             self._render_state.render_albedo = albedo_image is not None
             self._render_state.render_hdr_color = hdr_color_image is not None
             self._render_state.has_view_clip = view_clip is not None
+            self._render_state.has_view_shape_queries = view_shape_queries is not None
 
             # One view per camera transform; independent of the model world count.
             view_count = camera_transforms.shape[0]
@@ -717,6 +716,7 @@ class RenderContext:
                     view_ray_bundle,
                     view_pinhole,
                     view_clip,
+                    view_shape_queries,
                     # Shape BVH
                     model.bvh_shape_count_enabled if optix is None else 0,
                     optix.id if optix is not None else (model.bvh_shapes.id if model.bvh_shapes is not None else 0),

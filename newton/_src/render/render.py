@@ -18,6 +18,7 @@ from .types import (
     RenderConfig,
     RenderOrder,
     RenderState,
+    ShapeQuery,
     TextureData,
     WorldRenderFlag,
 )
@@ -574,6 +575,7 @@ def create_kernel(
         view_ray_bundle: wp.array[wp.int32],
         view_pinhole: wp.array[wp.vec4f],
         view_clip: wp.array[wp.vec3f],
+        view_shape_queries: wp.array[ShapeQuery],
         # Shapes BVH
         bvh_shapes_size: wp.int32,
         bvh_shapes_id: wp.handle,
@@ -677,6 +679,9 @@ def create_kernel(
             near = clip[0]
             far = wp.min(clip[1], far)
             planar_clip = clip[2] > 0.0
+
+        if wp.static(state.has_view_shape_queries):
+            shape_enabled = view_shape_queries[view_index].shapes
 
         camera_transform = camera_transforms[view_index]
         camera_forward = wp.vec3f(0.0)
