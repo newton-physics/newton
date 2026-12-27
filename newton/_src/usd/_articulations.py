@@ -14,8 +14,6 @@ from typing import TYPE_CHECKING, Any, Literal
 import numpy as np
 import warp as wp
 
-from ..sim.articulation import compute_2d_rotational_dofs, compute_3d_rotational_dofs
-from ..sim.enums import JointType
 from . import utils as usd
 from ._joint_plan import _ArticulationJointPlan
 from .schema_resolver import PrimType
@@ -27,51 +25,6 @@ if TYPE_CHECKING:
     from .schema_resolver import SchemaResolverManager
 
 logger = logging.getLogger(__name__)
-
-
-def _initial_joint_motion(builder: ModelBuilder, joint: int) -> wp.transform | None:
-    """Match ``eval_joint_motion`` for a scalar or D6 joint's initial pose."""
-    q_start = builder.joint_q_start[joint]
-    axis_start = builder.joint_qd_start[joint]
-    linear_count, angular_count = builder.joint_dof_dim[joint]
-    # D6 FK uses at most three linear coordinates and no rotation when more
-    # than three angular coordinates are present.
-    fk_linear_count = min(linear_count, 3)
-    fk_angular_count = angular_count if angular_count <= 3 else 0
-    q = builder.joint_q
-    if not (
-        any(q[q_start + i] != 0.0 for i in range(fk_linear_count))
-        or any(q[q_start + linear_count + i] != 0.0 for i in range(fk_angular_count))
-    ):
-        return None
-
-    position = wp.vec3()
-    for i in range(fk_linear_count):
-        position += builder.joint_axis[axis_start + i] * q[q_start + i]
-    q_start += linear_count
-    axis_start += linear_count
-    axes = builder.joint_axis
-    if angular_count == 1:
-        rotation = wp.quat_from_axis_angle(axes[axis_start], q[q_start])
-    elif angular_count == 2:
-        rotation, _ = compute_2d_rotational_dofs(
-            axes[axis_start], axes[axis_start + 1], q[q_start], q[q_start + 1], 0.0, 0.0
-        )
-    elif angular_count == 3:
-        rotation, _ = compute_3d_rotational_dofs(
-            axes[axis_start],
-            axes[axis_start + 1],
-            axes[axis_start + 2],
-            q[q_start],
-            q[q_start + 1],
-            q[q_start + 2],
-            0.0,
-            0.0,
-            0.0,
-        )
-    else:
-        rotation = wp.quat_identity()
-    return wp.transform(position, rotation)
 
 
 def _parse_articulations(
@@ -275,6 +228,10 @@ def _parse_articulations(
                         art_bodies.append(b)
                         path_body_map[body_data[child]["label"]] = b
 
+        placement = incoming_world_xform
+        if override_root_xform:
+            placement = placement * wp.transform_inverse(articulation_root_xform)
+
         # Each connected component of the joint graph becomes its own articulation.
         for component, sorted_joints in enumerate(joint_orders):
             articulation_joint_indices = []
@@ -303,156 +260,70 @@ def _parse_articulations(
                 )
                 articulation_joint_indices.append(base_joint_id)
 
-            # insert the remaining joints in topological order
+            # Insert the remaining joints in topological order. Root mobility
+            # overrides apply only to the first joint, not every world-facing edge.
             for joint_id, i in enumerate(sorted_joints):
-                if joint_edges[i][0] == -1:
-                    # Each world-facing joint needs the import placement, but root
-                    # mobility overrides apply only to the first joint.
-                    if joint_id == 0 and (base_joint is not None or floating is not None):
-                        # Get the child body of the root joint
-                        root_joint_child = joint_edges[sorted_joints[0]][1]
-                        if bodies_follow_joint_ordering:
-                            child_body = body_data[root_joint_child]
-                            child_body_id = path_body_map[child_body["label"]]
-                        else:
-                            child_body_id = art_bodies[root_joint_child]
-                        base_parent = parent_body
-                        # Compute parent_xform to preserve imported pose
-                        parent_xform = None
-                        if base_parent != -1:
-                            # When parent_body is specified, use incoming_world_xform as parent-relative offset
-                            parent_xform = incoming_world_xform
-                        else:
-                            # body_q is already in world space, use it directly
-                            parent_xform = builder.body_q[child_body_id]
-                        base_joint_id = builder._add_base_joint(
-                            child_body_id,
-                            floating=floating,
-                            base_joint=base_joint,
-                            parent=base_parent,
-                            parent_xform=parent_xform,
-                        )
-                        articulation_joint_indices.append(base_joint_id)
-                        group = merged_joint_groups.get(joint_names[i])
-                        if group is not None:
-                            processed_joints.update(group)
-                        else:
-                            processed_joints.add(joint_names[i])
-                        continue  # Skip parsing the USD's root joint
-                    # When body0 maps to world the physics API may resolve
-                    # localPose0 into world space (baking the non-body prim's
-                    # transform). JointDesc.body0 returns "" for non-rigid
-                    # targets, so we attempt to look up the prim directly.
-                    root_joint_desc = joint_descriptions[joint_names[i]]
-                    b0 = str(root_joint_desc.body0)
-                    b1 = str(root_joint_desc.body1)
-                    # Determine the world-facing side from this articulation's body set.
-                    # path_body_map includes previously imported articulations, so using
-                    # it here can misidentify the world-side path for the current root
-                    # joint when b0 references an external rigid body.
-                    if b0 not in body_ids:
-                        world_body_path = b0
-                    elif b1 not in body_ids:
-                        world_body_path = b1
+                name = joint_names[i]
+                group = merged_joint_groups.get(name)
+                is_world = joint_edges[i][0] == -1
+                if is_world and joint_id == 0 and (base_joint is not None or floating is not None):
+                    root_joint_child = joint_edges[i][1]
+                    if bodies_follow_joint_ordering:
+                        child_body_id = path_body_map[body_data[root_joint_child]["label"]]
                     else:
-                        # Defensive fallback; root joints should have exactly one side
-                        # outside the articulation.
-                        world_body_path = b0
-                    group = merged_joint_groups.get(joint_names[i])
-                    recovered_world_frame = False
-                    world_body_prim = stage.GetPrimAtPath(world_body_path) if world_body_path else None
-                    if world_body_prim is not None and world_body_prim.IsValid():
-                        world_body_xform = usd.get_transform(world_body_prim, local=False, xform_cache=xform_cache)
-                    elif root_joint_desc.type in (
-                        UsdPhysics.ObjectType.SphericalJoint,
-                        UsdPhysics.ObjectType.DistanceJoint,
-                    ):
-                        # Relative rotation or separated anchors cannot determine a
-                        # joint's world frame from its child without changing zero.
-                        # Their coordinates are initialized from the imported poses.
-                        world_body_xform = wp.transform_identity()
-                    elif (group is None or len(group) == 1) and root_joint_desc.type in (
-                        UsdPhysics.ObjectType.PrismaticJoint,
-                        UsdPhysics.ObjectType.RevoluteJoint,
-                    ):
-                        # A scalar joint has an authored zero even without a world-side prim.
-                        # Derive its missing coordinate from the placed child, not vice versa.
-                        world_body_xform = wp.transform_identity()
-                    else:
-                        # body0/body1 can resolve to world with an empty path (""),
-                        # leaving no world-side prim to query.
-                        # If the authored world-side local pose is identity, recover
-                        # the missing world-side frame from the resolved child body
-                        # pose and local poses so root-joint FK stays consistent with
-                        # imported body_q.
-                        # If the world-side local pose is non-identity, keep the
-                        # previous identity fallback: USD often bakes non-rigid world
-                        # anchors directly into localPose0/localPose1 in this case.
-                        _, child_local_id, parent_tf, child_tf = resolve_joint_parent_child(  # pyright: ignore[reportAssignmentType]
-                            root_joint_desc,
-                            body_ids,
-                            get_transforms=True,
-                        )
-                        assert parent_tf is not None and child_tf is not None
-                        identity_tf = wp.transform_identity()
-                        parent_pos = np.array(parent_tf.p, dtype=float)
-                        parent_quat = np.array(parent_tf.q, dtype=float)
-                        identity_pos = np.array(identity_tf.p, dtype=float)
-                        identity_quat = np.array(identity_tf.q, dtype=float)
-                        parent_pos_is_identity = np.allclose(parent_pos, identity_pos, atol=1e-6)
-                        # q and -q represent the same rotation
-                        parent_rot_is_identity = abs(np.dot(parent_quat, identity_quat)) > 1.0 - 1e-6
-                        if parent_pos_is_identity and parent_rot_is_identity and 0 <= child_local_id < len(body_labels):
-                            child_path = body_labels[child_local_id]
-                            child_prim = stage.GetPrimAtPath(child_path)
-                        else:
-                            child_prim = None
-                        if child_prim is not None and child_prim.IsValid():
-                            child_world_xform = usd.get_transform(child_prim, local=False, xform_cache=xform_cache)
-                            world_body_xform = child_world_xform * child_tf * wp.transform_inverse(parent_tf)
-                            recovered_world_frame = True
-                        else:
-                            world_body_xform = wp.transform_identity()
-                    root_frame_xform = (
-                        wp.transform_inverse(articulation_root_xform)
-                        if override_root_xform
-                        else wp.transform_identity()
+                        child_body_id = art_bodies[root_joint_child]
+                    base_joint_id = builder._add_base_joint(
+                        child_body_id,
+                        floating=floating,
+                        base_joint=base_joint,
+                        parent=parent_body,
+                        parent_xform=incoming_world_xform if parent_body != -1 else builder.body_q[child_body_id],
                     )
-                    root_incoming_xform = incoming_world_xform * root_frame_xform * world_body_xform
-                    if group is not None and len(group) > 1:
-                        joint = parse_merged_joints(group, incoming_xform=root_incoming_xform)
-                    else:
-                        joint = parse_joint(
-                            joint_descriptions[joint_names[i]],
-                            incoming_xform=root_incoming_xform,
+                    articulation_joint_indices.append(base_joint_id)
+                    processed_joints.update(group or (name,))
+                    continue
+
+                joint_desc = joint_descriptions[name]
+                joint_placement = None
+                world_body_prim = None
+                if is_world:
+                    # Use the articulation's body set, not the map that also
+                    # contains previously imported articulations.
+                    world_side = str(joint_desc.body0)
+                    if world_side in body_ids:
+                        world_side = str(joint_desc.body1)
+                    world_body_prim = stage.GetPrimAtPath(world_side) if world_side else None
+                    joint_placement = placement
+                    if world_body_prim:
+                        joint_placement = joint_placement * usd.get_transform(
+                            world_body_prim, local=False, xform_cache=xform_cache
                         )
-                    if (
-                        joint is not None
-                        and recovered_world_frame
-                        and builder.joint_parent[joint] == -1
-                        and builder.joint_type[joint] == JointType.D6
-                    ):
-                        motion = _initial_joint_motion(builder, joint)
-                        if motion is not None:
-                            # The recovered frame is at the child's initial pose, not
-                            # the joint's zero. Remove its motion before FK applies it.
-                            builder.joint_X_p[joint] = builder.joint_X_p[joint] * wp.transform_inverse(motion)
+
+                if group is not None and len(group) > 1:
+                    joint = parse_merged_joints(group, incoming_xform=joint_placement)
                 else:
-                    group = merged_joint_groups.get(joint_names[i])
-                    if group is not None and len(group) > 1:
-                        joint = parse_merged_joints(group)
-                    else:
-                        joint = parse_joint(
-                            joint_descriptions[joint_names[i]],
-                        )
-                if joint is not None:
-                    articulation_joint_indices.append(joint)
-                    processed_joints.add(joint_names[i])
-                    # Mark all paths in the group as processed
-                    group = merged_joint_groups.get(joint_names[i])
-                    if group is not None:
-                        for gp in group:
-                            processed_joints.add(gp)
+                    joint = parse_joint(joint_desc, incoming_xform=joint_placement)
+                if joint is None:
+                    continue
+
+                if (
+                    joint_placement is not None
+                    and not world_body_prim
+                    and builder.joint_parent[joint] == -1
+                    and builder.joint_dof_dim[joint] == (0, 0)
+                ):
+                    # Keep the existing identity-world-frame fallback for welds.
+                    # Moving joints instead use their authored zero and put
+                    # the child pose's relative motion in joint_q.
+                    anchor = builder.joint_X_p[joint]
+                    if (
+                        np.allclose(anchor.p, joint_placement.p, rtol=0.0, atol=1e-6)
+                        and abs(wp.dot(anchor.q, joint_placement.q)) > 1.0 - 1e-6
+                    ):
+                        builder.joint_X_p[joint] = builder.body_q[builder.joint_child[joint]] * builder.joint_X_c[joint]
+
+                articulation_joint_indices.append(joint)
+                processed_joints.update(group or (name,))
 
             # Create the articulation from all collected joints
             if articulation_joint_indices:

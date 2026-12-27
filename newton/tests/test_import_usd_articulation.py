@@ -642,79 +642,153 @@ def Xform "Root" (
                             )
 
     @requires("pxr.Usd")
-    def test_world_scalar_without_state_preserves_zero_and_limits(self):
-        """Infer an unauthored scalar position without translating its authored zero."""
-        from pxr import Gf, Usd, UsdGeom, UsdPhysics
+    def test_world_joint_placement_preserves_zero_and_initial_motion(self):
+        """Keep world anchors fixed while placing body poses and resolving joint state."""
+        from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
 
-        placement = wp.transform((2.0, -1.0, 3.0), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.5))
-        for angular in (False, True):
-            for reversed_joint in (False, True):
-                with self.subTest(angular=angular, reversed_joint=reversed_joint):
+        def add_body(stage, name, pose):
+            body = UsdGeom.Xform.Define(stage, f"/Root/{name}")
+            body.AddTranslateOp().Set(Gf.Vec3d(*pose.p))
+            body.AddOrientOp().Set(Gf.Quatf(pose.q[3], Gf.Vec3f(*pose.q[:3])))
+            UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+            mass = UsdPhysics.MassAPI.Apply(body.GetPrim())
+            mass.CreateMassAttr(1.0)
+            mass.CreateDiagonalInertiaAttr(Gf.Vec3f(0.1))
+            return body.GetPath()
+
+        def attach(joint, body, reverse):
+            (joint.CreateBody0Rel() if reverse else joint.CreateBody1Rel()).SetTargets([body])
+
+        def assert_pose(actual, expected):
+            np.testing.assert_allclose(actual[:3], expected.p, atol=1.0e-5)
+            self.assertAlmostEqual(abs(float(np.dot(actual[3:], expected.q))), 1.0, places=5)
+
+        identity = wp.transform_identity()
+        placed = wp.transform((2.0, -1.0, 3.0), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.5))
+        spin = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.4)
+        cases = (
+            (JointType.PRISMATIC, ("X",), (0.4, 0.0, 0.0), identity.q),
+            (JointType.REVOLUTE, ("X",), (0.0, 0.0, 0.0), spin),
+            (JointType.D6, ("X", "Y"), (0.4, 0.25, 0.0), identity.q),
+            (JointType.BALL, (), (0.0, 0.0, 0.0), spin),
+            (JointType.DISTANCE, (), (0.4, 0.0, 0.0), spin),
+        )
+        for kind, axes, position, rotation in cases:
+            # Exercise reversed endpoints, both distance root positions, and a
+            # merged joint whose source axes are not orthogonal.
+            for variant in (False, True):
+                first = kind == JointType.DISTANCE and variant
+                reverse = kind in (JointType.PRISMATIC, JointType.REVOLUTE, JointType.BALL) and variant
+                skewed = kind == JointType.D6 and variant
+                secondary_frame = Gf.Rotation(Gf.Vec3d(0.0, 0.0, 1.0), -30.0 if skewed else 0.0)
+                y_offset = secondary_frame.TransformDir(Gf.Vec3d(0.0, position[1], 0.0))
+                sign = -1.0 if reverse else 1.0
+                for authored in (False, True):
                     stage = Usd.Stage.CreateInMemory()
                     UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
                     UsdPhysics.Scene.Define(stage, "/Scene")
                     root = UsdGeom.Xform.Define(stage, "/Root")
                     UsdPhysics.ArticulationRootAPI.Apply(root.GetPrim())
+                    if not first:
+                        support = add_body(stage, "Support", wp.transform((0.0, 2.0, 0.0), identity.q))
+                        fixed = UsdPhysics.FixedJoint.Define(stage, "/Root/A")
+                        attach(fixed, support, False)
+                        fixed.CreateLocalPos0Attr().Set(Gf.Vec3f(0.0, 2.0, 0.0))
 
-                    def add_body(name):
-                        body = UsdGeom.Xform.Define(stage, f"/Root/{name}")
-                        UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
-                        mass = UsdPhysics.MassAPI.Apply(body.GetPrim())
-                        mass.CreateMassAttr(1.0)
-                        mass.CreateDiagonalInertiaAttr(Gf.Vec3f(0.1))
-                        return body
+                    pose = wp.transform(tuple(Gf.Vec3d(position[0], 0.0, position[2]) + y_offset), rotation)
+                    body = add_body(stage, "Moved", pose)
+                    tip_local = wp.transform((0.0, 0.0, 0.5), identity.q)
+                    tip = UsdPhysics.FixedJoint.Define(stage, "/Root/TipJoint")
+                    tip.CreateBody0Rel().SetTargets([body])
+                    tip.CreateBody1Rel().SetTargets([add_body(stage, "Tip", pose * tip_local)])
+                    tip.CreateLocalPos0Attr().Set(Gf.Vec3f(*tip_local.p))
 
-                    first = add_body("First")
-                    first.AddTranslateOp().Set(Gf.Vec3d(0.0, 2.0, 0.0))
-                    first_joint = UsdPhysics.FixedJoint.Define(stage, "/Root/A")
-                    first_joint.CreateBody1Rel().SetTargets([first.GetPath()])
-                    first_joint.CreateLocalPos0Attr().Set(Gf.Vec3f(0.0, 2.0, 0.0))
-
-                    moved = add_body("Moved")
-                    tip = add_body("Tip")
-                    if angular:
-                        moved.AddRotateXOp().Set(math.degrees(0.4))
-                        tip.AddRotateXOp().Set(math.degrees(0.4))
-                        scalar = UsdPhysics.RevoluteJoint.Define(stage, "/Root/B")
+                    expected_limits = ([], [])
+                    if axes:
+                        angular = kind == JointType.REVOLUTE
+                        joint_class = UsdPhysics.RevoluteJoint if angular else UsdPhysics.PrismaticJoint
+                        initial = [sign * 0.4, 0.25][: len(axes)]
+                        expected_limits = ([min(0.0, sign)] * len(axes), [max(0.0, sign)] * len(axes))
+                        for i, axis in enumerate(axes):
+                            joint = joint_class.Define(stage, f"/Root/B{i}")
+                            attach(joint, body, reverse)
+                            joint.CreateAxisAttr(axis)
+                            if skewed and i == 1:
+                                joint.CreateLocalRot0Attr(Gf.Quatf(secondary_frame.GetQuat()))
+                                joint.CreateLocalRot1Attr(Gf.Quatf(secondary_frame.GetQuat()))
+                            scale = 180.0 / math.pi if angular else 1.0
+                            joint.CreateLowerLimitAttr(expected_limits[0][i] * scale)
+                            joint.CreateUpperLimitAttr(expected_limits[1][i] * scale)
+                            state = "angular" if angular else "linear"
+                            UsdPhysics.DriveAPI.Apply(joint.GetPrim(), state).CreateStiffnessAttr(10.0)
+                            if authored and i == 0:
+                                # Authored zero wins over the offset in the body pose.
+                                joint.GetPrim().CreateAttribute(
+                                    f"state:{state}:physics:position", Sdf.ValueTypeNames.Float, custom=True
+                                ).Set(0.0)
+                                initial[0] = 0.0
+                        expected = pose
+                        if authored:
+                            expected = wp.transform(tuple(y_offset), identity.q)
+                        zero = [0.0] * len(axes)
                     else:
-                        moved.AddTranslateOp().Set(Gf.Vec3d(0.4, 0.0, 0.0))
-                        tip.AddTranslateOp().Set(Gf.Vec3d(0.4, 0.0, 0.0))
-                        scalar = UsdPhysics.PrismaticJoint.Define(stage, "/Root/B")
-                    tip_joint = UsdPhysics.FixedJoint.Define(stage, "/Root/TipJoint")
-                    tip_joint.CreateBody0Rel().SetTargets([moved.GetPath()])
-                    tip_joint.CreateBody1Rel().SetTargets([tip.GetPath()])
-                    (scalar.CreateBody0Rel() if reversed_joint else scalar.CreateBody1Rel()).SetTargets([moved.GetPath()])
-                    scalar.CreateAxisAttr("X")
-                    sign = -1.0 if reversed_joint else 1.0
-                    limit = math.degrees(1.0) if angular else 1.0
-                    scalar.CreateLowerLimitAttr(-limit if reversed_joint else 0.0)
-                    scalar.CreateUpperLimitAttr(0.0 if reversed_joint else limit)
+                        joint_class = UsdPhysics.SphericalJoint if kind == JointType.BALL else UsdPhysics.DistanceJoint
+                        joint = joint_class.Define(stage, "/Root/B0")
+                        attach(joint, body, reverse)
+                        if authored:
+                            # The scalar PhysX state property does not encode ball/distance motion.
+                            joint.GetPrim().CreateAttribute(
+                                "state:angular:physics:position", Sdf.ValueTypeNames.Float, custom=True
+                            ).Set(80.0)
+                        if kind == JointType.BALL:
+                            initial, zero = list(rotation), list(identity.q)
+                        else:
+                            joint.CreateMinDistanceAttr(0.2)
+                            joint.CreateMaxDistanceAttr(0.8)
+                            expected_limits = ([0.2], [0.8])
+                            initial, zero = list(pose), list(identity)
+                        expected = pose
 
-                    builder = newton.ModelBuilder()
-                    result = builder.add_usd(stage, xform=placement, load_visual_shapes=False)
-                    joint = result["path_joint_map"]["/Root/B"]
-                    body = result["path_body_map"]["/Root/Moved"]
-                    model = builder.finalize(device="cpu")
-                    state = model.state()
-                    q = model.joint_q.numpy()
-                    start = int(model.joint_q_start.numpy()[joint])
-                    axis = int(model.joint_qd_start.numpy()[joint])
-                    self.assertAlmostEqual(float(q[start]), sign * 0.4, places=5)
-                    self.assertAlmostEqual(float(model.joint_limit_lower.numpy()[axis]), min(sign, 0.0), places=5)
-                    self.assertAlmostEqual(float(model.joint_limit_upper.numpy()[axis]), max(sign, 0.0), places=5)
-
-                    for position in (0.4, 0.0, 1.0):
-                        q[start] = sign * position
-                        newton.eval_fk(model, wp.array(q, dtype=wp.float32, device="cpu"), model.joint_qd, state)
-                        actual = state.body_q.numpy()[body]
-                        motion = (
-                            wp.transform(wp.vec3(), wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), position))
-                            if angular
-                            else wp.transform((position, 0.0, 0.0), wp.quat_identity())
-                        )
-                        expected = placement * motion
-                        np.testing.assert_allclose(actual[:3], expected.p, atol=1.0e-5)
-                        self.assertAlmostEqual(abs(float(np.dot(actual[3:], expected.q))), 1.0, places=5)
+                    for placement in (identity, placed):
+                        with self.subTest(kind=kind, variant=variant, authored=authored, placed=placement):
+                            builder = newton.ModelBuilder()
+                            result = builder.add_usd(
+                                stage,
+                                xform=placement,
+                                schema_resolvers=[SchemaResolverPhysx()],
+                                load_visual_shapes=False,
+                            )
+                            joint_id = result["path_joint_map"]["/Root/B0"]
+                            self.assertEqual(builder.joint_parent[joint_id], -1)
+                            self.assertEqual(builder.joint_type[joint_id], kind)
+                            if first:
+                                self.assertEqual(joint_id, 0)
+                            else:
+                                self.assertGreater(joint_id, result["path_joint_map"]["/Root/A"])
+                            assert_pose(builder.joint_X_p[joint_id], placement)
+                            model = builder.finalize(device="cpu")
+                            q = model.joint_q.numpy()
+                            start = builder.joint_q_start[joint_id]
+                            offset = builder.joint_qd_start[joint_id]
+                            dofs = slice(offset, offset + len(expected_limits[0]))
+                            np.testing.assert_allclose(q[start : start + len(initial)], initial, atol=1.0e-5)
+                            np.testing.assert_allclose(model.joint_limit_lower.numpy()[dofs], expected_limits[0])
+                            np.testing.assert_allclose(model.joint_limit_upper.numpy()[dofs], expected_limits[1])
+                            if axes:
+                                np.testing.assert_allclose(model.joint_target_q.numpy()[dofs], 0.0)
+                            state = model.state()
+                            moved = result["path_body_map"]["/Root/Moved"]
+                            tip_id = result["path_body_map"]["/Root/Tip"]
+                            assert_pose(state.body_q.numpy()[moved], placement * pose)
+                            newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+                            actual = state.body_q.numpy()
+                            assert_pose(actual[moved], placement * expected)
+                            assert_pose(actual[tip_id], placement * expected * tip_local)
+                            q[start : start + len(zero)] = zero
+                            newton.eval_fk(model, wp.array(q, dtype=wp.float32, device="cpu"), model.joint_qd, state)
+                            actual = state.body_q.numpy()
+                            assert_pose(actual[moved], placement)
+                            assert_pose(actual[tip_id], placement * tip_local)
 
     @staticmethod
     def _world_ball_stage(*, first, reverse, offset_frames):
@@ -1105,6 +1179,14 @@ def Xform "Root" (
                             joint = joint_class.Define(stage, f"/Root/Right{suffix}")
                             relationship = joint.CreateBody0Rel() if reverse else joint.CreateBody1Rel()
                             relationship.SetTargets(["/Root/Right"])
+                            # The empty endpoint's anchor is authored in stage world space.
+                            world_side = int(reverse)
+                            joint.GetPrim().GetAttribute(f"physics:localPos{world_side}").Set(
+                                Gf.Vec3f(root_translation)
+                            )
+                            joint.GetPrim().GetAttribute(f"physics:localRot{world_side}").Set(
+                                Gf.Quatf(root_rotation.GetQuat())
+                            )
                             joint.CreateAxisAttr().Set(axis)
                             joint.GetPrim().CreateAttribute(
                                 f"state:{state_name}:physics:position", Sdf.ValueTypeNames.Float, custom=True
@@ -1229,15 +1311,15 @@ def Xform "Root" (
 
     @requires("pxr.Usd")
     def test_later_merged_world_joint_initial_motion_matches_fk_axis_counts(self):
-        """Recover the initial pose using only coordinates evaluated by FK."""
+        """Keep the authored anchor when FK cannot represent every merged coordinate."""
         from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
 
         placed = wp.transform(wp.vec3(4.0, -3.0, 2.0), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.5))
         cases = (
             # The fourth X coordinate is accepted but not evaluated by D6 FK.
-            ("four_linear", "XYZX", (0.0, 0.0, 0.0, 0.2), "", (), (0.2, 0.0, 0.0), 0.0, (0.2, 0.0, 0.0), 0.0, 3),
-            ("one_linear", "X", (0.1,), "Z", (0.3,), (0.1, 0.0, 0.0), 0.3, (0.0, 0.0, 0.0), 0.0, None),
-            ("two_linear", "XY", (0.1, -0.15), "Z", (0.3,), (0.1, -0.15, 0.0), 0.3, (0.0, 0.0, 0.0), 0.0, None),
+            ("four_linear", "XYZX", (0.0, 0.0, 0.0, 0.2), "", (), (0.2, 0.0, 0.0), 0.0, (0.0, 0.0, 0.0), 0.0, 3),
+            ("one_linear", "X", (0.1,), "Z", (0.3,), (0.1, 0.0, 0.0), 0.3, (0.1, 0.0, 0.0), 0.3, None),
+            ("two_linear", "XY", (0.1, -0.15), "Z", (0.3,), (0.1, -0.15, 0.0), 0.3, (0.1, -0.15, 0.0), 0.3, None),
             (
                 "three_linear",
                 "XYZ",
@@ -1246,8 +1328,8 @@ def Xform "Root" (
                 (0.3,),
                 (0.1, -0.15, 0.25),
                 0.3,
-                (0.0, 0.0, 0.0),
-                0.0,
+                (0.1, -0.15, 0.25),
+                0.3,
                 None,
             ),
             (
@@ -1258,8 +1340,8 @@ def Xform "Root" (
                 (0.3,),
                 (0.3, -0.15, 0.25),
                 0.3,
-                (0.2, 0.0, 0.0),
-                0.0,
+                (0.1, -0.15, 0.25),
+                0.3,
                 3,
             ),
             (
@@ -1271,7 +1353,7 @@ def Xform "Root" (
                 (0.0, 0.0, 0.0),
                 0.3,
                 (0.0, 0.0, 0.0),
-                0.0,
+                0.3,
                 3,
             ),
             # FK leaves rotation at identity when more than three angular axes exist.
@@ -1283,8 +1365,8 @@ def Xform "Root" (
                 (0.2, -0.15, 0.25, 0.4),
                 (0.3, 0.0, 0.0),
                 0.3,
-                (0.3 - 0.1 * math.cos(0.3), -0.1 * math.sin(0.3), 0.0),
-                0.3,
+                (0.1, 0.0, 0.0),
+                0.0,
                 1,
             ),
         )
@@ -1296,8 +1378,8 @@ def Xform "Root" (
             angular_q,
             position,
             angle,
-            zero_pos,
-            zero_angle,
+            fk_position,
+            fk_angle,
             ignored,
         ) in cases:
             with self.subTest(case=name):
@@ -1366,7 +1448,7 @@ def Xform "Root" (
                 assert_pose(state.body_q.numpy()[right], position, angle, placement)
                 newton.eval_fk(model, model.joint_q, model.joint_qd, state)
                 initial = state.body_q.numpy()[right].copy()
-                assert_pose(initial, position, angle, placement)
+                assert_pose(initial, fk_position, fk_angle, placement)
 
                 changed = q.copy()
                 changed[start + (ignored if ignored is not None else 0)] += 0.125
@@ -1380,7 +1462,7 @@ def Xform "Root" (
 
                 q[start : start + count] = 0.0
                 newton.eval_fk(model, wp.array(q, dtype=wp.float32, device="cpu"), model.joint_qd, state)
-                assert_pose(state.body_q.numpy()[right], zero_pos, zero_angle, placement)
+                assert_pose(state.body_q.numpy()[right], (0.0, 0.0, 0.0), 0.0, placement)
 
     @requires("pxr.Usd")
     def test_import_placement_does_not_move_body_relative_joint_frames(self):
