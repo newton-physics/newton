@@ -18,7 +18,6 @@ from .types import (
     RenderConfig,
     RenderOrder,
     RenderState,
-    ShapeQuery,
     TextureData,
     WorldRenderFlag,
 )
@@ -575,13 +574,13 @@ def create_kernel(
         view_ray_bundle: wp.array[wp.int32],
         view_pinhole: wp.array[wp.vec4f],
         view_clip: wp.array[wp.vec3f],
-        view_shape_queries: wp.array[ShapeQuery],
         # Shapes BVH
         bvh_shapes_size: wp.int32,
         bvh_shapes_id: wp.handle,
         bvh_shapes_group_roots: wp.array[wp.int32],
         # Shapes
-        shape_enabled: wp.array[wp.uint32],
+        query_shapes: wp.array2d[wp.uint32],
+        query_rows: wp.array[wp.int32],
         shape_types: wp.array[wp.int32],
         shape_sizes: wp.array[wp.vec3f],
         shape_colors: wp.array[wp.vec3f],
@@ -680,8 +679,13 @@ def create_kernel(
             far = wp.min(clip[1], far)
             planar_clip = clip[2] > 0.0
 
-        if wp.static(state.has_view_shape_queries):
-            shape_enabled = view_shape_queries[view_index].shapes
+        query_row = 0
+        if wp.static(state.has_query_rows):
+            if wp.static(state.query_rows_by_world):
+                query_row = query_rows[world_index]
+            else:
+                query_row = query_rows[view_index]
+        shape_enabled = query_shapes[query_row]
 
         camera_transform = camera_transforms[view_index]
         camera_forward = wp.vec3f(0.0)

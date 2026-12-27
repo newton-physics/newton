@@ -214,7 +214,8 @@ class RenderState:
     render_albedo: bool = False
     render_hdr_color: bool = False
     has_view_clip: bool = False
-    has_view_shape_queries: bool = False
+    has_query_rows: bool = False
+    query_rows_by_world: bool = False
 
 
 @dataclass(unsafe_hash=True)
@@ -231,13 +232,6 @@ class ClearData:
     """Normal vector written to the normal output."""
     clear_albedo: int = 0
     """Packed RGBA value written to the albedo output."""
-
-
-@wp.struct
-class ShapeQuery:
-    """Shapes a view renders: the shape index of each shape BVH entry, or ``0xFFFFFFFF`` to skip it."""
-
-    shapes: wp.array[wp.uint32]
 
 
 @wp.struct

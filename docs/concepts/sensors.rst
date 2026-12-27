@@ -190,14 +190,15 @@ groups in :attr:`ModelBuilder.BvhConfig.shape_groups <newton.ModelBuilder.BvhCon
 
 Groups cannot be added to the BVH by a query: querying a group that is not in it raises an error.
 
-The cameras of one :class:`~newton.sensors.SensorCamera` can also render different groups. Select the group of some
-views of a sensor constructed with ``cameras`` or ``sites`` with :meth:`~newton.sensors.SensorCamera.set_shape_group`,
-or the group of all views of one call with the ``shape_group`` argument of :meth:`~newton.sensors.SensorCamera.update`:
+One :class:`~newton.sensors.SensorCamera` can also render different groups in different worlds and, if constructed with
+``cameras`` or ``sites``, for each of those. Select them with :meth:`~newton.sensors.SensorCamera.set_shape_group`, or
+the group of all views of one call with the ``shape_group`` argument of :meth:`~newton.sensors.SensorCamera.update`:
 
 .. code-block:: python
 
    cameras = SensorCamera(model, cameras=["*/wrist", "*/head"], width=64, height=64)
    cameras.set_shape_group("terrain", cameras="*/wrist")  # the head cameras keep the sensor's group
+   cameras.set_shape_group("lidar", cameras="*/wrist", worlds=[0, 2])  # only in these worlds
    cameras.update(state, depth_image=depth)
 
    scanner.update(state, transforms, rays, depth_image=depth, shape_group="terrain")

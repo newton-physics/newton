@@ -2273,19 +2273,63 @@ class TestSensorCamera(unittest.TestCase):
 
                     if wp.get_device(device).is_cuda and wp.is_mempool_enabled(device):
                         depth = camera.allocate_image_depth()
+                        camera.set_shape_group("robot", cameras="head")
+                        camera.set_shape_group("props", cameras="head")
                         with wp.ScopedCapture(device=device) as capture:
                             camera.update(state, depth_image=depth)
                         depth.zero_()
                         wp.capture_launch(capture.graph)
                         check_views((depth.numpy(), render(camera)[1]), "robot", "props")
 
+                    # One camera renders different groups in different worlds.
                     camera.set_shape_group("props")
                     check_views(render(camera), "props", "props")
+                    camera.set_shape_group("robot", cameras="wrist", worlds=[1])
+                    robot = is_wrist & (camera.view_world.numpy() == 1)
+                    for actual, props, robots in zip(render(camera), expected["props"], expected["robot"], strict=True):
+                        np.testing.assert_array_equal(actual, np.where(robot[:, None, None], robots, props))
+
+                    # A sensor without cameras selects by world, also with views of repeated and disabled worlds.
+                    unbound = SensorCamera(model, shape_group="props")
+                    unbound.set_shape_group("robot", worlds=[0])
+                    view_worlds = [1, 0, 1, -1]
+                    poses = wp.array([wp.transform_identity()] * 4, dtype=wp.transformf, device=device)
+                    rays = SensorCamera.compute_camera_rays_pinhole(1, 1, fov=0.8, device=device)
+                    depth = unbound.allocate_image_depth(4, 1, 1)
+                    world_indices = wp.array(view_worlds, dtype=wp.int32, device=device)
+                    unbound.update(state, poses, rays, depth_image=depth, world_indices=world_indices)
+                    np.testing.assert_allclose(depth.numpy().ravel(), [2.45, 1.45, 2.45, 0.0], atol=1.0e-4)
+                    unbound.update(state, poses[:2], rays, depth_image=depth[:2])
+                    np.testing.assert_allclose(depth.numpy().ravel()[:2], [1.45, 2.45], atol=1.0e-4)
 
         with self.assertRaisesRegex(ValueError, "No views match"):
             camera.set_shape_group("robot", cameras="missing")
         with self.assertRaisesRegex(RuntimeError, "constructed with cameras or sites"):
-            SensorCamera(model).set_shape_group("robot")
+            unbound.set_shape_group("robot", cameras="wrist")
+        with self.assertRaisesRegex(ValueError, "worlds must be in"):
+            unbound.set_shape_group("robot", worlds=[2])
+
+    def test_shape_group_without_shapes_renders_particles(self) -> None:
+        """Render particles when the shape BVH is empty, with one shape group or one per world."""
+        world = newton.ModelBuilder()
+        world.add_shape_sphere(-1, radius=0.1, cfg=newton.ModelBuilder.ShapeConfig(is_visible=False))
+        world.add_particle(pos=wp.vec3(0.0, 0.0, -2.0), vel=wp.vec3(0.0), mass=1.0, radius=0.25)
+        builder = newton.ModelBuilder()
+        builder.replicate(world, 2)
+        builder.add_shape_group("empty")
+        builder.default_bvh_cfg.shape_groups = ("empty",)
+        for device in get_test_devices():
+            model = builder.finalize(device=device)
+            self.assertEqual(model.bvh_shape_count_enabled, 0)
+            camera = SensorCamera(model)
+            poses = wp.array([wp.transform_identity()] * 2, dtype=wp.transformf, device=device)
+            rays = SensorCamera.compute_camera_rays_pinhole(1, 1, fov=0.8, device=device)
+            for worlds in ([0], None):
+                with self.subTest(device=str(device), worlds=worlds):
+                    camera.set_shape_group("empty", worlds=worlds)
+                    depth = camera.allocate_image_depth(2, 1, 1)
+                    camera.update(model.state(), poses, rays, depth_image=depth)
+                    np.testing.assert_allclose(depth.numpy().ravel(), 1.75, atol=1.0e-4)
 
     # --- Rendering output channels ---
 
