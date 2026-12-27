@@ -570,7 +570,7 @@ def _finite_non_negative(name: str, value) -> float:
     """Return ``value`` as a float, raising :class:`ValueError` unless it is finite and non-negative."""
     try:
         value = float(value)
-    except (TypeError, ValueError) as exc:
+    except (OverflowError, TypeError, ValueError) as exc:
         raise ValueError(f"{name} must be finite and non-negative") from exc
     if not np.isfinite(value) or value < 0.0:
         raise ValueError(f"{name} must be finite and non-negative")
@@ -581,7 +581,7 @@ def _finite_positive(name: str, value) -> float:
     """Return ``value`` as a float, raising :class:`ValueError` unless it is finite and positive."""
     try:
         value = float(value)
-    except (TypeError, ValueError) as exc:
+    except (OverflowError, TypeError, ValueError) as exc:
         raise ValueError(f"{name} must be finite and positive") from exc
     if not np.isfinite(value) or value <= 0.0:
         raise ValueError(f"{name} must be finite and positive")

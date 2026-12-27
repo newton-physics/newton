@@ -1619,11 +1619,12 @@ class TestSteelPrivateApi(unittest.TestCase):
         self.assertIs(solver.warn_constraint_overflow, False)
         with self.assertRaisesRegex(ValueError, "velocity_drive_mode must be 'freeze' or 'active'"):
             SolverSteel(model, velocity_drive_mode="frozen")
-        non_finite = (float("nan"), float("inf"))
+        # The integer is too large to convert to a float.
+        unrepresentable = (float("nan"), float("inf"), -(10**400))
         for name, bound, values in (
-            ("baumgarte", "non-negative", (-1.0, *non_finite)),
-            ("cfm", "non-negative", (-1.0, *non_finite)),
-            ("relaxation", "positive", (-1.0, 0.0, *non_finite)),
+            ("baumgarte", "non-negative", (-1.0, *unrepresentable)),
+            ("cfm", "non-negative", (-1.0, *unrepresentable)),
+            ("relaxation", "positive", (-1.0, 0.0, *unrepresentable)),
         ):
             for value in values:
                 with self.subTest(option=name, value=value):
