@@ -7532,45 +7532,63 @@ class TestMuJoCoContactForce(unittest.TestCase):
     GRAVITY = 9.81
 
     def test_static_filter_world_wrench_uses_world_origin(self):
-        """World-shape force and contact points stay world-referenced on both backends."""
+        """Match mask-only contact wrenches when a world box needs a proxy body."""
         builder = newton.ModelBuilder()
         body = builder.add_body(xform=wp.transform((2.0, 0.0, 0.19), wp.quat_identity()))
-        allowed = builder.add_shape_sphere(body, radius=0.1)
-        denied = builder.add_shape_sphere(body, xform=wp.transform((10.0, 0.0, 0.0), wp.quat_identity()), radius=0.1)
-        static = builder.add_shape_sphere(-1, xform=wp.transform((2.0, 0.0, 0.0), wp.quat_identity()), radius=0.1)
+        allowed = builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.1)
+        denied = builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.1, cfg=newton.ModelBuilder.ShapeConfig(density=0.0))
+        static = builder.add_shape_box(
+            -1, xform=wp.transform((2.0, 0.0, 0.0), wp.quat_identity()), hx=0.1, hy=0.1, hz=0.1
+        )
         builder.add_shape_collision_filter_pair(static, denied)
+        mask_model = builder.finalize(device="cpu")
+        # Exceed the exact-mask search limit without adding any eligible contacts.
         disabled = newton.ModelBuilder.ShapeConfig(collision_group=0)
         for i in range(254):
             builder.add_shape_sphere(
                 -1, xform=wp.transform((100.0 + i, 0.0, 0.0), wp.quat_identity()), radius=0.01, cfg=disabled
             )
-        model = builder.finalize(device="cpu")
+        fallback_model = builder.finalize(device="cpu")
+
         for use_mujoco_cpu in (False, True):
-            with self.subTest(use_mujoco_cpu=use_mujoco_cpu):
-                solver = SolverMuJoCo(model, use_mujoco_contacts=True, use_mujoco_cpu=use_mujoco_cpu)
-                contacts = newton.Contacts(solver.get_max_contact_count(), 0, device="cpu")
-                observables = solver.observables(
-                    contacts=contacts, kinds={newton.solvers.SolverBase.ObservableKind.CONTACT_F}
-                )
-                state = model.state()
-                solver.step(state, model.state(), model.control(), contacts, 0.002, observables=observables)
-                count = int(contacts.rigid_contact_count.numpy()[0])
-                self.assertEqual(count, 1)
-                self.assertEqual(int(contacts.rigid_contact_shape0.numpy()[0]), static)
-                self.assertEqual(int(contacts.rigid_contact_shape1.numpy()[0]), allowed)
-                wrench = observables.contact_f.numpy()[0]
-                self.assertGreater(np.linalg.norm(wrench[:3]), 1.0)
-                if use_mujoco_cpu:
-                    position = solver.mj_data.contact.pos[0]
-                    distance = solver.mj_data.contact.dist[0]
-                else:
-                    position = solver.mjw_data.contact.pos.numpy()[0]
-                    distance = solver.mjw_data.contact.dist.numpy()[0]
-                np.testing.assert_allclose(wrench[3:], np.cross(position, wrench[:3]), rtol=1e-5, atol=1e-5)
-                expected_point = position - 0.5 * distance * contacts.rigid_contact_normal.numpy()[0]
-                np.testing.assert_allclose(
-                    contacts.rigid_contact_point0.numpy()[0], expected_point, rtol=1e-5, atol=1e-5
-                )
+            total_wrenches = []
+            for fallback, model in enumerate((mask_model, fallback_model)):
+                with self.subTest(use_mujoco_cpu=use_mujoco_cpu, fallback=bool(fallback)):
+                    solver = SolverMuJoCo(model, use_mujoco_contacts=True, use_mujoco_cpu=use_mujoco_cpu)
+                    mapping = solver.mjc_geom_to_newton_shape.numpy()[0]
+                    static_geom = np.flatnonzero(mapping == static)[0]
+                    self.assertEqual(bool(solver.mj_model.geom_bodyid[static_geom]), bool(fallback))
+                    contacts = newton.Contacts(solver.get_max_contact_count(), 0, device="cpu")
+                    observables = solver.observables(
+                        contacts=contacts, kinds={newton.solvers.SolverBase.ObservableKind.CONTACT_F}
+                    )
+                    solver.step(model.state(), model.state(), model.control(), contacts, 0.002, observables=observables)
+                    count = int(contacts.rigid_contact_count.numpy()[0])
+                    self.assertGreater(count, 0)
+                    np.testing.assert_array_equal(contacts.rigid_contact_shape0.numpy()[:count], static)
+                    np.testing.assert_array_equal(contacts.rigid_contact_shape1.numpy()[:count], allowed)
+                    wrenches = observables.contact_f.numpy()[:count]
+                    total = wrenches.sum(axis=0)
+                    self.assertLess(total[2], -1.0)
+                    # A vertical force at x=2 has a y moment of -2 Fz about the world origin.
+                    np.testing.assert_allclose(total[4], -2.0 * total[2], rtol=1e-5, atol=1e-5)
+                    if use_mujoco_cpu:
+                        position = solver.mj_data.contact.pos[:count]
+                        distance = solver.mj_data.contact.dist[:count]
+                    else:
+                        position = solver.mjw_data.contact.pos.numpy()[:count]
+                        distance = solver.mjw_data.contact.dist.numpy()[:count]
+                    np.testing.assert_allclose(
+                        wrenches[:, 3:], np.cross(position, wrenches[:, :3]), rtol=1e-5, atol=1e-5
+                    )
+                    normal = contacts.rigid_contact_normal.numpy()[:count]
+                    expected_point = position - 0.5 * distance[:, None] * normal
+                    np.testing.assert_allclose(
+                        contacts.rigid_contact_point0.numpy()[:count], expected_point, rtol=1e-5, atol=1e-5
+                    )
+                    total_wrenches.append(total)
+            if len(total_wrenches) == 2:
+                np.testing.assert_allclose(*total_wrenches, rtol=1e-5, atol=1e-5)
 
     def test_geometry_export(self):
         """Keep geometry-only contact export available without a deprecation warning."""

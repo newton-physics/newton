@@ -7743,20 +7743,23 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         row_count = len(rows)
         if row_count < 2:
             return []
-        groups = model.shape_collision_group.numpy()[shapes]
 
-        # Filtered pairs between different rows. The sparse filter set spans every
-        # replicated world; read it only when it is smaller than the candidate
-        # pairs of these shapes.
-        local_shape = np.full(model.shape_count, -1, dtype=np.int64)
-        local_shape[shapes] = np.arange(len(shapes))
-        if len(shapes) * (len(shapes) - 1) // 2 < len(model.shape_collision_filter_pairs):
+        # Query small templates directly, as in the exact mask compiler. For
+        # larger templates, unpack the replicated store only if it is smaller
+        # than the selected shape-pair graph.
+        small_template = (
+            len(selected_bodies) < model.body_count and len(shapes) <= NEWTON_COLLISION_MASK_MAX_SHAPE_COUNT
+        )
+        candidate_count = len(shapes) * (len(shapes) - 1) // 2
+        if small_template or candidate_count < len(model.shape_collision_filter_pairs):
             first, second = np.triu_indices(len(shapes), k=1)
             cross = shape_row[first] != shape_row[second]
             first, second = first[cross], second[cross]
             filtered = model.shape_collision_filter_mask(np.stack((shapes[first], shapes[second]), axis=1))
             first, second = first[filtered], second[filtered]
         else:
+            local_shape = np.full(model.shape_count, -1, dtype=np.int64)
+            local_shape[shapes] = np.arange(len(shapes))
             pairs = local_shape[model.shape_collision_filter_pairs_array()]
             pairs = pairs[(pairs[:, 0] >= 0) & (pairs[:, 1] >= 0)]
             pairs = pairs[shape_row[pairs[:, 0]] != shape_row[pairs[:, 1]]]
@@ -7766,6 +7769,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         if honor_collision_groups:
             # Group rejections can exclude row pairs without any filter, so count
             # allowed and filtered-but-allowed pairs for every row pair.
+            groups = model.shape_collision_group.numpy()[shapes]
             positive, negative = groups > 0, groups < 0
             positive_count = np.bincount(shape_row[positive], minlength=row_count)
             negative_count = np.bincount(shape_row[negative], minlength=row_count)

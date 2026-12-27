@@ -1802,10 +1802,11 @@ Caveats
   Newton's :attr:`~newton.Model.joint_velocity_limit` has no MuJoCo equivalent and is
   ignored.
 
-**Collision filtering has a 32-bit capacity.**
-  The solver creates MuJoCo masks that reproduce Newton's allowed collision
-  pairs when they fit in 32 bits. See `Collision filtering`_ for the behavior
-  of imported masks and the warned fallback used when the rules do not fit.
+**Collision masks have a 32-bit capacity.**
+  When masks alone are insufficient, the solver can preserve world-shape
+  filters using body excludes and explicit contact pairs for homogeneous
+  geometry. Other graphs may fall back to an approximation or, for
+  heterogeneous per-world geometry, raise an error. See `Collision filtering`_.
 
 
 .. _mujoco-viewer:
