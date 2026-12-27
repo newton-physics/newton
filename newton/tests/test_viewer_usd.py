@@ -51,7 +51,7 @@ class TestViewerUSD(unittest.TestCase):
         self.addCleanup(lambda: shutil.rmtree(work_dir, ignore_errors=True))
         output_path = os.path.join(work_dir, "scene.usda")
         viewer = ViewerUSD(output_path=output_path, num_frames=1, points_as_spheres=False)
-        self.addCleanup(viewer.close)
+        self.addCleanup(lambda: viewer.close() if viewer.stage is not None else None)
         self.addCleanup(lambda: setattr(viewer, "output_path", ""))
         viewer._test_work_dir = work_dir
         return viewer
@@ -69,6 +69,41 @@ class TestViewerUSD(unittest.TestCase):
         shader = UsdShade.Shader(material.GetPrim().GetChild("PreviewSurface"))
         self.assertTrue(shader)
         return shader
+
+    def test_close_collapses_only_constant_time_samples(self):
+        """Save constant values as defaults while preserving animation and authored defaults."""
+        from pxr import Sdf, Usd
+
+        viewer = self._make_viewer()
+        prim = viewer.stage.DefinePrim("/root/samples", "Xform")
+        constant = prim.CreateAttribute("constant", Sdf.ValueTypeNames.Double)
+        array = prim.CreateAttribute("array", Sdf.ValueTypeNames.FloatArray)
+        animated = prim.CreateAttribute("animated", Sdf.ValueTypeNames.Double)
+        default = prim.CreateAttribute("default", Sdf.ValueTypeNames.Double)
+        blocked = prim.CreateAttribute("blocked", Sdf.ValueTypeNames.Double)
+        default.Set(9.0)
+        blocked.Set(Sdf.ValueBlock(), 0)
+        for time in (0, 2):
+            constant.Set(0.5, time)
+            array.Set([1.0, 2.0], time)
+            animated.Set(float(time), time)
+            default.Set(1.0, time)
+
+        copy = viewer.stage.DefinePrim("/root/copy")
+        copy.GetReferences().AddInternalReference(prim.GetPath())
+        path = viewer.stage.GetRootLayer().identifier
+        viewer.close()
+        stage = Usd.Stage.Open(path)
+        for name, value in (("constant", 0.5), ("array", [1.0, 2.0])):
+            attr = stage.GetAttributeAtPath(f"/root/samples.{name}")
+            self.assertEqual(attr.GetTimeSamples(), [])
+            np.testing.assert_array_equal(attr.Get(), value)
+            self.assertIsNone(stage.GetRootLayer().GetAttributeAtPath(f"/root/copy.{name}"))
+        self.assertEqual(stage.GetAttributeAtPath("/root/samples.animated").GetTimeSamples(), [0.0, 2.0])
+        self.assertEqual(stage.GetAttributeAtPath("/root/samples.animated").Get(1), 1.0)
+        self.assertEqual(stage.GetAttributeAtPath("/root/samples.default").Get(), 9.0)
+        self.assertEqual(stage.GetAttributeAtPath("/root/samples.default").Get(0), 1.0)
+        self.assertEqual(stage.GetAttributeAtPath("/root/samples.blocked").GetTimeSamples(), [0.0])
 
     def test_log_mesh_exports_canonical_normals(self):
         """Export imported normals on polygonal meshes without source subdivision."""

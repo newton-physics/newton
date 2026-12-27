@@ -275,6 +275,36 @@ class ViewerUSD(ViewerBase):
             return self._frame_count < self.num_frames
         return True
 
+    def _collapse_constant_time_samples(self):
+        """Replace constant time samples with default values in the export layer."""
+        layer = self.stage.GetRootLayer()
+        paths = []
+        layer.Traverse(Sdf.Path.absoluteRootPath, paths.append)
+
+        for path in paths:
+            spec = layer.GetAttributeAtPath(path)
+            if spec is None:
+                continue
+
+            times = layer.ListTimeSamplesForPath(path)
+            if not times:
+                continue
+
+            value = layer.QueryTimeSample(path, times[0])
+            if isinstance(value, Sdf.ValueBlock):
+                continue
+
+            if any(layer.QueryTimeSample(path, time) != value for time in times[1:]):
+                continue
+
+            # Preserve a distinct value requested at the default time code.
+            if spec.HasInfo("default") and spec.default != value:
+                continue
+
+            spec.default = value
+            for time in times:
+                layer.EraseTimeSample(path, time)
+
     @override
     def close(self):
         """
@@ -282,6 +312,7 @@ class ViewerUSD(ViewerBase):
 
         This should be called when all logging is complete to ensure the USD file is written.
         """
+        self._collapse_constant_time_samples()
         self.stage.GetRootLayer().Save()
         self.stage = None
 
