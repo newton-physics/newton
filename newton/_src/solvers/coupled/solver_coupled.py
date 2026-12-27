@@ -422,6 +422,7 @@ class SolverEntry:
     attribute_local_to_global: dict[Model.AttributeFrequency | str, wp.array]
     attribute_owned_rows: dict[Model.AttributeFrequency | str, tuple[wp.array[int], wp.array[int]]]
     in_place: bool
+    particle_state_attributes: tuple[str, ...] = ()
     state_0: State | None = None
     state_1: State | None = None
     state_tmp: State | None = None
@@ -627,6 +628,12 @@ class SolverCoupled(SolverBase, CouplingInterface):
         self._shape_owner = self._build_owner_map(model.shape_count, [e.shapes for e in self._entry_configs])
 
         self._build_entries()
+        self._coupling_particle_state_attributes = tuple(
+            dict.fromkeys(name for entry in self._entries.values() for name in entry.particle_state_attributes)
+        )
+        self._reset_input_attributes.update(
+            dict.fromkeys(self._coupling_particle_state_attributes, Model.AttributeFrequency.PARTICLE)
+        )
 
     # ------------------------------------------------------------------
     # Construction helpers
@@ -946,6 +953,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
                 attribute_local_to_global=attribute_local_to_global,
                 attribute_owned_rows=attribute_owned_rows,
                 in_place=bool(cfg.in_place),
+                particle_state_attributes=getattr(solver, "_coupling_particle_state_attributes", ()),
                 free_root_joints=None if index_lists is None else index_lists.free_root_joints,
             )
 
@@ -3042,6 +3050,9 @@ class SolverCoupled(SolverBase, CouplingInterface):
             self._active_observables = None
         # External force inputs are never written to the output state.
         _copy_state(state_in, state_out, copy_forces=False)
+        if state_in is not state_out:
+            for name in self._coupling_particle_state_attributes:
+                wp.copy(_nested_attribute_value(state_out, name), _nested_attribute_value(state_in, name))
         self._reconcile_state(state_out)
         if observables is not None:
             self._reconcile_observables(observables)
@@ -3263,6 +3274,14 @@ class SolverCoupled(SolverBase, CouplingInterface):
             notify_flags |= _sync_free_root_joint_state(entry, entry.state_0)
             self._notify_input_state_update(entry, notify_flags, iteration_restart=True)
 
+    @staticmethod
+    def _distribute_particle_history(state_in: State, entry: SolverEntry) -> None:
+        """Gather the particle state advanced by this entry from the start of the coupled step."""
+        for name in entry.particle_state_attributes:
+            src = _nested_attribute_value(state_in, name)
+            dst = _nested_attribute_value(entry.state_0, name)
+            wp.copy(dst, src[entry.particle_local_to_global])
+
     def _distribute_state(
         self,
         state_in: State,
@@ -3274,6 +3293,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
         for entry in self._entries.values():
             flags = self._input_state_copy_flags(state_in, entry.state_0)
             flags |= _copy_state_to_entry(state_in, entry.state_0, entry)
+            self._distribute_particle_history(state_in, entry)
             self._notify_input_state_update(entry, flags, dt=dt, iteration_restart=iteration_restart)
 
     def _reconcile_state(self, state_out: State) -> None:
@@ -3313,6 +3333,12 @@ class SolverCoupled(SolverBase, CouplingInterface):
                     ],
                     device=self.model.device,
                 )
+                if entry.particle_state_attributes:
+                    local_ids, global_ids = entry.attribute_owned_rows[Model.AttributeFrequency.PARTICLE]
+                    for name in entry.particle_state_attributes:
+                        src = _nested_attribute_value(entry.state_1, name)
+                        dst = _nested_attribute_value(state_out, name)
+                        wp.copy(dst[global_ids], src[local_ids])
             if (
                 entry.joint_q_indices.shape[0] > 0
                 and entry.state_1.joint_q is not None
