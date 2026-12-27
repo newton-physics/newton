@@ -1030,6 +1030,7 @@ class TestImportUrdfBasic(unittest.TestCase):
         ]
 
     def test_joint_ordering_original_child_joint_before_parent(self):
+        """Pick the true root link when a child joint is declared before its parent joint."""
         urdf = """<robot name="cell">
   <link name="base"/><link name="carriage"/><link name="tool"/>
   <joint name="head" type="revolute">
