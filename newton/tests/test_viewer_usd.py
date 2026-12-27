@@ -19,7 +19,7 @@ from newton.tests.unittest_utils import has_module, requires
 from newton.viewer import ViewerRTX, ViewerUSD
 
 if has_module("pxr.Usd"):
-    from pxr import UsdGeom, UsdShade
+    from pxr import Usd, UsdGeom, UsdShade
 
 
 def _build_box_model() -> newton.Model:
@@ -105,6 +105,231 @@ class TestViewerUSD(unittest.TestCase):
         self.assertEqual(stage.GetAttributeAtPath("/root/samples.default").Get(0), 1.0)
         self.assertEqual(stage.GetAttributeAtPath("/root/samples.blocked").GetTimeSamples(), [0.0])
 
+    def _save_stage(self, viewer):
+        path = viewer.output_path
+        viewer.close()
+        return Usd.Stage.Open(path)
+
+    def test_nested_override(self):
+        """Preserve inherited child mesh overrides without duplicating geometry."""
+        viewer = self._make_viewer()
+        points = wp.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=wp.vec3)
+        larger = wp.array([[0, 0, 0], [5, 0, 0], [0, 5, 0]], dtype=wp.vec3)
+        indices = wp.array([0, 1, 2], dtype=wp.int32)
+        xforms = wp.array([wp.transform_identity(), wp.transform((2, 0, 0), wp.quat_identity())], dtype=wp.transform)
+
+        viewer.log_mesh("/parent", points, indices)
+        viewer.log_mesh("/parent/child", points, indices)
+        viewer.log_instances("/copies", "/parent", xforms, None, None, None)
+        viewer.log_mesh("/copies/instance_0/child", larger, indices)
+        stage = self._save_stage(viewer)
+        for i, expected in enumerate((larger, points)):
+            root = stage.GetPrimAtPath(f"/root/copies/instance_{i}/child")
+            meshes = [a for a in Usd.PrimRange(root, Usd.TraverseInstanceProxies()) if a.IsA(UsdGeom.Mesh)]
+            self.assertEqual(len(meshes), 1)
+            np.testing.assert_array_equal(UsdGeom.Mesh(meshes[0]).GetPointsAttr().Get(0), expected.numpy())
+
+    def test_manual_override_then_nested_name(self):
+        """Preserve a manual radius override when logging a separate child."""
+        viewer = self._make_viewer()
+        points = wp.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=wp.vec3)
+        xforms = wp.array([wp.transform_identity(), wp.transform((2, 0, 0), wp.quat_identity())], dtype=wp.transform)
+
+        viewer.log_geo("/shape", newton.GeoType.SPHERE, (0.5,), 0, True, hidden=True)
+        viewer.log_instances("/copies", "/shape", xforms, None, None, None)
+        UsdGeom.Sphere.Get(viewer.stage, "/root/copies/instance_0").GetRadiusAttr().Set(2.0, 0)
+        viewer.log_points("/shape/geom", points)
+        stage = self._save_stage(viewer)
+        for i, expected in enumerate((2.0, 0.5)):
+            sphere = UsdGeom.Sphere.Get(stage, f"/root/copies/instance_{i}")
+            self.assertAlmostEqual(sphere.GetRadiusAttr().Get(0), expected)
+            self.assertTrue(sphere.GetPrim().GetChild("geom").IsA(UsdGeom.Points))
+
+    def test_local_geometry_override_without_collision(self):
+        """Keep independently authored geometry on plain references."""
+        viewer = self._make_viewer()
+        xforms = wp.array([wp.transform_identity(), wp.transform((2, 0, 0), wp.quat_identity())], dtype=wp.transform)
+
+        viewer.log_geo("/shape", newton.GeoType.SPHERE, (0.5,), 0, True, hidden=True)
+        viewer.log_instances("/copies", "/shape", xforms, None, None, None)
+        UsdGeom.Sphere.Get(viewer.stage, "/root/copies/instance_0").GetRadiusAttr().Set(2.0, 0)
+        stage = self._save_stage(viewer)
+        self.assertAlmostEqual(UsdGeom.Sphere.Get(stage, "/root/copies/instance_0").GetRadiusAttr().Get(0), 2)
+        self.assertAlmostEqual(UsdGeom.Sphere.Get(stage, "/root/copies/instance_1").GetRadiusAttr().Get(0), 0.5)
+
+    def test_shared_geometry_animation_and_materials(self):
+        """Share animated geometry while preserving per-instance appearance and import."""
+        viewer = self._make_viewer()
+        xforms = wp.array([wp.transform_identity(), wp.transform((2, 0, 0), wp.quat_identity())], dtype=wp.transform)
+
+        colors = wp.array([[1, 0, 0], [0, 1, 0]], dtype=wp.vec3)
+        scales = wp.array([[1, 1, 1], [-1, 1, 1]], dtype=wp.vec3)
+        opacity = wp.array([0.25, 0.75], dtype=float)
+        for frame, radius in ((0, 0.5), (2, 0.25)):
+            viewer.begin_frame(frame / viewer.fps)
+            viewer.log_geo("/shape", newton.GeoType.SPHERE, (radius,), 0, True, hidden=True)
+            viewer.log_instances("/copies", "/shape", xforms, scales, colors, None, opacities=opacity)
+        self.assertTrue(UsdGeom.Sphere.Get(viewer.stage, "/root/copies/instance_0"))
+        self.assertFalse(viewer.stage.GetPrimAtPath("/root/copies/instance_0").IsInstance())
+        stage = self._save_stage(viewer)
+        roots = [stage.GetPrimAtPath(f"/root/copies/instance_{i}") for i in range(2)]
+        self.assertTrue(all(p.IsInstance() for p in roots))
+        self.assertEqual(roots[0].GetPrototype(), roots[1].GetPrototype())
+        for i, root in enumerate(roots):
+            geom = root.GetChild("geom")
+            self.assertAlmostEqual(UsdGeom.Sphere(geom).GetRadiusAttr().Get(1), 0.375)
+            self.assertEqual(UsdGeom.Imageable(geom).ComputeVisibility(0), "inherited")
+            color = UsdGeom.PrimvarsAPI(geom).FindPrimvarWithInheritance("displayColor").Get(0)
+            np.testing.assert_allclose(color, colors.numpy()[i : i + 1])
+            mat, _ = UsdShade.MaterialBindingAPI(geom).ComputeBoundMaterial()
+            shader = UsdShade.Shader(mat.GetPrim().GetChild("PreviewSurface"))
+            self.assertAlmostEqual(shader.GetInput("opacity").Get(), opacity.numpy()[i])
+        self.assertEqual(roots[0].GetAttribute("xformOp:scale").GetTimeSamples(), [])
+        bounds = UsdGeom.BBoxCache(0, [UsdGeom.Tokens.default_]).ComputeWorldBound(roots[1]).ComputeAlignedRange()
+        np.testing.assert_allclose(bounds.GetMin(), [1.5, -0.5, -0.5])
+        np.testing.assert_allclose(bounds.GetMax(), [2.5, 0.5, 0.5])
+        builder = newton.ModelBuilder()
+        builder.add_usd(viewer.output_path, root_path="/root/copies")
+        self.assertEqual(builder.shape_count, 2)
+
+    def test_point_instancer_shares_wrapped_geometry(self):
+        """Preserve point-instancer bounds when the same source is natively instanced."""
+        viewer = self._make_viewer()
+        xforms = wp.array([wp.transform_identity(), wp.transform((2, 0, 0), wp.quat_identity())], dtype=wp.transform)
+
+        viewer.log_geo("/shape", newton.GeoType.SPHERE, (0.5,), 0, True)
+        viewer.log_instances("/copies", "/shape", xforms, None, None, None)
+        viewer.log_instances_point_instancer("/batch", "/shape", xforms, None, None, None)
+        stage = self._save_stage(viewer)
+        inst = UsdGeom.PointInstancer.Get(stage, "/root/batch")
+        self.assertTrue(stage.GetPrimAtPath("/root/copies/instance_0").IsInstance())
+        np.testing.assert_allclose(
+            UsdGeom.PointInstancer.ComputeExtentAtTime(inst, 0, 0), [[-0.5, -0.5, -0.5], [2.5, 0.5, 0.5]]
+        )
+
+    def test_preserve_geometry_property_dependency(self):
+        """Preserve relationships targeting a source geometry property."""
+        xforms = wp.array([wp.transform_identity()], dtype=wp.transform)
+        for target_path in ("/root/shape.radius", "/root/copies/instance_0.radius"):
+            with self.subTest(target=target_path):
+                viewer = self._make_viewer()
+                viewer.log_geo("/shape", newton.GeoType.SPHERE, (0.5,), 0.0, True, hidden=True)
+                viewer.log_instances("/copies", "/shape", xforms, None, None, None)
+                relation = viewer.stage.DefinePrim("/root/consumer").CreateRelationship("geometrySize")
+                relation.SetTargets([target_path])
+                stage = self._save_stage(viewer)
+                target = stage.GetPrimAtPath("/root/consumer").GetRelationship("geometrySize").GetTargets()[0]
+                self.assertAlmostEqual(stage.GetAttributeAtPath(target).Get(0), 0.5)
+                self.assertTrue(UsdGeom.Sphere.Get(stage, "/root/copies/instance_0"))
+
+    def test_preserve_nested_reference_override(self):
+        """Preserve geometry overrides composed through a second reference."""
+        viewer = self._make_viewer()
+        xforms = wp.array([wp.transform_identity()], dtype=wp.transform)
+        viewer.log_geo("/inner", newton.GeoType.SPHERE, (0.5,), 0.0, True, hidden=True)
+        viewer.log_geo("/outer", newton.GeoType.SPHERE, (1.0,), 0.0, True, hidden=True)
+        viewer.log_instances("/outer/nested", "/inner", xforms, None, None, None)
+        viewer.log_instances("/copies", "/outer", xforms, None, None, None)
+        nested_path = "/root/copies/instance_0/nested/instance_0"
+        UsdGeom.Sphere.Get(viewer.stage, nested_path).GetRadiusAttr().Set(2.0, 0)
+        stage = self._save_stage(viewer)
+        self.assertAlmostEqual(UsdGeom.Sphere.Get(stage, nested_path).GetRadiusAttr().Get(0), 2.0)
+        self.assertAlmostEqual(UsdGeom.Sphere.Get(stage, "/root/outer/nested/instance_0").GetRadiusAttr().Get(0), 0.5)
+
+    def test_preserve_nonconstant_display_primvar(self):
+        """Keep nonconstant display primvars on the original geometry."""
+        viewer = self._make_viewer()
+        points = wp.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=wp.vec3)
+        indices = wp.array([0, 1, 2], dtype=wp.int32)
+        xforms = wp.array([wp.transform_identity(), wp.transform((2, 0, 0), wp.quat_identity())], dtype=wp.transform)
+
+        viewer.log_mesh("/shape", points, indices, hidden=True)
+        viewer.log_instances("/copies", "/shape", xforms, None, None, None)
+        mesh = UsdGeom.Mesh.Get(viewer.stage, "/root/shape")
+        mesh.GetDisplayColorAttr().Set([(1, 0, 0), (0, 1, 0), (0, 0, 1)], 0)
+        UsdGeom.Primvar(mesh.GetDisplayColorAttr()).SetInterpolation(UsdGeom.Tokens.vertex)
+        stage = self._save_stage(viewer)
+        geom = UsdGeom.Mesh.Get(stage, "/root/copies/instance_0")
+        np.testing.assert_allclose(geom.GetDisplayColorAttr().Get(0), [[1, 0, 0], [0, 1, 0], [0, 0, 1]])
+
+    def test_preserve_geometry_with_custom_schema(self):
+        """Keep a user-applied collision schema on its original geometry prim."""
+        from pxr import UsdPhysics
+
+        viewer = self._make_viewer()
+        xforms = wp.array([wp.transform_identity()], dtype=wp.transform)
+        viewer.log_geo("/shape", newton.GeoType.SPHERE, (0.5,), 0.0, True, hidden=True)
+        prim = viewer.stage.GetPrimAtPath("/root/shape")
+        UsdPhysics.CollisionAPI.Apply(prim).CreateCollisionEnabledAttr(True)
+        viewer.log_instances("/copies", "/shape", xforms, None, None, None)
+        stage = self._save_stage(viewer)
+        for path in ("/root/shape", "/root/copies/instance_0"):
+            sphere = UsdGeom.Sphere.Get(stage, path)
+            self.assertTrue(sphere)
+            self.assertTrue(UsdPhysics.CollisionAPI(sphere.GetPrim()).GetCollisionEnabledAttr().Get())
+
+    @requires("PIL")
+    def test_saved_texture_and_instance_material(self):
+        """Preserve texture refresh, UVs, and instance opacity after export."""
+        from PIL import Image
+
+        viewer = self._make_viewer()
+        points = wp.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=wp.vec3)
+        larger = wp.array([[0, 0, 0], [5, 0, 0], [0, 5, 0]], dtype=wp.vec3)
+        indices = wp.array([0, 1, 2], dtype=wp.int32)
+        xforms = wp.array([wp.transform_identity(), wp.transform((2, 0, 0), wp.quat_identity())], dtype=wp.transform)
+
+        uvs = wp.array([[0, 0], [1, 0], [0, 1]], dtype=wp.vec2)
+        opacity = wp.array([0.25, 0.75], dtype=float)
+        viewer.log_mesh("/shape", points, indices, uvs=uvs, texture=np.full((2, 2, 3), 255, np.uint8), hidden=True)
+        viewer.log_instances("/copies", "/shape", xforms, None, None, None, opacities=opacity)
+        viewer.begin_frame(1 / viewer.fps)
+        viewer.log_mesh("/shape", larger, indices, uvs=uvs, texture=np.zeros((2, 2, 3), np.uint8), hidden=True)
+        stage = self._save_stage(viewer)
+        for i in range(2):
+            root = stage.GetPrimAtPath(f"/root/copies/instance_{i}")
+            self.assertTrue(root.IsInstance())
+            geom = root.GetChild("geom")
+            np.testing.assert_allclose(UsdGeom.PrimvarsAPI(geom).GetPrimvar("st").Get(), uvs.numpy())
+            np.testing.assert_allclose(UsdGeom.Mesh(geom).GetPointsAttr().Get(1), larger.numpy())
+            mat, _ = UsdShade.MaterialBindingAPI(geom).ComputeBoundMaterial()
+            shader = UsdShade.Shader(mat.GetPrim().GetChild("PreviewSurface"))
+            self.assertAlmostEqual(shader.GetInput("opacity").Get(), opacity.numpy()[i])
+            texture = UsdShade.Shader(mat.GetPrim().GetChild("DiffuseTexture"))
+            with Image.open(texture.GetInput("file").Get().path) as im:
+                self.assertFalse(np.any(np.array(im)))
+
+    def test_preserve_direct_geometry_relationship(self):
+        """Preserve relationships targeting a referenced geometry prim."""
+        viewer = self._make_viewer()
+        xforms = wp.array([wp.transform_identity(), wp.transform((2, 0, 0), wp.quat_identity())], dtype=wp.transform)
+
+        viewer.log_geo("/shape", newton.GeoType.SPHERE, (0.5,), 0, True, hidden=True)
+        viewer.log_instances("/copies", "/shape", xforms, None, None, None)
+        viewer.stage.DefinePrim("/root/consumer").CreateRelationship("geometry").SetTargets(["/root/copies/instance_0"])
+        stage = self._save_stage(viewer)
+        self.assertTrue(UsdGeom.Sphere.Get(stage, "/root/copies/instance_0"))
+
+    def test_preserve_scaled_child_override(self):
+        """Preserve a local child scale override on an existing wrapped prototype."""
+        from pxr import Gf
+
+        viewer = self._make_viewer()
+        xforms = wp.array([wp.transform_identity(), wp.transform((2, 0, 0), wp.quat_identity())], dtype=wp.transform)
+
+        viewer.log_geo("/box", newton.GeoType.BOX, (0.5, 0.5, 0.5), 0, True, hidden=True)
+        viewer.log_instances("/copies", "/box", xforms, None, None, None)
+        child = viewer.stage.GetPrimAtPath("/root/copies/instance_0/geom")
+        child.GetAttribute("xformOp:scale").Set(Gf.Vec3f(2, 2, 2), 0)
+        stage = self._save_stage(viewer)
+        self.assertEqual(
+            tuple(stage.GetPrimAtPath("/root/copies/instance_0/geom").GetAttribute("xformOp:scale").Get(0)), (2, 2, 2)
+        )
+        self.assertEqual(
+            tuple(stage.GetPrimAtPath("/root/copies/instance_1/geom").GetAttribute("xformOp:scale").Get(0)),
+            (0.5, 0.5, 0.5),
+        )
+
     def test_log_mesh_exports_canonical_normals(self):
         """Export imported normals on polygonal meshes without source subdivision."""
         from pxr import Usd
@@ -181,7 +406,11 @@ class TestViewerUSD(unittest.TestCase):
             viewer.begin_frame(frame / viewer.fps)
             viewer.log_mesh("/deforming", wp.array(points, dtype=wp.vec3), indices)
 
-        extent = UsdGeom.Mesh.Get(viewer.stage, "/root/deforming").GetExtentAttr()
+        stage = self._save_stage(viewer)
+        mesh = UsdGeom.Mesh.Get(stage, "/root/deforming")
+        extent = mesh.GetExtentAttr()
+        self.assertEqual(mesh.GetPointsAttr().GetTimeSamples(), [0.0, 1.0])
+        self.assertEqual(mesh.GetFaceVertexIndicesAttr().GetTimeSamples(), [])
         for frame, points in enumerate(frames):
             np.testing.assert_allclose(extent.Get(frame), [np.min(points, axis=0), np.max(points, axis=0)])
 

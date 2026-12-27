@@ -922,6 +922,21 @@ Instead of rendering in real-time, you can also render the simulation as a time-
     # Save and close the USD file
     viewer.close()
 
+When the viewer closes, constant time samples become default values unless
+the attribute already has a different authored default. Changing geometry,
+transforms, and visibility retain their animation. This reduces the saved
+data without changing memory use during recording.
+
+The saved stage uses native USD instancing for simple references to shared
+geometry. Eligible geometry is stored under a ``geom`` child of an ``Xform``
+root, with per-instance transforms, visibility, and appearance on the root.
+Scripts inspecting the saved scene should traverse geometry with
+``Usd.TraverseInstanceProxies()``. Prototypes with independently authored
+geometry overrides, nested objects, custom applied schemas, or composition
+dependencies retain their recorded hierarchy. Standalone geometry and the live
+stage retain their original logging paths, and RTX continues to use its runtime
+layout.
+
 External Integrations
 ---------------------
 

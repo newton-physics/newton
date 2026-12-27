@@ -9,6 +9,7 @@ import math
 import os
 import tempfile
 import warnings
+from collections import defaultdict
 from typing import Any
 
 import numpy as np
@@ -305,6 +306,171 @@ class ViewerUSD(ViewerBase):
             for time in times:
                 layer.EraseTimeSample(path, time)
 
+    @staticmethod
+    def _is_instance_root_property(name: str) -> bool:
+        """Identify properties that remain editable on an instance root."""
+        return name in (
+            "visibility",
+            "purpose",
+            "xformOpOrder",
+            "primvars:displayColor",
+            "primvars:displayOpacity",
+        ) or name.startswith(("xformOp:", "material:binding", "primvars:displayColor:", "primvars:displayOpacity:"))
+
+    @staticmethod
+    def _has_other_composition(spec: Sdf.PrimSpec) -> bool:
+        return bool(
+            spec.payloadList.GetAppliedItems()
+            or spec.inheritPathList.GetAppliedItems()
+            or spec.specializesList.GetAppliedItems()
+            or len(spec.variantSelections)
+            or len(spec.variantSets)
+        )
+
+    def _finalize_instances(self) -> None:
+        """Enable native instancing for simple, unmodified references at export time.
+
+        Keep the recording hierarchy when a source or instance has separately
+        authored geometry, descendants, or composition dependencies that would
+        be affected by moving the geometry under an instance root.
+        """
+        stage = self.stage
+        layer = stage.GetRootLayer()
+        if layer.subLayerPaths or not stage.GetSessionLayer().empty:
+            return
+
+        sources = {prim.GetPath() for state in self._layers.values() for prim in state._meshes.values() if prim}
+        groups = {prim.GetPath() for state in self._layers.values() for prim in state._instance_groups.values() if prim}
+        references = defaultdict(list)
+        composition_paths = set()
+        unsafe_targets = set()
+        property_targets = set()
+        geometry_prim_targets = set()
+
+        # Inspect authored specs once. Composed prim traversal can visit a
+        # reference repeatedly and miss overrides below instance roots.
+        paths = []
+        layer.Traverse(Sdf.Path.absoluteRootPath, paths.append)
+        for path in paths:
+            if path == Sdf.Path.absoluteRootPath:
+                continue
+            if path.ContainsPrimVariantSelection():
+                return
+            spec = layer.GetPrimAtPath(path)
+            if spec is None:
+                attr = layer.GetAttributeAtPath(path)
+                rel = layer.GetRelationshipAtPath(path)
+                targets = attr.connectionPathList.GetAppliedItems() if attr else ()
+                if rel:
+                    targets = rel.targetPathList.GetAppliedItems()
+                targets = [target.MakeAbsolutePath(path.GetPrimPath()) for target in targets]
+                property_targets.update(target for target in targets if target.IsPropertyPath())
+                if not (
+                    rel
+                    and rel.name == "prototypes"
+                    and stage.GetPrimAtPath(path.GetPrimPath()).IsA(UsdGeom.PointInstancer)
+                ):
+                    geometry_prim_targets.update(target for target in targets if target.IsPrimPath())
+                continue
+
+            unsafe_targets.update(spec.inheritPathList.GetAppliedItems())
+            unsafe_targets.update(spec.specializesList.GetAppliedItems())
+            unsafe_targets.update(
+                p.primPath for p in spec.payloadList.GetAppliedItems() if not p.assetPath and p.primPath
+            )
+            refs = spec.referenceList.GetAppliedItems()
+            if refs or self._has_other_composition(spec):
+                composition_paths.add(path)
+            if not refs:
+                continue
+            internal = [ref.primPath for ref in refs if not ref.assetPath and ref.primPath]
+            if len(refs) != 1 or len(internal) != 1 or path.GetParentPath() not in groups:
+                unsafe_targets.update(internal)
+                continue
+            references[internal[0]].append(path)
+
+        composition_paths.update(references)
+        composition_paths.update(unsafe_targets)
+        for source in sorted(sources):
+            instances = references.get(source)
+            if not instances or source in unsafe_targets:
+                continue
+            if any(
+                ancestor in composition_paths for path in (source, *instances) for ancestor in path.GetPrefixes()[:-1]
+            ):
+                continue
+            prim = stage.GetPrimAtPath(source)
+            spec = layer.GetPrimAtPath(source)
+            if not prim or spec is None or spec.referenceList.GetAppliedItems() or self._has_other_composition(spec):
+                continue
+            instance_prims = [stage.GetPrimAtPath(path) for path in instances]
+            if not prim.IsActive() or any(not instance or not instance.IsActive() for instance in instance_prims):
+                continue
+            children = prim.GetAllChildren()
+            wrapped = (
+                prim.IsA(UsdGeom.Xform)
+                and len(children) == 1
+                and children[0].GetName() == "geom"
+                and children[0].IsA(UsdGeom.Gprim)
+                and not children[0].GetAllChildren()
+            )
+            if not wrapped and (children or not prim.IsA(UsdGeom.Gprim)):
+                continue
+            # Custom applied schemas can attach semantics to the geometry
+            # prim itself (for example, collision properties).
+            if any(
+                api != "MaterialBindingAPI"
+                for obj in (prim, *children, *instance_prims)
+                for api in obj.GetAppliedSchemas()
+            ):
+                continue
+            # Local descendant or geometry opinions would be hidden by native
+            # instancing or become invalid if the source geometry moved.
+            if any(
+                item.nameChildren
+                or item.typeName
+                or self._has_other_composition(item)
+                or any(not self._is_instance_root_property(prop.name) for prop in item.properties)
+                for item in (layer.GetPrimAtPath(path) for path in instances)
+            ):
+                continue
+
+            if not wrapped:
+                roots = {source, *instances}
+                if roots & geometry_prim_targets or any(
+                    target.GetPrimPath() in roots and not self._is_instance_root_property(target.name)
+                    for target in property_targets
+                ):
+                    continue
+                # Only constant display primvars can inherit from an Xform.
+                if any(
+                    pv and pv.HasAuthoredValue() and pv.GetInterpolation() != UsdGeom.Tokens.constant
+                    for path in roots
+                    for name in ("displayColor", "displayOpacity")
+                    for pv in (UsdGeom.PrimvarsAPI(stage.GetPrimAtPath(path)).GetPrimvar(name),)
+                ):
+                    continue
+                child_path = source.AppendChild("geom")
+                if stage.GetPrimAtPath(child_path):
+                    continue
+                properties = [prop for prop in spec.properties if not self._is_instance_root_property(prop.name)]
+                with Sdf.ChangeBlock():
+                    child = Sdf.CreatePrimInLayer(layer, child_path)
+                    child.specifier = Sdf.SpecifierDef
+                    child.typeName = spec.typeName
+                    for prop in properties:
+                        if not Sdf.CopySpec(layer, prop.path, layer, child_path.AppendProperty(prop.name)):
+                            # Keep the source intact if copying its properties fails.
+                            edit = Sdf.BatchNamespaceEdit()
+                            edit.Add(Sdf.NamespaceEdit.Remove(child_path))
+                            layer.Apply(edit)
+                            raise RuntimeError(f"Failed to copy USD geometry property '{prop.path}'")
+                    for prop in properties:
+                        spec.RemoveProperty(prop)
+                    spec.typeName = "Xform"
+            for instance in instance_prims:
+                instance.SetInstanceable(True)
+
     @override
     def close(self):
         """
@@ -312,6 +478,7 @@ class ViewerUSD(ViewerBase):
 
         This should be called when all logging is complete to ensure the USD file is written.
         """
+        self._finalize_instances()
         self._collapse_constant_time_samples()
         self.stage.GetRootLayer().Save()
         self.stage = None
