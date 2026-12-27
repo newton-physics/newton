@@ -171,6 +171,11 @@ AttributeAssignment = Model.AttributeAssignment
 AttributeFrequency = Model.AttributeFrequency
 
 
+def _finalize_condim_authored(_builder: ModelBuilder, model: Model, attr: ModelBuilder.CustomAttribute) -> None:
+    """Keep import provenance private instead of publishing a model attribute."""
+    model.mujoco._condim_authored = attr.build_array(model.shape_count, device=model.device)
+
+
 def _equality_constraint_count(model: Model) -> int:
     """Number of MuJoCo equality rows; models that never registered them have none."""
     return int(getattr(getattr(model, "mujoco", None), "equality_constraint_count", 0) or 0)
@@ -1889,6 +1894,26 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             )
         )
         builder._add_custom_attribute_model_finalizer("mujoco:condim", finalize_condim)
+
+        def has_condim(_value: Any, _context: dict[str, Any] | None = None) -> bool:
+            return True
+
+        # An authored condim of 3 otherwise looks identical to the builder's default sliding mode.
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="_condim_authored",
+                frequency=AttributeFrequency.SHAPE,
+                assignment=AttributeAssignment.MODEL,
+                dtype=wp.bool,
+                default=False,
+                namespace="mujoco",
+                mjcf_attribute_name="condim",
+                mjcf_value_transformer=has_condim,
+                usd_attribute_name="mjc:condim",
+                usd_value_transformer=has_condim,
+            )
+        )
+        builder._add_custom_attribute_model_finalizer("mujoco:_condim_authored", _finalize_condim_authored)
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="geom_group",
@@ -8652,6 +8677,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         shape_mjc_conaffinity = get_custom_attribute("conaffinity")
         shape_mjc_collision_mask_domain = get_custom_attribute("collision_mask_domain")
         shape_condim = resolve_shape_condim(model)
+        auto_sliding = (shape_condim == 3) & self._use_mujoco_contacts
+        authored = get_custom_attribute("_condim_authored")
+        if authored is not None:
+            auto_sliding &= ~authored
+        frictionless = auto_sliding & (shape_mu == 0.0)
+        shape_condim[frictionless] = 1
         shape_rolling_without_torsion = shapes_rolling_without_torsion(model)
         shape_geom_group = get_custom_attribute("geom_group")
         shape_hfield_base = get_custom_attribute("hfield_base")
@@ -10848,6 +10879,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             # Determine nworld for mapping dimensions
             nworld = model.world_count if separate_worlds else 1
             batch_sizes = dict.fromkeys(_MJW_BATCHED_MODEL_FIELDS, nworld) if nworld > 1 else None
+            # Reserve sliding rows in both put_model and put_data for later positive friction updates.
+            reduced = [geom for geom, shape in geom_to_shape_idx.items() if frictionless[shape]]
+            self.mj_model.geom_condim[reduced] = 3
+            self.mj_model.geom_friction[reduced, 0] = MJ_MINMU
             try:
                 self.mjw_model = mujoco_warp.put_model(self.mj_model, batch_sizes=batch_sizes)
                 # Constants computed by notify_model_changed also reduce floats.
@@ -10881,6 +10916,32 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
             geom_shape_mapping = entity_shape_mapping(geom_to_shape_idx, self.mj_model.ngeom)
             self.mjc_geom_to_newton_shape = wp.array(geom_shape_mapping, dtype=wp.int32)
+            self._auto_sliding = wp.array(auto_sliding, dtype=wp.bool) if auto_sliding.any() else None
+            self._geom_condim = None
+            if self._auto_sliding is not None:
+                if nworld == 1:
+                    self._geom_condim = self.mjw_model.geom_condim.reshape((1, self.mj_model.ngeom))
+                else:
+                    # MJWarp shares geom_condim across worlds but batches friction by world.
+                    dims = wp.array(np.tile(self.mj_model.geom_condim, (nworld, 1)), dtype=wp.int32)
+                    self._geom_condim = dims
+
+                    def resolve_contact_dim(m, d):
+                        wp.launch(
+                            kernels.resolve_world_contact_dim,
+                            dim=d.naconmax,
+                            inputs=[
+                                d.nacon,
+                                d.contact.worldid,
+                                d.contact.geom,
+                                dims,
+                                m.geom_priority,
+                                m.nxn_pairid if m.npair else None,
+                            ],
+                            outputs=[d.contact.dim],
+                        )
+
+                    self.mjw_model.callback.contactfilter = resolve_contact_dim
             self.mjc_site_to_newton_shape = wp.array(
                 entity_shape_mapping(site_to_shape_idx, self.mj_model.nsite), dtype=wp.int32
             )
@@ -11294,6 +11355,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     njmax=njmax,
                     njmax_nnz=njmax_nnz,
                 )
+            self.mj_model.geom_condim[reduced] = 1
+            self.mj_model.geom_friction[reduced, 0] = 0.0
             self._held_target_q = self._held_target_qd = None
             if self.mjc_actuator_to_target_q_axis_idx is not None and np.any(
                 self.mjc_actuator_to_target_q_axis_idx.numpy() == TARGET_AXIS_SCALAR_PD
@@ -12551,8 +12614,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 shape_mjc_solref_mode,
                 self.model.shape_margin,
                 self.model.shape_gap,
+                self._auto_sliding,
             ],
             outputs=[
+                self._geom_condim,
                 self.mjw_model.geom_friction,
                 self.mjw_model.geom_solref,
                 self.mjw_model.geom_size,
@@ -12566,6 +12631,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             ],
             device=self.model.device,
         )
+
+        if self.use_mujoco_cpu:
+            self.mj_model.geom_condim[:] = self.mjw_model.geom_condim.numpy()
+            self.mj_model.geom_friction[:, 0] = self.mjw_model.geom_friction[0].numpy()[:, 0]
 
     def _update_site_properties(self) -> None:
         """Update MuJoCo site poses and sizes from Newton shape properties.
