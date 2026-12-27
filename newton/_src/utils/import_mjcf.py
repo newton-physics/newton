@@ -3787,7 +3787,7 @@ def parse_mjcf(
             # don't modify the explicitly specified mass/com/inertia.  This matches
             # MuJoCo's behavior where <inertial> completely overrides geom contributions.
             builder.body_lock_inertia[link] = True
-        else:
+        elif ignore_inertial_definitions or not has_inertial_definition:
             unspecified_inertial_pos[link] = wp.vec3(*body_pos) * scale
 
         # -----------------

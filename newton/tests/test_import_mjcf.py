@@ -517,6 +517,26 @@ class TestImportMjcfBasic(unittest.TestCase):
                     np.testing.assert_allclose(builder.body_com[body], expected, atol=1.0e-6)
 
     @requires(*MUJOCO_MODULES)
+    def test_compiler_boundmass_keeps_explicit_com(self):
+        """Keep the authored center of mass when inertiafromgeom is true and the body has no geom."""
+        mjcf = """
+<mujoco>
+    <compiler boundmass="0.001" boundinertia="0.0001" inertiafromgeom="true"/>
+    <worldbody>
+        <body name="inertial" pos="1 2 3">
+            <freejoint/>
+            <inertial pos="0 0 0" mass="0" diaginertia="0 0 0"/>
+        </body>
+    </worldbody>
+</mujoco>
+"""
+        mujoco, _ = SolverMuJoCo.import_mujoco()
+        native_model = mujoco.MjModel.from_xml_string(mjcf)
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf)
+        np.testing.assert_allclose(builder.body_com[0], native_model.body("inertial").ipos, atol=1.0e-6)
+
+    @requires(*MUJOCO_MODULES)
     def test_compiler_inertia_guards_apply_bounds_before_validation(self):
         """Match native compiler bounds on negative authored mass and inertia."""
         mujoco, _ = SolverMuJoCo.import_mujoco()
