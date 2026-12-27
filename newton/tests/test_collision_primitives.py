@@ -953,7 +953,7 @@ class TestCollisionPrimitives(unittest.TestCase):
                     np.sort(positions_np[i, :count, 2]), expected_z, atol=position_atol, rtol=0.0
                 )
                 if count == 1:
-                    self.assertGreater(distances_np[i, 1], 1.0)
+                    self.assertGreaterEqual(distances_np[i, 1], MAXVAL * 0.99)
 
         # Check that contact position is at midpoint between surfaces
         for i in range(len(test_cases)):
