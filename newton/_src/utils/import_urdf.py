@@ -678,6 +678,7 @@ def parse_urdf(
     # in joint order and needs the parent link transform to be resolved before the child
     urdf_links = []
     sorted_joints = []
+    root_link_name = None
     if len(joints) > 0:
         if joint_ordering is not None:
             joint_edges = [(joint["parent"], joint["child"]) for joint in joints]
@@ -686,8 +687,15 @@ def parse_urdf(
         else:
             sorted_joints = joints
 
+        # the root is the first parent link that is never a child, independent of joint declaration order
+        child_links = {joint["child"] for joint in sorted_joints}
+        root_link_name = next(
+            (joint["parent"] for joint in sorted_joints if joint["parent"] not in child_links),
+            sorted_joints[0]["parent"],
+        )
+
         if bodies_follow_joint_ordering:
-            body_order: list[str] = [sorted_joints[0]["parent"]] + [joint["child"] for joint in sorted_joints]
+            body_order: list[str] = [root_link_name] + [joint["child"] for joint in sorted_joints]
             for body in body_order:
                 urdf_link = urdf_root.find(f"link[@name='{body}']")
                 if urdf_link is None:
@@ -765,8 +773,8 @@ def parse_urdf(
     end_shape_count = len(builder.shape_type)
 
     # add base joint
-    if len(sorted_joints) > 0:
-        base_link_name = sorted_joints[0]["parent"]
+    if root_link_name is not None:
+        base_link_name = root_link_name
     else:
         base_link_name = next(iter(link_index.keys()))
     root = link_index[base_link_name]

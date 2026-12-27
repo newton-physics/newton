@@ -1029,6 +1029,36 @@ class TestImportUrdfBasic(unittest.TestCase):
             "joint_tree_test/joint_2a",
         ]
 
+    def test_joint_ordering_original_child_joint_before_parent(self):
+        urdf = """<robot name="cell">
+  <link name="base"/><link name="carriage"/><link name="tool"/>
+  <joint name="head" type="revolute">
+    <parent link="carriage"/><child link="tool"/>
+    <origin xyz="0 2 0"/><limit lower="-1" upper="1" effort="3" velocity="1"/>
+  </joint>
+  <joint name="rail" type="prismatic">
+    <parent link="base"/><child link="carriage"/>
+    <origin xyz="1 0 0"/><limit lower="0" upper="1" effort="12" velocity="0.8"/>
+  </joint>
+</robot>"""
+        for follow in (True, False):
+            with self.subTest(bodies_follow_joint_ordering=follow):
+                builder = newton.ModelBuilder()
+                builder.add_urdf(
+                    urdf,
+                    floating=False,
+                    joint_ordering=None,
+                    bodies_follow_joint_ordering=follow,
+                    xform=wp.transform((3.0, 4.0, 5.0), wp.quat_identity()),
+                )
+                self.assertEqual(builder.joint_label, ["cell/fixed_base", "cell/head", "cell/rail"])
+                self.assertEqual(builder.body_label[builder.joint_child[0]], "cell/base")
+                model = builder.finalize(device="cpu")
+                state = model.state()
+                newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+                tool = state.body_q.numpy()[builder.body_label.index("cell/tool"), :3]
+                np.testing.assert_allclose(tool, [4.0, 6.0, 5.0], atol=1e-6)
+
     def test_joint_ordering_dfs(self):
         builder = newton.ModelBuilder()
         parse_urdf(JOINT_TREE_URDF, builder, bodies_follow_joint_ordering=False, joint_ordering="dfs")
