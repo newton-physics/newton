@@ -5327,6 +5327,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         gains, ``-1`` otherwise. Shape ``[nu]``."""
         self._held_target_q: wp.array2d[wp.float32] | None = None
         self._held_target_qd: wp.array2d[wp.float32] | None = None
+        self._held_ball_target: wp.array2d[wp.quat] | None = None
+        """Last target orientation of each BALL-joint position actuator, in Newton's anchor frames.
+        Shape ``[world_count, nu]``, or ``None`` without such actuators."""
+        self._ball_target_limited: wp.array[wp.bool] | None = None
+        """Whether a BALL-joint position actuator clamps its target to ``actuator_ctrlrange``. Shape ``[nu]``."""
+        self._ball_length_bias = False
+        """Whether BALL-joint position actuators keep MuJoCo's length bias, for RK4's evaluations within a step."""
         self.mjc_actuator_to_newton_ball_jnt: wp.array[wp.int32] | None = None
         """Per-actuator template-world Newton joint index for BALL-joint actuators, ``-1`` otherwise.
 
@@ -6172,6 +6179,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             d.ctrl[:] = 0.0
             d.act[:] = 0.0
             d.xfrc_applied[:] = 0.0
+            if self._held_ball_target is not None:
+                self._held_ball_target.fill_(wp.quat_identity())
             self._update_xfrc_gravity_correction(replace=True)
             return
 
@@ -6184,7 +6193,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         wp.launch(
             reset_world_buffers_kernel,
             dim=(d.nworld, buffer_dim),
-            inputs=[world_mask, *buffers, self._held_target_q, self._held_target_qd],
+            inputs=[world_mask, *buffers, self._held_target_q, self._held_target_qd, self._held_ball_target],
             device=self.model.device,
         )
         self._update_xfrc_gravity_correction(world_mask, replace=True)
@@ -7172,6 +7181,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.mjw_model.actuator_biasprm,
                 self._held_target_q,
                 self._held_target_qd,
+                self._held_ball_target,
+                self._ball_target_limited,
+                self._ball_length_bias,
+                self.mjw_model.actuator_ctrlrange,
                 mujoco_ctrl,
                 (target_q.shape[0] if target_q is not None else 0) // nworld,
                 model.joint_coord_count // nworld,
@@ -7180,7 +7193,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 nbody,
                 nu,
                 control is not None,
-                control is not None or self._held_target_q is not None,
+                control is not None or self._holds_targets,
                 joint_f is not None,
                 dt,
                 self.mjw_model.opt.timestep,
@@ -7210,6 +7223,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self._wake_sleeping_worlds(mocap_root_moved)
         if self._mocap_geoms is not None:
             self._update_mocap_geom_surfacevel(d)
+
+    @property
+    def _holds_targets(self) -> bool:
+        """Whether some actuators keep their target while the control is missing and recompute their ctrl every step."""
+        return self._held_target_q is not None or self._held_ball_target is not None
 
     def _apply_mjc_control(
         self,
@@ -7242,8 +7260,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             model.joint_count // model.world_count if single_world_template else model.joint_count // nworld
         )
         ball_only = False
-        # Combined position-velocity actuators recompute their ctrl from held targets every step.
-        apply_ctrl = control is not None or self._held_target_q is not None
+        # Actuators that hold their targets recompute their ctrl every step.
+        apply_ctrl = control is not None or self._holds_targets
         if apply_ctrl and self.mjc_actuator_ctrl_source is not None and self.mjc_actuator_to_newton_idx is not None:
             # Use instance arrays (built during MuJoCo model construction)
             nu = self.mjc_actuator_ctrl_source.shape[0]
@@ -7277,6 +7295,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     self.mjw_model.actuator_biasprm,
                     self._held_target_q,
                     self._held_target_qd,
+                    self._held_ball_target,
+                    self._ball_target_limited,
+                    self._ball_length_bias,
+                    self.mjw_model.actuator_ctrlrange,
+                    model.joint_q_start,
                     state.joint_q,
                     mujoco_ctrl,
                     dof_ref,
@@ -10731,6 +10754,16 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             # A force range has no effect on an actuator MuJoCo compiled without a force limit.
             actuator_effort_limited &= self.mj_model.actuator_forcelimited[None, :]
             self._mjc_actuator_effort_limited = wp.array(actuator_effort_limited, dtype=wp.int32, device=model.device)
+            # The ctrl of a ball position actuator is the rotation left to its target, so MuJoCo must neither
+            # subtract the joint's own axis-angle nor clamp it. The spec keeps MuJoCo's position drive for export.
+            ball_position = ball & (np.asarray(mjc_actuator_to_newton_idx_list) >= 0)
+            if ball_position.any():
+                limited = ball_position & self.mj_model.actuator_ctrllimited.astype(bool)
+                self._ball_target_limited = wp.array(limited, dtype=wp.bool, device=model.device)
+                self.mj_model.actuator_ctrllimited[ball_position] = 0
+                self._ball_length_bias = self.mj_model.opt.integrator == mujoco.mjtIntegrator.mjINT_RK4
+                if not self._ball_length_bias:
+                    self.mj_model.actuator_biasprm[ball_position, 1] = 0.0
         self._has_site_dependent_constants = bool(
             np.any(self.mj_model.wrap_type == mujoco.mjtWrap.mjWRAP_SITE)
             or np.any(
@@ -11294,7 +11327,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     njmax=njmax,
                     njmax_nnz=njmax_nnz,
                 )
-            self._held_target_q = self._held_target_qd = None
+            self._held_target_q = self._held_target_qd = self._held_ball_target = None
+            if self._ball_target_limited is not None:
+                self._held_ball_target = wp.full(
+                    self.mjw_data.ctrl.shape, wp.quat_identity(), dtype=wp.quat, device=self.model.device
+                )
             if self.mjc_actuator_to_target_q_axis_idx is not None and np.any(
                 self.mjc_actuator_to_target_q_axis_idx.numpy() == TARGET_AXIS_SCALAR_PD
             ):
@@ -12218,6 +12255,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     self._mjc_actuator_effort_limited,
                     self.model.joint_effort_limit,
                     dofs_per_world,
+                    self._ball_length_bias,
                 ],
                 outputs=[
                     self.mjw_model.actuator_biasprm,

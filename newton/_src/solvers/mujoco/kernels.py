@@ -2135,12 +2135,11 @@ TARGET_AXIS_SCALAR_PD = wp.constant(-2)
 
 
 @wp.func
-def _target_quat_to_axis_angle(qx: float, qy: float, qz: float, qw: float) -> wp.vec3:
-    """Convert an XYZW target quaternion to its axis-angle vector ``θ * n̂``.
+def _quat_to_axis_angle(qx: float, qy: float, qz: float, qw: float) -> wp.vec3:
+    """Convert an XYZW quaternion to its axis-angle vector ``θ * n̂`` with ``θ`` in ``[-π, π]``.
 
-    Matches ``mujoco_warp.math.quat_to_vel`` so the value fed to MuJoCo's
-    position actuator ctrl is in the same units as ``actuator_length`` for a
-    ball-joint transmission (component of ``θ * n̂`` along the actuator gear).
+    Matches ``mujoco_warp.math.quat_to_vel``, so its components are in the units of ``actuator_length`` for a
+    ball-joint transmission.
     """
     nrm = wp.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
     if nrm < 1.0e-20:
@@ -2188,6 +2187,39 @@ def ball_newton_to_mj_rotation(
 
 
 @wp.func
+def ball_position_error(
+    q_target: wp.quat,
+    q_cj: wp.quat,
+    rot: wp.quat,
+    limited: bool,
+    limits: wp.vec2,
+):
+    """Rotation from a ball joint's current orientation to its target, as an axis-angle vector [rad].
+
+    Args:
+        q_target: Target orientation in Newton's anchor frames.
+        q_cj: Rotation of the child anchor frame.
+        rot: Rotation from :func:`ball_newton_to_mj_rotation`.
+        limited: Clamp the axis-angle components of the target to ``limits`` first, as MuJoCo clamps ``ctrl``.
+        limits: Authored control range [rad].
+
+    Returns:
+        ``log(q_mj^-1 * q_target_mj)`` in MuJoCo's current child body frame, the frame of the joint's DOFs.
+    """
+    if limited:
+        aa = wp.quat_rotate(q_cj, _quat_to_axis_angle(q_target[0], q_target[1], q_target[2], q_target[3]))
+        clamped = wp.vec3(
+            wp.clamp(aa[0], limits[0], limits[1]),
+            wp.clamp(aa[1], limits[0], limits[1]),
+            wp.clamp(aa[2], limits[0], limits[1]),
+        )
+        if wp.length_sq(clamped - aa) > 0.0:
+            q_target = wp.quat_from_axis_angle(wp.quat_rotate_inv(q_cj, wp.normalize(clamped)), wp.length(clamped))
+    q_error = rot * q_target * wp.quat_inverse(q_cj)
+    return _quat_to_axis_angle(q_error[0], q_error[1], q_error[2], q_error[3])
+
+
+@wp.func
 def apply_mjc_control_func(
     mjc_actuator_ctrl_source: wp.array[wp.int32],
     mjc_actuator_to_newton_idx: wp.array[wp.int32],
@@ -2201,6 +2233,11 @@ def apply_mjc_control_func(
     actuator_biasprm: wp.array2d[vec10],
     held_target_q: wp.array2d[wp.float32],
     held_target_qd: wp.array2d[wp.float32],
+    held_ball_target: wp.array2d[wp.quat],
+    ball_target_limited: wp.array[wp.bool],
+    ball_length_bias: bool,
+    actuator_ctrlrange: wp.array2d[wp.vec2],
+    joint_q_start: wp.array[wp.int32],
     joint_q: wp.array[wp.float32],
     mujoco_ctrl: wp.array[wp.float32],
     dof_ref: wp.array[wp.float32],
@@ -2232,10 +2269,17 @@ def apply_mjc_control_func(
     array is missing, as a separate actuator's ctrl would be, and the gains come from ``actuator_biasprm``.
 
     For ball-joint actuators, ``axis_idx >= 0`` selects the angular component to feed MuJoCo.
-    Position targets are rotated by the per-world child anchor ``q_cj`` (``joint_X_c`` indexed by
-    ``mjc_actuator_to_newton_ball_jnt`` and the current world). Velocity targets read the current
-    quaternion start from ``mjc_actuator_to_newton_target_q_idx`` and rotate by ``q_cj * r^{-1}``
-    (mirroring the qpos / qvel bridges in :func:`convert_warp_coords_to_mj_kernel` BALL). The
+    The ctrl of a position actuator is the rotation from the joint's current orientation to the target (see
+    :func:`ball_position_error`), and the actuator has no length bias. MuJoCo's own position drive takes the
+    difference of two axis-angle vectors, which is not the rotation between them and makes the drive unstable away
+    from the reference pose. With ``ball_length_bias``, for RK4, the actuator keeps its bias and the current
+    axis-angle is added to ctrl, so the force still follows the joint within a step. The target quaternion is held in
+    ``held_ball_target`` while ``joint_target_q`` is missing, and clamped to ``actuator_ctrlrange`` where
+    ``ball_target_limited`` is set. ``mjc_actuator_to_newton_ball_jnt`` and the current world select the child anchor
+    ``q_cj`` in ``joint_X_c``.
+
+    Velocity targets read the current quaternion start from ``mjc_actuator_to_newton_target_q_idx`` and rotate by
+    ``q_cj * r^{-1}`` (mirroring the qpos / qvel bridges in :func:`convert_warp_coords_to_mj_kernel` BALL). The
     velocity case reuses the existing target-q lookup slot.
 
     For CTRL_DIRECT (source=1), ``mjc_actuator_to_newton_actuator[world, actuator]`` indexes ``mujoco_ctrl``.
@@ -2271,30 +2315,50 @@ def apply_mjc_control_func(
                         ref = dof_ref[world * dofs_per_world + idx]
                     mj_ctrl[world, actuator] = joint_target_q[world_target_q] + ref
             else:
-                # Ball-joint position target
-                # Position targets store a quaternion at the joint's coordinate base.
-                if not joint_target_q:
-                    return
-                last_elem = world_target_q + 3
-                assert last_elem < joint_target_q.shape[0]
-                if not last_elem < joint_target_q.shape[0]:
-                    return
-
-                q_n = wp.quat(
-                    joint_target_q[world_target_q + 0],
-                    joint_target_q[world_target_q + 1],
-                    joint_target_q[world_target_q + 2],
-                    joint_target_q[world_target_q + 3],
-                )
-
-                aa_newton = _target_quat_to_axis_angle(q_n[0], q_n[1], q_n[2], q_n[3])
+                # Ball-joint position target: a quaternion at the joint's coordinate base.
+                if joint_target_q:
+                    assert world_target_q + 3 < joint_target_q.shape[0]
+                    if world_target_q + 3 < joint_target_q.shape[0]:
+                        target = wp.quat(
+                            joint_target_q[world_target_q + 0],
+                            joint_target_q[world_target_q + 1],
+                            joint_target_q[world_target_q + 2],
+                            joint_target_q[world_target_q + 3],
+                        )
+                        if wp.length_sq(target) == 0.0:
+                            target = wp.quat_identity()
+                        held_ball_target[world, actuator] = target
                 jnt = mjc_actuator_to_newton_ball_jnt[actuator]
                 assert jnt >= 0
                 template_jnt = jnt % joints_per_world
                 joint_id = world * joints_per_world + template_jnt
                 q_cj = joint_X_c[joint_id].q
-                aa_mj = wp.quat_rotate(q_cj, aa_newton)
-                mj_ctrl[world, actuator] = aa_mj[axis_idx]
+                # Kinematic joints are pushed from joint_q in this step, so they convert with it.
+                from_mj_qpos = False
+                if mj_qpos:
+                    from_mj_qpos = (body_flags[joint_child[joint_id]] & BodyFlags.KINEMATIC) == 0
+                rot = ball_newton_to_mj_rotation(
+                    joint_q,
+                    joint_q_start[joint_id],
+                    q_cj,
+                    mj_qpos,
+                    mj_q_start[template_jnt],
+                    world,
+                    from_mj_qpos,
+                )
+                error = ball_position_error(
+                    held_ball_target[world, actuator],
+                    q_cj,
+                    rot,
+                    ball_target_limited[actuator],
+                    actuator_ctrlrange[world % actuator_ctrlrange.shape[0], actuator],
+                )
+                ctrl = error[axis_idx]
+                if ball_length_bias:
+                    # Offset MuJoCo's length bias, which then only counts the motion since the start of the step.
+                    q_mj = q_cj * wp.quat_inverse(rot)
+                    ctrl += _quat_to_axis_angle(q_mj[0], q_mj[1], q_mj[2], q_mj[3])[axis_idx]
+                mj_ctrl[world, actuator] = ctrl
         elif idx == -1:
             return
         else:
@@ -2353,6 +2417,11 @@ def apply_mjc_control_kernel(
     actuator_biasprm: wp.array2d[vec10],
     held_target_q: wp.array2d[wp.float32],
     held_target_qd: wp.array2d[wp.float32],
+    held_ball_target: wp.array2d[wp.quat],
+    ball_target_limited: wp.array[wp.bool],
+    ball_length_bias: bool,
+    actuator_ctrlrange: wp.array2d[wp.vec2],
+    joint_q_start: wp.array[wp.int32],
     joint_q: wp.array[wp.float32],
     mujoco_ctrl: wp.array[wp.float32],
     dof_ref: wp.array[wp.float32],
@@ -2381,6 +2450,11 @@ def apply_mjc_control_kernel(
         actuator_biasprm,
         held_target_q,
         held_target_qd,
+        held_ball_target,
+        ball_target_limited,
+        ball_length_bias,
+        actuator_ctrlrange,
+        joint_q_start,
         joint_q,
         mujoco_ctrl,
         dof_ref,
@@ -2939,6 +3013,7 @@ def update_axis_properties_kernel(
     mjc_actuator_effort_limited: wp.array2d[wp.int32],
     joint_effort_limit: wp.array[float],
     dofs_per_world: wp.int32,
+    ball_length_bias: bool,
     # outputs
     actuator_bias: wp.array2d[vec10],
     actuator_gain: wp.array2d[vec10],
@@ -2963,7 +3038,8 @@ def update_axis_properties_kernel(
     Args:
         mjc_actuator_ctrl_source: 0=JOINT_TARGET, 1=CTRL_DIRECT
         mjc_actuator_to_newton_idx: Index into Newton array (sign-encoded for JOINT_TARGET)
-        mjc_actuator_to_target_q_axis_idx: ``TARGET_AXIS_SCALAR_PD`` marks single POSITION_VELOCITY actuators
+        mjc_actuator_to_target_q_axis_idx: ``TARGET_AXIS_SCALAR_PD`` marks single POSITION_VELOCITY actuators;
+            ball-joint actuators are ``>= 0``
         joint_target_ke: Per-DOF position gains (kp)
         joint_target_kd: Per-DOF velocity/damping gains (kd)
         joint_target_mode: Per-DOF target mode from Model.joint_target_mode
@@ -2975,6 +3051,7 @@ def update_axis_properties_kernel(
             ``(-limit, limit)`` for its DOF. A runtime zero limit writes a [0, 0] range, which
             clamps the force to zero on an actuator that is already force-limited.
         dofs_per_world: Number of DOFs per world
+        ball_length_bias: Whether ball-joint position actuators have a position bias
     """
     world, actuator = wp.tid()
     source = mjc_actuator_ctrl_source[actuator]
@@ -2988,7 +3065,9 @@ def update_axis_properties_kernel(
         # Position actuator - get kp from per-DOF array
         world_dof = world * dofs_per_world + idx
         kp = joint_target_ke[world_dof]
-        actuator_bias[world, actuator][1] = -kp
+        # A ball actuator's ctrl is already the position error (see apply_mjc_control_func).
+        if mjc_actuator_to_target_q_axis_idx[actuator] < 0 or ball_length_bias:
+            actuator_bias[world, actuator][1] = -kp
         actuator_gain[world, actuator][0] = kp
 
         # POSITION and single POSITION_VELOCITY actuators also carry kd; a separate velocity actuator gets it otherwise
@@ -4510,6 +4589,7 @@ def reset_world_buffers_kernel(
     xfrc_applied: wp.array2d[wp.spatial_vector],
     held_target_q: wp.array2d[wp.float32],
     held_target_qd: wp.array2d[wp.float32],
+    held_ball_target: wp.array2d[wp.quat],
 ):
     """Zero the persistent MuJoCo buffers for the worlds selected by ``world_mask``.
 
@@ -4530,6 +4610,8 @@ def reset_world_buffers_kernel(
         if held_target_q:
             held_target_q[worldid, i] = 0.0
             held_target_qd[worldid, i] = 0.0
+        if held_ball_target:
+            held_ball_target[worldid, i] = wp.quat_identity()
     if i < act.shape[1]:
         act[worldid, i] = 0.0
     if i < xfrc_applied.shape[1]:
@@ -4976,6 +5058,10 @@ def push_inputs_to_mjwarp_kernel(
     actuator_biasprm: wp.array2d[vec10],
     held_target_q: wp.array2d[wp.float32],
     held_target_qd: wp.array2d[wp.float32],
+    held_ball_target: wp.array2d[wp.quat],
+    ball_target_limited: wp.array[wp.bool],
+    ball_length_bias: bool,
+    actuator_ctrlrange: wp.array2d[wp.vec2],
     mujoco_ctrl: wp.array[wp.float32],
     target_q_per_world: wp.int32,
     coords_per_world: wp.int32,
@@ -5115,6 +5201,11 @@ def push_inputs_to_mjwarp_kernel(
             actuator_biasprm,
             held_target_q,
             held_target_qd,
+            held_ball_target,
+            ball_target_limited,
+            ball_length_bias,
+            actuator_ctrlrange,
+            joint_q_start,
             joint_q,
             mujoco_ctrl,
             dof_ref,

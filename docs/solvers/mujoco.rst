@@ -739,6 +739,16 @@ disabled. :attr:`~newton.Control.joint_f` bypasses the actuator force clamp.
 
 For ball joints, effort limits are forwarded as ``forcerange`` on each actuator.
 
+The position drive of a ball joint applies the torque ``kp * log(q⁻¹ * q_target)``, which turns
+the joint along the shortest rotation to its target. MuJoCo's position actuators instead take the
+difference of the two axis-angle vectors. That is not the rotation between them, and it makes a
+drive with little damping unstable away from the reference pose. The solver therefore writes the
+rotation to the target to ``ctrl`` on every step and leaves out the ``-kp`` entry of ``biasprm``. An
+authored ``ctrlrange`` limits the axis-angle components of the target. With the RK4 integrator, the
+actuator keeps the ``-kp`` entry and ``ctrl`` includes the current axis-angle, so the torque follows
+the joint within a step. A model written with ``save_to_mjcf`` keeps MuJoCo's position actuators,
+whose ``ctrl`` is the target.
+
 The single :attr:`~newton.JointTargetMode.POSITION_VELOCITY` actuator behaves
 like the actuator pair: the solver keeps each target while its
 :class:`~newton.Control` array is ``None`` and recomputes ``ctrl`` every step
