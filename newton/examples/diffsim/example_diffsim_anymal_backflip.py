@@ -53,7 +53,7 @@ Success criteria:
 
 Runs:
 - `python -m newton.examples diffsim_anymal_backflip`
-- `python -m newton.examples diffsim_anymal_backflip --test` (gradient check only)
+- `python -m newton.examples diffsim_anymal_backflip --test`
 - `python -m newton.examples diffsim_anymal_backflip --rec backflip.bin`
 
 Table of Contents
@@ -1815,7 +1815,6 @@ class Example:
         snap = self.snap
         channels = [(0, 5), (0, 9), (0, 16), (1, 3), (1, 4), (1, 16)]
         amp = 0.07  # off zero so the spline path is exercised
-        loss_fd = wp.zeros(1, dtype=wp.float32)  # the FD rollouts' probe-loss target (overwritten per call)
 
         def rollout(kick_arr, kick_idx, kick):
             """Two-step landing-servo rollout from the settled stance, with an optional kick."""
@@ -1831,8 +1830,10 @@ class Example:
                 states[0].joint_qd.assign(qd)
             ctrls = [model.control() for _ in range(2)]
             self._servo_two_steps(amps_arr, states, ctrls, cts)
-            wp.launch(_probe_loss_kernel, dim=1, inputs=[states[2].joint_q, loss_fd])
-            return float(loss_fd.numpy()[0])
+            # summed on the host in float64: one float32 ulp of the loss becomes, after
+            # the division by 2 * eps below, about the 5e-5 absolute bar
+            jq = states[2].joint_q.numpy().astype(np.float64)
+            return float(1.0 * jq[9] + 0.75 * jq[13] - 0.5 * jq[7] + 0.25 * jq[16])
 
         # analytic: 2-step tape from the same state
         params = wp.array(np.full(LAND_N_PARAMS, amp, dtype=np.float32), dtype=wp.float32, requires_grad=True)
@@ -1878,8 +1879,8 @@ class Example:
 @wp.kernel
 def _probe_loss_kernel(joint_q: wp.array[float], loss: wp.array[float]):
     """The probe loss: a fixed linear combination of four joint channels.
-    Both sides of the gradient check launch this same kernel - the tape
-    for the analytic gradient, the FD rollouts for the numeric one."""
+    Only the tape launches this kernel (analytic gradient); the FD rollouts
+    evaluate the same combination on the host in float64 (test_final)."""
     loss[0] = 1.0 * joint_q[9] + 0.75 * joint_q[13] - 0.5 * joint_q[7] + 0.25 * joint_q[16]
 
 
