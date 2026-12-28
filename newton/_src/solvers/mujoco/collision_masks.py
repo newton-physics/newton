@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import bisect
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -901,7 +902,7 @@ def renumber_merged_collision_groups(builder: ModelBuilder, context: dict[str, A
     shapes in its own world and with global shapes, or with every shape when the copy is global.
     This reads the current groups of those shapes added before the merge. Each compiled negative
     group of the source that such a shape already uses, including earlier copies of this merge,
-    moves to the smallest negative group unused in that scope and in the copy, and the copy records
+    moves to the negative group closest to zero unused in that scope and in the copy, and the copy records
     its new group. Only the first ``shape_count`` shapes of the source are read, since merging a
     builder into itself has already appended the copies.
     """
@@ -933,17 +934,29 @@ def renumber_merged_collision_groups(builder: ModelBuilder, context: dict[str, A
         groups = np.asarray(builder.shape_collision_group[:shape_start], dtype=np.int64)
         all_used.update(np.unique(-groups[groups < 0]).tolist())
     else:
-        # Copies in worlds collide only with global shapes and shapes of their own worlds, so read just those.
-        shape_worlds = np.asarray(builder.shape_world[:shape_start], dtype=np.int64)
-        relevant = np.flatnonzero(np.isin(shape_worlds, np.append(worlds, -1)))
+        # Copies in worlds collide only with global shapes and shapes of their own worlds. A model
+        # that finalizes keeps global shapes in a leading or trailing block and its worlds in order,
+        # so the shapes before a copy in worlds are sorted by world. Bisect for the leading global
+        # block and the trailing shapes of the copy's worlds instead of reading every earlier shape.
+        shape_worlds = builder.shape_world
+        global_end = bisect.bisect_left(shape_worlds, 0, 0, shape_start)
+        world_begin = bisect.bisect_left(shape_worlds, int(worlds.min()), global_end, shape_start)
         groups_source = builder.shape_collision_group
-        if isinstance(groups_source, list):
-            groups = np.asarray([groups_source[shape] for shape in relevant.tolist()], dtype=np.int64)
-        else:
-            groups = np.asarray(groups_source, dtype=np.int64)[relevant]
+        groups = np.concatenate(
+            (
+                np.asarray(groups_source[:global_end], dtype=np.int64),
+                np.asarray(groups_source[world_begin:shape_start], dtype=np.int64),
+            )
+        )
+        group_worlds = np.concatenate(
+            (
+                np.full(global_end, -1, dtype=np.int64),
+                np.asarray(shape_worlds[world_begin:shape_start], dtype=np.int64),
+            )
+        )
         in_use = groups < 0
-        in_use_worlds = shape_worlds[relevant][in_use]
-        for world, magnitude in np.unique(np.stack((in_use_worlds, -groups[in_use])), axis=1).T.tolist():
+        in_use_worlds = group_worlds[in_use]
+        for world, magnitude in set(zip(in_use_worlds.tolist(), (-groups[in_use]).tolist(), strict=True)):
             used.setdefault(world, set()).add(magnitude)
 
     claimed = np.tile(magnitudes, (len(worlds), 1))
