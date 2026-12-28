@@ -203,6 +203,7 @@ class RenderState:
 
     num_gaussian_shapes: int = 0
     has_srgb_gaussians: bool = False
+    gaussians_sh_degree: int = 0
     has_particles: bool = False
     has_world_indices: bool = False
     has_shape_textures: bool = False

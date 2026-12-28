@@ -203,7 +203,9 @@ class RenderContext:
             counts = np.bincount(worlds, minlength=model.world_count + 1)
             self._render_state.num_gaussian_shapes = int(counts[:-1].max(initial=0) + counts[-1])
             assets = model.shape_source_ptr.numpy()[is_gaussian]
-            is_srgb = model.gaussians_data.numpy()["sh_color_space"][assets] == int(ColorSpace.SRGB)
+            gaussians_data = model.gaussians_data.numpy()
+            self._render_state.gaussians_sh_degree = int(gaussians_data["sh_degree"][assets].max(initial=0))
+            is_srgb = gaussians_data["sh_color_space"][assets] == int(ColorSpace.SRGB)
             self._render_state.has_srgb_gaussians = bool(is_srgb.any())
             world_has_srgb = np.zeros(model.world_count + 1, dtype=bool)
             world_has_srgb[worlds[is_srgb]] = True

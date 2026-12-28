@@ -2673,6 +2673,7 @@ class Gaussian:
         opacities: wp.array[wp.float32]
         sh_coeffs: wp.array2d[wp.float32]
         sh_color_space: wp.int32
+        sh_degree: wp.int32
         bvh_id: wp.handle
         min_response: wp.float32
         sorting_mode: wp.int32
@@ -2703,6 +2704,8 @@ class Gaussian:
             sh_coeffs: Spherical harmonic coefficients, shape ``(N, C)``, float.
                 The number of coefficients *C* determines the SH degree
                 (``C = 3`` -> degree 0, ``C = 12`` -> degree 1, etc.).
+                Each basis function stores its RGB triple together, in the
+                order and with the basis signs of 3D Gaussian splatting.
             sh_degree: Spherical harmonic degree.
             min_response: Minimum response required for alpha testing.
             sorting_mode: Sorting strategy for depth-ordering Gaussian
@@ -2860,6 +2863,7 @@ class Gaussian:
             warp_data.opacities = wp.array(self._opacities, dtype=wp.float32)
             warp_data.sh_coeffs = wp.array(self._sh_coeffs, dtype=wp.float32)
             warp_data.sh_color_space = int(self._sh_color_space)
+            warp_data.sh_degree = min(self._sh_degree, self._find_sh_degree())
             warp_data.min_response = self.min_response
             warp_data.sorting_mode = self.sorting_mode
             warp_data.num_points = warp_data.transforms.shape[0]
@@ -2957,7 +2961,9 @@ class Gaussian:
         sh_coeffs = columns("f_dc_")
         sh_rest = columns("f_rest_")
         if sh_coeffs is not None and sh_rest is not None:
-            sh_coeffs = np.concatenate([sh_coeffs, sh_rest], axis=1)
+            count = len(sh_rest)
+            sh_rest = sh_rest.reshape(count, 3, -1).swapaxes(1, 2)  # stored one color channel after another
+            sh_coeffs = np.concatenate([sh_coeffs, sh_rest.reshape(count, -1)], axis=1)
 
         return Gaussian(
             positions=positions,

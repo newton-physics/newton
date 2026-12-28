@@ -138,6 +138,53 @@ def ray_gsplat_hit_response(
     return 0.0, -1.0
 
 
+@wp.func
+def sh_coefficient(sh_coeffs: wp.array2d[wp.float32], splat: wp.int32, basis: wp.int32) -> wp.vec3f:
+    return wp.vec3f(
+        sh_coeffs[splat, 3 * basis],
+        sh_coeffs[splat, 3 * basis + 1],
+        sh_coeffs[splat, 3 * basis + 2],
+    )
+
+
+@wp.func
+def view_dependent_radiance(
+    sh_coeffs: wp.array2d[wp.float32], splat: wp.int32, degree: wp.int32, direction: wp.vec3f
+) -> wp.vec3f:
+    """Radiance of the SH bands 1 to ``degree`` (at most 3), with the basis signs of 3D Gaussian splatting."""
+    radiance = wp.vec3f(0.0)
+    x, y, z = direction[0], direction[1], direction[2]
+    if degree >= 1:
+        radiance += 0.4886025119029199 * (
+            z * sh_coefficient(sh_coeffs, splat, 2)
+            - y * sh_coefficient(sh_coeffs, splat, 1)
+            - x * sh_coefficient(sh_coeffs, splat, 3)
+        )
+    if degree >= 2:
+        xx, yy, zz = x * x, y * y, z * z
+        radiance += 1.0925484305920792 * (
+            x * y * sh_coefficient(sh_coeffs, splat, 4)
+            - y * z * sh_coefficient(sh_coeffs, splat, 5)
+            - x * z * sh_coefficient(sh_coeffs, splat, 7)
+        )
+        radiance += 0.31539156525252005 * (2.0 * zz - xx - yy) * sh_coefficient(sh_coeffs, splat, 6)
+        radiance += 0.5462742152960396 * (xx - yy) * sh_coefficient(sh_coeffs, splat, 8)
+        if degree >= 3:
+            radiance -= 0.5900435899266435 * (
+                y * (3.0 * xx - yy) * sh_coefficient(sh_coeffs, splat, 9)
+                + x * (xx - 3.0 * yy) * sh_coefficient(sh_coeffs, splat, 15)
+            )
+            radiance += 2.890611442640554 * x * y * z * sh_coefficient(sh_coeffs, splat, 10)
+            radiance -= (
+                0.4570457994644658
+                * (4.0 * zz - xx - yy)
+                * (y * sh_coefficient(sh_coeffs, splat, 11) + x * sh_coefficient(sh_coeffs, splat, 13))
+            )
+            radiance += 0.3731763325901154 * z * (2.0 * zz - 3.0 * xx - 3.0 * yy) * sh_coefficient(sh_coeffs, splat, 12)
+            radiance += 1.445305721320277 * z * (xx - yy) * sh_coefficient(sh_coeffs, splat, 14)
+    return radiance
+
+
 def create_shade_function(config: RenderConfig, state: RenderState) -> wp.Function:
     max_hits = config.gaussians_max_num_hits
 
@@ -206,11 +253,15 @@ def create_shade_function(config: RenderConfig, state: RenderState) -> wp.Functi
                 si = shapes[slot]
                 gaussian_data = gaussians_data[int(shape_source_ptr[si])]
 
-                color = SH_C0 * wp.vec3f(
-                    gaussian_data.sh_coeffs[hit_index][0],
-                    gaussian_data.sh_coeffs[hit_index][1],
-                    gaussian_data.sh_coeffs[hit_index][2],
-                ) + wp.vec3f(0.5)
+                color = SH_C0 * sh_coefficient(gaussian_data.sh_coeffs, hit_index, 0) + wp.vec3f(0.5)
+                if wp.static(state.gaussians_sh_degree > 0):
+                    origin, _direction = map_ray_to_local(
+                        shape_transforms[si], ray_origin, ray_direction, shape_sizes[si]
+                    )
+                    center = wp.transform_get_translation(gaussian_data.transforms[hit_index])
+                    color += view_dependent_radiance(
+                        gaussian_data.sh_coeffs, hit_index, gaussian_data.sh_degree, wp.normalize(center - origin)
+                    )
                 color = wp.max(color, wp.vec3f(0.0))
                 if (
                     wp.static(state.has_srgb_gaussians)

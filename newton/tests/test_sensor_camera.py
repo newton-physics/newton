@@ -2496,6 +2496,58 @@ class TestSensorCamera(unittest.TestCase):
                 color, _, _ = self._render_gaussians(color_space, [[0.0, 0.0, -2.0]], [1.0], [[-4.0, 0.0, 4.0]])
                 np.testing.assert_allclose(color, expected, atol=1e-4)
 
+    def test_gaussian_color_depends_on_view_direction(self):
+        """Evaluate every stored SH band toward the splat's center in the asset's rotated, scaled frame."""
+        rng = np.random.default_rng(7)
+        coefficients = rng.uniform(-0.2, 0.2, (16, 3)).astype(np.float32)
+        rotation = wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 2.0, 3.0)), 0.8)
+        position = wp.vec3(0.0, 0.0, -2.0)
+        toward_splat = wp.normalize(wp.quat_rotate_inv(rotation, position))
+        x, y, z = (float(v) for v in toward_splat)
+        theta, phi = math.acos(z), math.atan2(y, x)
+        c, s = math.cos(theta), math.sin(theta)
+        legendre = {
+            (0, 0): 1.0,
+            (1, 0): c,
+            (1, 1): -s,
+            (2, 0): (3.0 * c * c - 1.0) / 2.0,
+            (2, 1): -3.0 * c * s,
+            (2, 2): 3.0 * s * s,
+            (3, 0): (5.0 * c**3 - 3.0 * c) / 2.0,
+            (3, 1): -1.5 * (5.0 * c * c - 1.0) * s,
+            (3, 2): 15.0 * c * s * s,
+            (3, 3): -15.0 * s**3,
+        }
+        basis = []
+        for band in range(4):
+            for order in range(-band, band + 1):
+                m = abs(order)
+                norm = math.sqrt((2 * band + 1) / (4 * math.pi) * math.factorial(band - m) / math.factorial(band + m))
+                angular = 1.0 if m == 0 else math.sqrt(2.0) * (math.cos if order > 0 else math.sin)(m * phi)
+                basis.append(norm * angular * legendre[band, m])
+
+        full_degree = self._gaussian(newton.utils.ColorSpace.LINEAR, [[0.0, 0.0, 5.0]], [1.0], [coefficients.flatten()])
+        for degree in range(4):
+            for sh_degree in (None, 0):
+                with self.subTest(degree=degree, sh_degree=sh_degree):
+                    count = (degree + 1) ** 2
+                    used = count if sh_degree is None else 1
+                    gaussian = self._gaussian(
+                        newton.utils.ColorSpace.LINEAR,
+                        [[0.0, 0.0, 0.0]],
+                        [1.0],
+                        [coefficients[:count].flatten()],
+                        sh_degree=sh_degree,
+                    )
+                    builder = newton.ModelBuilder()
+                    builder.add_shape_gaussian(
+                        body=-1, xform=wp.transform(position, rotation), scale=(0.5, 0.5, 0.5), gaussian=gaussian
+                    )
+                    builder.add_shape_gaussian(body=-1, gaussian=full_degree)
+                    color, _, _ = self._render_pixel(builder)
+                    expected = 0.5 + np.asarray(basis[:used]) @ coefficients[:used]
+                    np.testing.assert_allclose(color, expected, atol=1e-5)
+
     def test_gaussian_srgb_overlapping_splats_blend_in_encoded_space(self):
         """Blend overlapping sRGB splats in encoded space and decode the result once."""
         # Two coincident-axis splats with alpha 0.5 each: the near one (0.8) is blended over the far one (0.2).

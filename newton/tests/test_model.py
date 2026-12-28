@@ -503,7 +503,7 @@ class TestGaussian(unittest.TestCase):
         self.assertNotEqual(hash(srgb), hash(linear))
 
     def test_gaussian_create_from_ply(self):
-        """Read a 3DGS PLY: reorder wxyz rotations, exponentiate scales, squash opacities, keep the SH order."""
+        """Read a 3DGS PLY: reorder wxyz rotations, exponentiate scales, squash opacities, group SH by basis."""
         names = ["x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2", *(f"f_rest_{i}" for i in range(9))]
         names += ["opacity", "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"]
         data = np.random.default_rng(0).standard_normal((4, len(names))).astype(np.float32)
@@ -527,7 +527,7 @@ class TestGaussian(unittest.TestCase):
                     rows = data[:count]
                     xyzw = rows[:, [20, 21, 22, 19]]
                     assert_np_equal(gaussian.positions, rows[:, :3])
-                    assert_np_equal(gaussian.sh_coeffs, rows[:, 3:15])
+                    assert_np_equal(gaussian.sh_coeffs, rows[:, [3, 4, 5, 6, 9, 12, 7, 10, 13, 8, 11, 14]])
                     np.testing.assert_allclose(gaussian.opacities, 1.0 / (1.0 + np.exp(-rows[:, 15])), rtol=1e-6)
                     np.testing.assert_allclose(gaussian.scales, np.exp(rows[:, 16:19]), rtol=1e-6)
                     np.testing.assert_allclose(
