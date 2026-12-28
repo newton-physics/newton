@@ -276,6 +276,15 @@ class ViewerUSD(ViewerBase):
             return self._frame_count < self.num_frames
         return True
 
+    def _has_variant_specs(self) -> bool:
+        """Check for alternate composition opinions in all contributing layers."""
+        for layer in self.stage.GetUsedLayers():
+            paths = []
+            layer.Traverse(Sdf.Path.absoluteRootPath, paths.append)
+            if any(path.ContainsPrimVariantSelection() for path in paths):
+                return True
+        return False
+
     def _collapse_constant_time_samples(self):
         """Replace constant time samples with default values in the export layer."""
         layer = self.stage.GetRootLayer()
@@ -286,8 +295,6 @@ class ViewerUSD(ViewerBase):
         # defaults that could affect other attributes through references.
         candidates = []
         for path in paths:
-            if path.ContainsPrimVariantSelection():
-                return
             spec = layer.GetAttributeAtPath(path)
             if spec is None:
                 continue
@@ -362,8 +369,7 @@ class ViewerUSD(ViewerBase):
         references = defaultdict(list)
         composition_paths = set()
         unsafe_targets = set()
-        property_targets = set()
-        geometry_prim_targets = set()
+        geometry_targets = set()
 
         # Inspect authored specs once. Composed prim traversal can visit a
         # reference repeatedly and miss overrides below instance roots.
@@ -372,8 +378,6 @@ class ViewerUSD(ViewerBase):
         for path in paths:
             if path == Sdf.Path.absoluteRootPath:
                 continue
-            if path.ContainsPrimVariantSelection():
-                return
             spec = layer.GetPrimAtPath(path)
             if spec is None:
                 attr = layer.GetAttributeAtPath(path)
@@ -382,10 +386,14 @@ class ViewerUSD(ViewerBase):
                 if rel:
                     targets = rel.targetPathList.GetAppliedItems()
                 targets = [target.MakeAbsolutePath(path.GetPrimPath()) for target in targets]
-                property_targets.update(target for target in targets if target.IsPropertyPath())
+                geometry_targets.update(
+                    target.GetPrimPath()
+                    for target in targets
+                    if target.IsPropertyPath() and not self._is_instance_root_property(target.name)
+                )
                 owner = stage.GetPrimAtPath(path.GetPrimPath()) if rel and rel.name == "prototypes" else None
                 if not (owner and owner.IsA(UsdGeom.PointInstancer)):
-                    geometry_prim_targets.update(target for target in targets if target.IsPrimPath())
+                    geometry_targets.update(target for target in targets if target.IsPrimPath())
                 continue
 
             unsafe_targets.update(spec.inheritPathList.GetAppliedItems())
@@ -452,10 +460,7 @@ class ViewerUSD(ViewerBase):
 
             if not wrapped:
                 roots = {source, *instances}
-                if roots & geometry_prim_targets or any(
-                    target.GetPrimPath() in roots and not self._is_instance_root_property(target.name)
-                    for target in property_targets
-                ):
+                if roots & geometry_targets:
                     continue
                 # Only constant display primvars can inherit from an Xform.
                 if any(
@@ -495,11 +500,13 @@ class ViewerUSD(ViewerBase):
         """
         # The saved root layer will be reopened without these stage-specific
         # composition settings, which can hide authored defaults or dependencies.
+        # Other variant selections can also expose different composition opinions.
         if (
             self.stage.GetSessionLayer().empty
             and not self.stage.GetMutedLayers()
             and self.stage.GetLoadRules() == Usd.StageLoadRules.LoadAll()
             and self.stage.GetPopulationMask() == Usd.StagePopulationMask.All()
+            and not self._has_variant_specs()
         ):
             self._finalize_instances()
             self._collapse_constant_time_samples()

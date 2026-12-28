@@ -96,9 +96,22 @@ class TestViewerUSD(unittest.TestCase):
         for time in (0, 2):
             copy.GetAttribute("default").Set(3.0, time)
             copy.GetAttribute("blockedDefault").Set(4.0, time)
+        asset_path = os.path.join(viewer._test_work_dir, "constant.usda")
+        asset = Usd.Stage.CreateNew(asset_path)
+        source = asset.DefinePrim("/source")
+        source.CreateAttribute("value", Sdf.ValueTypeNames.Double).Set(2.0)
+        asset.GetRootLayer().Save()
+        external = viewer.stage.DefinePrim("/root/external")
+        external.GetReferences().AddReference(asset_path, "/source")
+        for time in (0, 2):
+            external.GetAttribute("value").Set(2.0, time)
+
         path = viewer.stage.GetRootLayer().identifier
         viewer.close()
         stage = Usd.Stage.Open(path)
+        external_value = stage.GetAttributeAtPath("/root/external.value")
+        self.assertEqual(external_value.Get(), 2.0)
+        self.assertEqual(external_value.GetTimeSamples(), [])
         for name, value in (("constant", 0.5), ("array", [1.0, 2.0])):
             attr = stage.GetAttributeAtPath(f"/root/samples.{name}")
             self.assertEqual(attr.GetTimeSamples(), [])
@@ -171,23 +184,47 @@ class TestViewerUSD(unittest.TestCase):
         """Keep samples whose resolved defaults can change with variant selection."""
         from pxr import Sdf
 
-        viewer = self._make_viewer()
-        prim = viewer.stage.DefinePrim("/root/variants")
-        variants = prim.GetVariantSets().AddVariantSet("choice")
-        for name, value in (("a", 9.0), ("b", 1.0)):
-            variants.AddVariant(name)
-            variants.SetVariantSelection(name)
-            with variants.GetVariantEditContext():
-                prim.CreateAttribute("value", Sdf.ValueTypeNames.Double).Set(value)
-        prim.GetAttribute("value").Set(1.0, 0)
-        prim.GetAttribute("value").Set(1.0, 2)
-        stage = self._save_stage(viewer)
-        saved = stage.GetPrimAtPath("/root/variants")
-        saved.GetVariantSet("choice").SetVariantSelection("a")
-        attr = saved.GetAttribute("value")
-        self.assertEqual(attr.Get(), 9.0)
-        self.assertEqual(attr.Get(1), 1.0)
-        self.assertEqual(attr.GetTimeSamples(), [0.0, 2.0])
+        for mode in ("root", "sublayer", "reference", "payload"):
+            with self.subTest(mode=mode):
+                viewer = self._make_viewer()
+                path = "/root/variants"
+                if mode == "root":
+                    asset = viewer.stage
+                else:
+                    asset_path = os.path.join(viewer._test_work_dir, "variants.usda")
+                    asset = Usd.Stage.CreateNew(asset_path)
+                source_path = path if mode in ("root", "sublayer") else "/source"
+                prim = asset.DefinePrim(source_path)
+                variants = prim.GetVariantSets().AddVariantSet("choice")
+                for name, value in (("a", 9.0), ("b", 1.0)):
+                    variants.AddVariant(name)
+                    variants.SetVariantSelection(name)
+                    with variants.GetVariantEditContext():
+                        prim.CreateAttribute("value", Sdf.ValueTypeNames.Double).Set(value)
+                if mode != "root":
+                    asset.GetRootLayer().Save()
+                    if mode == "sublayer":
+                        viewer.stage.GetRootLayer().subLayerPaths.append(asset_path)
+                    elif mode == "reference":
+                        viewer.stage.DefinePrim(path).GetReferences().AddReference(asset_path, source_path)
+                    else:
+                        viewer.stage.DefinePrim(path).GetPayloads().AddPayload(asset_path, source_path)
+                attr = viewer.stage.GetPrimAtPath(path).GetAttribute("value")
+                attr.Set(1.0, 0)
+                attr.Set(1.0, 2)
+                self.assertEqual(attr.Get(), 1.0)
+
+                xforms = wp.array([wp.transform_identity()], dtype=wp.transform)
+                viewer.log_geo("/shape", newton.GeoType.SPHERE, (0.5,), 0, True, hidden=True)
+                viewer.log_instances("/copies", "/shape", xforms, None, None, None)
+                stage = self._save_stage(viewer)
+                saved = stage.GetPrimAtPath(path)
+                saved.GetVariantSet("choice").SetVariantSelection("a")
+                attr = saved.GetAttribute("value")
+                self.assertEqual(attr.Get(), 9.0)
+                self.assertEqual(attr.Get(1), 1.0)
+                self.assertEqual(attr.GetTimeSamples(), [0.0, 2.0])
+                self.assertTrue(UsdGeom.Sphere.Get(stage, "/root/copies/instance_0"))
 
     def test_close_preserves_inactive_instancers(self):
         """Save inactive point, line, and shared-prototype instancers for later reactivation."""
@@ -277,6 +314,8 @@ class TestViewerUSD(unittest.TestCase):
             viewer.begin_frame(frame / viewer.fps)
             viewer.log_geo("/shape", newton.GeoType.SPHERE, (radius,), 0, True, hidden=True)
             viewer.log_instances("/copies", "/shape", xforms, scales, colors, None, opacities=opacity)
+        # Import reads default-time values, so give the animated radius an authored default.
+        UsdGeom.Sphere.Get(viewer.stage, "/root/shape").GetRadiusAttr().Set(0.75)
         self.assertTrue(UsdGeom.Sphere.Get(viewer.stage, "/root/copies/instance_0"))
         self.assertFalse(viewer.stage.GetPrimAtPath("/root/copies/instance_0").IsInstance())
         stage = self._save_stage(viewer)
@@ -285,6 +324,7 @@ class TestViewerUSD(unittest.TestCase):
         self.assertEqual(roots[0].GetPrototype(), roots[1].GetPrototype())
         for i, root in enumerate(roots):
             geom = root.GetChild("geom")
+            self.assertAlmostEqual(UsdGeom.Sphere(geom).GetRadiusAttr().Get(), 0.75)
             self.assertAlmostEqual(UsdGeom.Sphere(geom).GetRadiusAttr().Get(1), 0.375)
             self.assertEqual(UsdGeom.Imageable(geom).ComputeVisibility(0), "inherited")
             color = UsdGeom.PrimvarsAPI(geom).FindPrimvarWithInheritance("displayColor").Get(0)
@@ -299,6 +339,12 @@ class TestViewerUSD(unittest.TestCase):
         builder = newton.ModelBuilder()
         builder.add_usd(viewer.output_path, root_path="/root/copies")
         self.assertEqual(builder.shape_count, 2)
+        for root, expected_xform in zip(roots, xforms.numpy(), strict=True):
+            shape = builder.shape_label.index(str(root.GetChild("geom").GetPath()))
+            self.assertEqual(builder.shape_body[shape], -1)
+            self.assertEqual(builder.shape_type[shape], newton.GeoType.SPHERE)
+            np.testing.assert_allclose(builder.shape_scale[shape], (0.75, 0.0, 0.0))
+            np.testing.assert_allclose(builder.shape_transform[shape], expected_xform, atol=1.0e-6)
 
     def test_point_instancer_shares_wrapped_geometry(self):
         """Preserve point-instancer bounds when the same source is natively instanced."""
@@ -316,19 +362,25 @@ class TestViewerUSD(unittest.TestCase):
         )
 
     def test_preserve_geometry_property_dependency(self):
-        """Preserve relationships targeting a source geometry property."""
+        """Preserve property targets while allowing instancing for root properties."""
         xforms = wp.array([wp.transform_identity()], dtype=wp.transform)
-        for target_path in ("/root/shape.radius", "/root/copies/instance_0.radius"):
+        for target_path, value, instanceable in (
+            ("/root/shape.radius", 0.5, False),
+            ("/root/copies/instance_0.radius", 0.5, False),
+            ("/root/shape.visibility", "invisible", True),
+            ("/root/copies/instance_0.visibility", "inherited", True),
+        ):
             with self.subTest(target=target_path):
                 viewer = self._make_viewer()
                 viewer.log_geo("/shape", newton.GeoType.SPHERE, (0.5,), 0.0, True, hidden=True)
                 viewer.log_instances("/copies", "/shape", xforms, None, None, None)
-                relation = viewer.stage.DefinePrim("/root/consumer").CreateRelationship("geometrySize")
+                relation = viewer.stage.DefinePrim("/root/consumer").CreateRelationship("geometryProperty")
                 relation.SetTargets([target_path])
                 stage = self._save_stage(viewer)
-                target = stage.GetPrimAtPath("/root/consumer").GetRelationship("geometrySize").GetTargets()[0]
-                self.assertAlmostEqual(stage.GetAttributeAtPath(target).Get(0), 0.5)
-                self.assertTrue(UsdGeom.Sphere.Get(stage, "/root/copies/instance_0"))
+                target = stage.GetPrimAtPath("/root/consumer").GetRelationship("geometryProperty").GetTargets()[0]
+                self.assertEqual(target.pathString, target_path)
+                self.assertEqual(stage.GetAttributeAtPath(target).Get(0), value)
+                self.assertEqual(stage.GetPrimAtPath("/root/copies/instance_0").IsInstance(), instanceable)
 
     def test_preserve_nested_reference_override(self):
         """Preserve geometry overrides composed through a second reference."""

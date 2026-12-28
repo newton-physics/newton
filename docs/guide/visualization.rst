@@ -929,7 +929,8 @@ stage (for example, under an inactive ancestor). Changing geometry, transforms,
 and visibility retain their animation. This reduces the saved
 data without changing memory use during recording. Both export optimizations
 are skipped when the stage has a nonempty session layer, muted layers,
-restricted load rules or population mask, or variant specs in the root layer.
+restricted load rules or population mask, or variant specs in any contributing
+layer (including sublayers, references, and payloads).
 These can conceal composition dependencies or defaults that become relevant
 when the file is reopened or a variant is selected.
 
