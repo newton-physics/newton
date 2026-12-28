@@ -1,0 +1,1 @@
+Deprecate `SolverMuJoCo(nvmax=...)` and `SolverMuJoCo.nvmax`; both emit a `NewtonDeprecationWarning`, and the value is ignored. MuJoCo Warp 4.2 solves only the awake islands of sleeping worlds and no longer reserves an active-DOF workspace, so `nvmax` no longer limits memory or raises for too many awake DOFs. Remove the argument.

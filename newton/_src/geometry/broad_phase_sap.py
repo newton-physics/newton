@@ -323,6 +323,47 @@ def _process_single_sap_pair(
 
 
 @wp.func
+def _process_sweep_pair(
+    pair: wp.vec2i,
+    shape_bounding_box_lower: wp.array[wp.vec3],
+    shape_bounding_box_upper: wp.array[wp.vec3],
+    shape_gap: wp.array[float],
+    shape_displacement: wp.array[wp.vec3],
+    candidate_pair: wp.array[wp.vec2i],
+    candidate_pair_count: wp.array[int],
+    max_candidate_pair: int,
+    filter_pairs: wp.array[wp.vec2i],
+    num_filter_pairs: int,
+    shape_body: wp.array[int],
+    body_flags: wp.array[int],
+    include_static_kinematic_pairs: bool,
+):
+    """Like :func:`_process_single_sap_pair`, but test the bounds first.
+
+    Most sweep intervals separate on another axis. Tree candidates already
+    overlap, so they keep the cheaper filters first.
+    """
+    shape1 = pair[0]
+    shape2 = pair[1]
+    gap1 = 0.0
+    gap2 = 0.0
+    if shape_gap.shape[0] > 0:
+        gap1 = shape_gap[shape1]
+        gap2 = shape_gap[shape2]
+    if not check_aabb_overlap_moving(
+        shape1, shape2, shape_bounding_box_lower, shape_bounding_box_upper, gap1, gap2, shape_displacement
+    ):
+        return
+    if is_shape_pair_same_body_filtered(shape1, shape2, shape_body):
+        return
+    if is_shape_pair_immovable_filtered(shape1, shape2, shape_body, body_flags, include_static_kinematic_pairs):
+        return
+    if num_filter_pairs > 0 and is_pair_excluded(pair, filter_pairs, num_filter_pairs):
+        return
+    write_pair(pair, candidate_pair, candidate_pair_count, max_candidate_pair)
+
+
+@wp.func
 def _process_sap_work_package(
     flat_id: int,
     workid: int,
@@ -406,7 +447,7 @@ def _process_sap_work_package(
             process_pair = test_world_and_group_pair(world1, world2, col_group1, col_group2)
 
     if process_pair:
-        _process_single_sap_pair(
+        _process_sweep_pair(
             wp.vec2i(shape1, shape2),
             shape_bounding_box_lower,
             shape_bounding_box_upper,
@@ -499,17 +540,17 @@ def _sap_broadphase_kernel(
         return
 
     # Reuse interval lookups only when the original threads would loop.
-    chunk_size = 4
+    # Amortize searches over longer runs when every thread has at least a full chunk.
+    chunk_size = wp.where(nsweep_in <= total_work_packages // 12, 12, 4)
     chunk_base = tid * chunk_size
     chunk_stride = nsweep_in * chunk_size
     while chunk_base < total_work_packages:
         flat_id = binary_search(sap_cumulative_sum_in, chunk_base, 0, total_intervals)
         chunk_offset = int(0)  # noqa: RUF046, RUF100 - explicit cast required by Warp codegen
-        while chunk_offset < chunk_size:
+        chunk_end = wp.min(chunk_size, total_work_packages - chunk_base)
+        while chunk_offset < chunk_end:
             workid = chunk_base + chunk_offset
             chunk_offset += 1
-            if workid >= total_work_packages:
-                continue
             if sap_cumulative_sum_in[flat_id] <= workid:
                 flat_id = binary_search(sap_cumulative_sum_in, workid, flat_id + 1, total_intervals)
             _process_sap_work_package(

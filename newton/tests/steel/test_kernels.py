@@ -13,6 +13,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers import constraint_schedule
 from newton._src.solvers.steel import kernels as steel_kernels
 from newton._src.solvers.steel import solver_steel
 from newton._src.solvers.steel._testing import kernel_overrides
@@ -65,11 +66,12 @@ def test_default_launch_settings(test, device):
 def test_kernel_overrides_are_scoped_to_construction(test, device):
     """Apply overrides to solvers built inside the block only, and keep them on that instance."""
     model = _build_contact_scene(device)
-    with kernel_overrides({"tile_threads": 32, "serial_kernel_block_dim": 64}):
+    with kernel_overrides({"tile_threads": 32, "serial_kernel_block_dim": 64.0}):
         pinned = SolverSteel(model)
         with kernel_overrides({"tile_threads": 128}):
             nested = SolverSteel(model)
     default = SolverSteel(model)
+    test.assertIs(type(pinned._serial_kernel_block_dim), int)
     test.assertEqual((pinned._tile_threads, pinned._serial_kernel_block_dim), (32, 64))
     test.assertEqual((nested._tile_threads, nested._serial_kernel_block_dim), (128, "auto"))
     test.assertEqual((default._tile_threads, default._serial_kernel_block_dim), (64, "auto"))
@@ -398,6 +400,8 @@ def test_tiled_and_loop_kernels_step_identically(test, device):
 def _build_box_with_equality(device, *, enabled: bool, target_kind: int = 0, target: int = -1):
     """Build a free box held to the world by a MuJoCo CONNECT equality row."""
     builder = newton.ModelBuilder()
+    # Raw equality rows need the MuJoCo equality attributes registered first.
+    newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
     body = builder.add_body(xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()))
     builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
     builder.add_custom_values(
@@ -462,6 +466,7 @@ def test_equality_link_must_name_the_projected_constraint(test, device):
 
     def build_pendulum_with_connect(eq_type: int, joint_kind: str, row_names_world: bool, torquescale: float = 1.0):
         builder = newton.ModelBuilder()
+        newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
         link = builder.add_link(xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()))
         builder.add_shape_box(link, hx=0.1, hy=0.1, hz=0.1)
         hinge = builder.add_joint_revolute(-1, link, axis=newton.Axis.Y)
@@ -498,6 +503,7 @@ def test_equality_link_must_name_the_projected_constraint(test, device):
     # A tree joint between the row's bodies is not a projection either: the row's anchor is
     # not enforced by it.
     builder = newton.ModelBuilder()
+    newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
     root = builder.add_link(xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()))
     tip = builder.add_link(xform=wp.transform((0.5, 0.0, 1.0), wp.quat_identity()))
     for body in (root, tip):
@@ -1135,13 +1141,17 @@ def _stream_trajectory(model, steps=60, capture=False, **solver_kwargs):
 
 
 def test_streams_and_double_buffer_step_identically(test, device, solve_mode="serial"):
-    """Match the serial single-buffer trajectory bitwise with streams and double buffering."""
+    """Match the serial single-buffer trajectory bitwise with streams and double buffering.
+
+    A captured step forks its independent per-size loops even without ``use_parallel_streams``.
+    """
     model = _scene(device)
     reference_solver, reference = _stream_trajectory(model, solve_mode=solve_mode)
-    test.assertEqual(reference_solver._size_streams, {})
     test.assertFalse(reference_solver._double_buffered)
     test.assertGreater(len(reference_solver._size_groups), 1)
+    test.assertTrue(reference_solver._size_streams)
     for options in (
+        {"capture": True},
         {"use_parallel_streams": True},
         {"double_buffer": True},
         {"use_parallel_streams": True, "double_buffer": True},
@@ -1149,7 +1159,6 @@ def test_streams_and_double_buffer_step_identically(test, device, solve_mode="se
     ):
         with test.subTest(**options):
             solver, joint_q = _stream_trajectory(model, solve_mode=solve_mode, **options)
-            test.assertEqual(bool(solver._size_streams), options.get("use_parallel_streams", False))
             test.assertEqual(solver._double_buffered, options.get("double_buffer", False))
             if solver._double_buffered:
                 # Both buffer sets were cleared on the memset stream after their last use.
@@ -1175,6 +1184,54 @@ def test_captured_double_buffer_matches_eager(test, device, solve_mode="serial")
         model, solve_mode=solve_mode, use_parallel_streams=True, double_buffer=True, capture=True
     )
     np.testing.assert_array_equal(captured, eager)
+
+
+def test_captured_streams_join_only_factored_sizes(test, device):
+    """Capture a parallel-stream step whose factored sizes are a strict subset of its size groups.
+
+    Predicted dense trees factor in the tile, so the free bodies' size group forks no stream;
+    the capture must not wait on that unforked stream.
+    """
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    for _ in range(4):
+        parent, joints = -1, []
+        for _ in range(32):
+            child = builder.add_link()
+            builder.add_shape_sphere(child, radius=0.1)
+            joints.append(
+                builder.add_joint_prismatic(parent, child, axis=newton.Axis.X, limit_lower=-0.1, limit_upper=0.1)
+            )
+            parent = child
+        builder.add_articulation(joints)
+    for _ in range(64):
+        builder.add_shape_sphere(builder.add_body(), radius=0.1)
+    model = builder.finalize(device=device)
+    results = []
+    for streams in (False, True):
+        state_0, state_1 = model.state(), model.state()
+        q, qd = state_0.joint_q.numpy(), state_0.joint_qd.numpy()
+        q[:128:32], qd[:128:32] = 0.1, 1.0
+        state_0.joint_q.assign(q)
+        state_0.joint_qd.assign(qd)
+        solver = SolverSteel(
+            model,
+            solve_mode="colored",
+            articulated_contact_response="propagation",
+            propagation_same_articulation_rows=True,
+            articulation_constraint_max=256,
+            iterations=1,
+            enable_joint_limits=True,
+            cfm=0.0,
+            use_parallel_streams=streams,
+        )
+        if streams:
+            test.assertTrue(solver._size_streams)
+            test.assertLess(set(solver._factor_sizes), set(solver._size_groups))
+        with wp.ScopedCapture(device) as capture:
+            solver.step(state_0, state_1, None, None, 0.01)
+        wp.capture_launch(capture.graph)
+        results.append(state_1.joint_qd.numpy())
+    np.testing.assert_array_equal(results[1], results[0])
 
 
 @wp.kernel
@@ -1408,7 +1465,11 @@ for _fn in (
     add_function_test(TestSteelStreams, _fn.__name__, _fn, devices=cuda_devices)
 
 
-for _fn in (test_streams_and_double_buffer_step_identically, test_captured_double_buffer_matches_eager):
+for _fn in (
+    test_streams_and_double_buffer_step_identically,
+    test_captured_double_buffer_matches_eager,
+    test_captured_streams_join_only_factored_sizes,
+):
     add_function_test(TestSteelStreams, _fn.__name__, _fn, devices=cuda_devices)
 
 
@@ -1502,8 +1563,37 @@ def test_fused_assembly_is_selected_only_where_supported(test, device):
             test.assertIsNone(solver._crba_cholesky_warp_kernels_by_size[solver._size_groups[0]])
 
 
+def test_scaled_propagation_mass_with_closure(test, device):
+    """A closure has no mass-matrix column, even when it follows a driven tree."""
+    for links in (6, 10):
+        with test.subTest(links=links):
+            model = _tree(device, links, worlds=1, loop=True, loop_hinge=True)
+            model.joint_effort_limit.fill_(0.25)
+            options = {"drive_mode": "scaled", "articulated_contact_response": "propagation", "local_d6": "ordered"}
+            with kernel_overrides({"cholesky_kernel": "loop"}):
+                reference, q_ref, qd_ref = _trajectory(model, steps=8, **options)
+            fused, q, qd = _trajectory(model, steps=8, **options)
+            size = fused._size_groups[0]
+            test.assertEqual(fused._execution_plan.use_tiled_cholesky(size), links == 10)
+            kernels = fused._crba_cholesky_kernels_by_size if links == 10 else fused._crba_cholesky_warp_kernels_by_size
+            test.assertIsNotNone(kernels[size])
+            test.assertIsNone(reference._crba_cholesky_kernels_by_size[size])
+            test.assertIsNone(reference._crba_cholesky_warp_kernels_by_size[size])
+            np.testing.assert_allclose(fused._L_by_size[size].numpy(), reference._L_by_size[size].numpy(), atol=2.0e-5)
+            np.testing.assert_allclose(q, q_ref, rtol=0.0, atol=2.0e-5)
+            np.testing.assert_allclose(qd, qd_ref, rtol=0.0, atol=2.0e-4)
+
+
 class TestSteelFusedCrba(unittest.TestCase):
     pass
+
+
+add_function_test(
+    TestSteelFusedCrba,
+    "test_scaled_propagation_mass_with_closure",
+    test_scaled_propagation_mass_with_closure,
+    devices=cuda_devices,
+)
 
 
 add_function_test(
@@ -1646,6 +1736,7 @@ def test_split_kinematics_match_the_fused_fk_id_kernel(test, device):
                     materialize_terms,
                     model.body_world,
                     model.gravity,
+                    model.body_gravity_scale,
                     solver._dynamics_art_active,
                 ],
                 outputs=[
@@ -1711,6 +1802,7 @@ def test_split_kinematics_match_the_fused_fk_id_kernel(test, device):
                     materialize_terms,
                     model.body_world,
                     model.gravity,
+                    model.body_gravity_scale,
                     split["body_v_s"],
                     split["body_a_s"],
                     solver._dynamics_body_active,
@@ -2777,7 +2869,7 @@ def test_world_row_slot_reservation_matches_prefix_sums(test, device):
         world_counters = wp.array(counters, dtype=int, device=device)
         if block_dim is None:
             wp.launch(
-                steel_kernels.reserve_world_row_slots_serial,
+                constraint_schedule.reserve_world_row_slots_serial,
                 dim=len(sizes),
                 inputs=inputs,
                 outputs=[world_counters, cursor],
@@ -2785,7 +2877,7 @@ def test_world_row_slot_reservation_matches_prefix_sums(test, device):
             )
         else:
             wp.launch_tiled(
-                steel_kernels.reserve_world_row_slots,
+                constraint_schedule.reserve_world_row_slots,
                 dim=[listed_worlds.shape[0]],
                 inputs=[listed_worlds, *inputs],
                 outputs=[world_counters, cursor],

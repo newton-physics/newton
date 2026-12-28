@@ -121,6 +121,11 @@ state. :class:`newton.solvers.SolverVBD` and :class:`newton.solvers.SolverKamino
 evaluate the rod's constitutive response; see :ref:`kamino-rod-joints` for the
 rod joint properties that Kamino supports.
 
+Only :class:`~newton.solvers.SolverVBD` supports rod stress relaxation. The
+experimental :meth:`~newton.ModelBuilder.add_rod_material` method can share
+VBD custom attributes across rods. Relaxation ratios scale each joint's
+equilibrium stiffness directly. See :ref:`vbd-cable-relaxation`.
+
 In :class:`newton.Rod`, ``points`` and ``quaternions`` define the initial
 centerline and segment orientations. Optional ``rest_points`` and
 ``rest_quaternions`` define the structural-rest shape with the same topology.
@@ -1103,7 +1108,7 @@ Newton can evaluate the **manipulator equation** for an articulated rigid-body s
    * - :math:`M(q)`
      - Joint-space mass matrix, shape ``(articulation_count, max_dofs_per_articulation, max_dofs_per_articulation)``.
    * - :math:`g(q) = \partial U / \partial q`
-     - Gravity force, where :math:`U(q) = \sum_i -m_i\, \mathbf{g} \cdot \mathbf{x}_{\text{com},i}` is the system's gravitational potential energy (sum over bodies of mass × gravity-vector · CoM position). Equivalently, the feed-forward joint-space force a controller must apply to hold the articulation static under gravity.
+     - Gravity force, where :math:`U(q) = \sum_i -s_i\, m_i\, \mathbf{g} \cdot \mathbf{x}_{\text{com},i}` is the system's gravitational potential energy (sum over bodies of gravity scale × mass × gravity-vector · CoM position, with :math:`s_i` = :attr:`Model.body_gravity_scale` ``[i]``). Equivalently, the feed-forward joint-space force a controller must apply to hold the articulation static under gravity.
    * - :math:`C(q, \dot{q})\, \dot{q}`
      - Coriolis + centrifugal force.
 

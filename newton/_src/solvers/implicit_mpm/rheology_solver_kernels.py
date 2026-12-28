@@ -38,7 +38,8 @@ mat55 = wp.types.matrix(shape=(5, 5), dtype=wp.float32)
 
 mat13 = wp.vec3
 
-wp.set_module_options({"enable_backward": False})
+# GS coloring orders conflicting writes. The solver needs in-place updates even under a global Warp mode.
+wp.set_module_options({"enable_backward": False, "deterministic": wp.DeterministicMode.NOT_GUARANTEED})
 
 
 class YieldParamVec(wp.types.vector(length=6, dtype=wp.float32)):

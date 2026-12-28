@@ -70,7 +70,7 @@ SCC is best suited to performance-sensitive rigid mechanisms with relatively
 few active contacts; PADMM remains the safer and more broadly validated choice.
 Set ``sparse_jacobian=False`` for fully dense SCC, or set
 ``sparse_dynamics=True`` to use sparse dynamics with the Conjugate Residual
-solver.
+solver. SCC does not support ``"CRF"``.
 
 Python SCC configurations default to ``"LLTBRCM"`` for the bilateral joint
 solve. Select ``"LDL"`` explicitly to use the block-sparse factorization of the reordered matrix
@@ -540,10 +540,17 @@ in :ref:`determinism`. Supply contacts from a
    solver = newton.solvers.SolverKamino(model, config=config)
    collision_pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
 
-PADMM supports dense dynamics with either dense or sparse Jacobians. SCC,
-LOX, sparse dynamics (including the ``"CRF"`` linear solver, which enables
-them) and the ``rcm_max_bfs_iters`` linear solver option raise :class:`ValueError` for an explicit request, or
-warn and run ``NOT_GUARANTEED`` for an inherited request. The solver checks this when it is constructed.
+``RUN_TO_RUN`` supports:
+
+* **PADMM:** Dense dynamics with dense or sparse Jacobians; no ``"CRF"``.
+* **SCC:** Dense or sparse dynamics.
+* **LOX:** Sliding or spatial friction.
+
+With ``"LLTBRCM"``, leave ``rcm_max_bfs_iters`` unset in ``dynamics.linear_solver_kwargs``
+(PADMM) or ``scc.bilateral_solver_kwargs`` (SCC).
+
+If a configuration does not support ``RUN_TO_RUN``, an explicit request raises
+:class:`ValueError`; an inherited request warns and runs ``NOT_GUARANTEED``.
 Explicit ``GPU_TO_GPU`` raises :class:`ValueError`; an inherited request warns
 and selects ``RUN_TO_RUN`` before checking configuration support.
 
@@ -653,6 +660,33 @@ DoF. Implicit-PD target modes require a non-zero applicable gain: velocity
 mode requires derivative gain, while position-based modes require proportional
 or derivative gain. Coulomb friction supports all non-free joint types, while
 joint dynamics and implicit PD support revolute, prismatic, and D6 joints.
+
+.. _kamino-load-dependent-friction:
+
+On revolute joints, the experimental per-DoF ``joint_friction_load`` model
+attribute [m], registered by
+:meth:`~newton.solvers.SolverKamino.register_custom_attributes`, makes the
+Coulomb friction bound grow with the pin's radial load, as for a pin of radius
+``r`` turning in a bushing with friction coefficient ``mu``
+(``joint_friction_load = mu * r``). The bound of a step adds
+``joint_friction_load`` times the joint's reaction force normal to its axis in
+the previous step, capped at ``joint_friction_radial_force_limit`` [N]. Axial
+force and bending moments do not contribute. That
+force is zero in a step from a state without joint constraint forces, such as a
+new state or one that :meth:`~newton.solvers.SolverKamino.reset` wrote, so only
+:attr:`~newton.Model.joint_friction` bounds that step. A positive value creates
+the friction constraint even without :attr:`~newton.Model.joint_friction`, and a
+negative :attr:`~newton.Model.joint_friction` then counts as zero. PADMM and SCC
+support it; LOX rejects a nonzero value. This bearing model is separate from
+SolverSteel's ``steel:joint_friction_load_coefficient``, and neither solver
+reads the other's attribute.
+
+Set both attributes through the builder's custom attributes or on the finalized
+model, and announce later edits with
+:attr:`~newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES`. An edit that enables or
+disables friction on a DoF, i.e. changes whether either
+:attr:`~newton.Model.joint_friction` or ``joint_friction_load`` is positive,
+raises :class:`RuntimeError`; create a new solver to apply it.
 
 The forward-kinematics solver still partitions each joint as entirely passive
 or entirely actuated. Different non-passive target modes are allowed within a

@@ -1,0 +1,1 @@
+Fix USD joints whose `physics:collisionEnabled` is authored only as time samples filtering their bodies regardless of the sampled value; such joints now use the default collision filtering, as if the attribute were unauthored.

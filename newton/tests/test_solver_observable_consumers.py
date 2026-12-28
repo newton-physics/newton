@@ -30,6 +30,7 @@ class TestSolverObservableConsumers(unittest.TestCase):
                     raise
                 for substeps in (1, 3, 4):
                     example = module.Example.__new__(module.Example)
+                    example.solver_type = "mujoco"
                     example.use_mujoco_contacts = True
                     example.use_graph = True
                     example.sim_substeps = substeps

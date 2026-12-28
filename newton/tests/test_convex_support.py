@@ -169,6 +169,28 @@ class TestConvexSupportAcceleration(unittest.TestCase):
                     )
                     self.assertEqual(_convex_hull_adjacency(source) is not None, valid)
 
+    def test_hull_adjacency_orients_mixed_windings_outward(self):
+        """Orient both faces of each edge outward even with mixed input winding."""
+        mesh = newton.Mesh.create_box(1.0, 1.0, 1.0, duplicate_vertices=False, compute_inertia=False)
+        triangles = np.asarray(mesh.indices).reshape(-1, 3).copy()
+        triangles[::2] = triangles[::2, ::-1]
+        # Degenerate faces must not misalign the face normals and triangles.
+        triangles = np.vstack((triangles[:5], [0, 0, 0], triangles[5:]))
+        for scale in (1.0e-3, 1.0, 1.0e3):
+            with self.subTest(scale=scale):
+                vertices = np.asarray(mesh.vertices, dtype=np.float64) * scale
+                source = newton.Mesh(compute_inertia=False, vertices=vertices, indices=triangles)
+                result = _convex_hull_adjacency(source)
+                self.assertIsNotNone(result)
+                adjacency, edges = result
+                center = vertices.mean(axis=0)
+                a, b, c1, c2 = (vertices[edges[:, i]] for i in range(4))
+                outward = a - center
+                np.testing.assert_array_less(0.0, np.einsum("ij,ij->i", np.cross(b - a, c1 - a), outward))
+                np.testing.assert_array_less(0.0, np.einsum("ij,ij->i", np.cross(c2 - a, b - a), outward))
+                for a, b, _, _ in edges:
+                    self.assertIn(b, adjacency[a])
+
     @requires("scipy")
     def test_hull_validation_does_not_weld_away_a_missing_small_face(self):
         """Keep a narrow opening visible when validating a nearly closed source mesh."""

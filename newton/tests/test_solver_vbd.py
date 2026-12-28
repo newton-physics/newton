@@ -5382,6 +5382,10 @@ def _rigid_reset_cable_history(test, device):
     state_in = model.state()
     state_out = model.state()
 
+    # Default VBD registration for Dahl leaves optional rod relaxation storage unallocated.
+    for owner in (model, state_in, state_out):
+        test.assertFalse(any(name.startswith("relaxation_") for name in dir(getattr(owner, "vbd", None))))
+
     # Warm one step at pose A (the straight rest pose).
     solver.step(state_in, state_out, None, None, 1.0e-2)
 
@@ -7662,6 +7666,20 @@ def _rigid_hinge_anchor_angle_selection(test, device):
 
 
 class TestSolverVBD(unittest.TestCase):
+    def test_particle_coloring_requires_nonempty_group(self):
+        """Require at least one populated group when solving particles."""
+        builder = newton.ModelBuilder()
+        builder.add_particle((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 1.0)
+        for groups in ([], [[]], [[], []]):
+            with self.subTest(groups=groups):
+                builder.set_coloring(groups)
+                model = builder.finalize(device="cpu")
+                with self.assertRaisesRegex(ValueError, "particle_color_groups"):
+                    newton.solvers.SolverVBD(model)
+
+        builder.set_coloring([[], [0]])
+        newton.solvers.SolverVBD(builder.finalize(device="cpu"))
+
     def test_contact_kernel_modules_follow_deterministic_mode(self):
         """Apply VBD deterministic options to the separately compiled rigid kernels."""
         builder = newton.ModelBuilder()

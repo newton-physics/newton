@@ -350,9 +350,12 @@ def find_mujoco_body_from_newton_body(
 def eval_mujoco_coupling_gravity_acceleration_kernel(
     gravity: wp.array[wp.vec3],
     body_world: wp.array[wp.int32],
+    body_gravity_scale: wp.array[wp.float32],
     mjc_body_to_newton: wp.array2d[wp.int32],
     body_gravcomp: wp.array2d[float],
     option_world: int,
+    gravity_enabled: int,
+    gravcomp_enabled: int,
     out: wp.array[wp.vec3],
 ):
     body = wp.tid()
@@ -374,10 +377,11 @@ def eval_mujoco_coupling_gravity_acceleration_kernel(
 
     gravcomp = float(0.0)
     mjc_body = find_mujoco_body_from_newton_body(mujoco_world, body, mjc_body_to_newton)
-    if mjc_body >= 0 and mjc_body < body_gravcomp.shape[1]:
+    if gravcomp_enabled != 0 and mjc_body >= 0 and mjc_body < body_gravcomp.shape[1]:
         gravcomp = body_gravcomp[mujoco_world, mjc_body]
 
-    out[body] = (1.0 - gravcomp) * g
+    # MuJoCo's gravcomp is already scaled, s * mujoco:gravcomp.
+    out[body] = wp.where(gravity_enabled != 0, (body_gravity_scale[body] - gravcomp) * g, wp.vec3(0.0, 0.0, 0.0))
 
 
 @wp.kernel
@@ -1778,10 +1782,69 @@ def connect_row_source(
 
 
 @wp.func
-def body_pose_or_identity(body_q: wp.array[wp.transform], body: int) -> wp.transform:
+def body_tree_parent(body: int, body_tree_joint: wp.array[wp.int32], joint_parent: wp.array[wp.int32]) -> int:
+    """Return the parent body of ``body`` in its articulation tree, ``-1`` for a root or the world."""
     if body < 0:
-        return wp.transform_identity()
-    return body_q[body]
+        return -1
+    joint = body_tree_joint[body]
+    if joint < 0:
+        return -1
+    return joint_parent[joint]
+
+
+@wp.func
+def is_tree_ancestor_or_self(
+    ancestor: int, body: int, body_tree_joint: wp.array[wp.int32], joint_parent: wp.array[wp.int32]
+) -> bool:
+    """Return whether ``ancestor`` is ``body`` or one of its articulation tree ancestors."""
+    b = int(body)
+    while b >= 0:
+        if b == ancestor:
+            return True
+        b = body_tree_parent(b, body_tree_joint, joint_parent)
+    return False
+
+
+@wp.func
+def body_pose_in_ancestor_at_qref(
+    body: int,
+    ancestor: int,
+    body_tree_joint: wp.array[wp.int32],
+    joint_type: wp.array[wp.int32],
+    joint_parent: wp.array[wp.int32],
+    joint_X_p: wp.array[wp.transform],
+    joint_X_c: wp.array[wp.transform],
+    joint_q_start: wp.array[wp.int32],
+    joint_qd_start: wp.array[wp.int32],
+    joint_dof_dim: wp.array2d[wp.int32],
+    joint_axis: wp.array[wp.vec3],
+    ref_q: wp.array[float],
+    ref_qd: wp.array[float],
+) -> wp.transform:
+    """Return the pose of ``body`` in the frame of its tree ancestor ``ancestor`` at the reference pose.
+
+    Composes only the joints between the two bodies, so the result keeps the precision of their
+    local offsets rather than that of world-space poses. Roots and the world (``-1``) are at identity.
+    """
+    X = wp.transform_identity()
+    b = int(body)
+    while b >= 0 and b != ancestor:
+        joint = body_tree_joint[b]
+        if joint < 0:
+            break
+        X_j, _v_j = eval_joint_motion(
+            joint_type[joint],
+            joint_q_start[joint],
+            joint_qd_start[joint],
+            joint_dof_dim[joint, 0],
+            joint_dof_dim[joint, 1],
+            ref_q,
+            ref_qd,
+            joint_axis,
+        )
+        X = joint_X_p[joint] * X_j * wp.transform_inverse(joint_X_c[joint]) * X
+        b = joint_parent[joint]
+    return X
 
 
 @wp.kernel
@@ -1791,12 +1854,18 @@ def update_connect_constraint_rel_xform_at_qref_kernel(
     eq_constraint_type: wp.array[wp.int32],
     eq_constraint_body1: wp.array[wp.int32],
     eq_constraint_body2: wp.array[wp.int32],
+    body_tree_joint: wp.array[wp.int32],
     joint_type: wp.array[wp.int32],
     joint_parent: wp.array[wp.int32],
     joint_child: wp.array[wp.int32],
     joint_X_p: wp.array[wp.transform],
     joint_X_c: wp.array[wp.transform],
-    ref_body_q: wp.array[wp.transform],
+    joint_q_start: wp.array[wp.int32],
+    joint_qd_start: wp.array[wp.int32],
+    joint_dof_dim: wp.array2d[wp.int32],
+    joint_axis: wp.array[wp.vec3],
+    ref_q: wp.array[float],
+    ref_qd: wp.array[float],
     update_joint_anchors: bool,
     # output
     X_rel_out: wp.array2d[wp.transform],
@@ -1807,7 +1876,15 @@ def update_connect_constraint_rel_xform_at_qref_kernel(
     (parent as body 1, child as body 2). Caching the relative pose lets anchor
     updates skip forward kinematics.
 
+    Both poses are taken relative to the bodies' lowest common tree ancestor, so
+    nearby bodies deep in a chain keep the precision MuJoCo's double-precision
+    ``mj_setConst`` gives their anchors; stiff constraints amplify any anchor error.
+
     Args:
+        body_tree_joint: Incoming articulation joint of each body, ``-1`` for
+            none, shape ``[body_count]``.
+        ref_q: Reference joint coordinates [m or rad], shape ``[joint_coord_count]``.
+        ref_qd: Zero joint velocities, shape ``[joint_dof_count]``.
         X_rel_out: *(output)* Relative body pose per ``[world, eq]``,
             shape ``[world_count, neq]``.
     """
@@ -1832,8 +1909,41 @@ def update_connect_constraint_rel_xform_at_qref_kernel(
     else:
         return
 
-    X1 = body_pose_or_identity(ref_body_q, body1)
-    X2 = body_pose_or_identity(ref_body_q, body2)
+    # Lowest common ancestor: the first of body1 and its ancestors that is body2 or one of its ancestors.
+    ancestor = int(body1)
+    while ancestor >= 0 and not is_tree_ancestor_or_self(ancestor, body2, body_tree_joint, joint_parent):
+        ancestor = body_tree_parent(ancestor, body_tree_joint, joint_parent)
+
+    X1 = body_pose_in_ancestor_at_qref(
+        body1,
+        ancestor,
+        body_tree_joint,
+        joint_type,
+        joint_parent,
+        joint_X_p,
+        joint_X_c,
+        joint_q_start,
+        joint_qd_start,
+        joint_dof_dim,
+        joint_axis,
+        ref_q,
+        ref_qd,
+    )
+    X2 = body_pose_in_ancestor_at_qref(
+        body2,
+        ancestor,
+        body_tree_joint,
+        joint_type,
+        joint_parent,
+        joint_X_p,
+        joint_X_c,
+        joint_q_start,
+        joint_qd_start,
+        joint_dof_dim,
+        joint_axis,
+        ref_q,
+        ref_qd,
+    )
     # Rotate the position difference rather than each position, to keep precision far from the origin.
     q2_inv = wp.quat_inverse(wp.transform_get_rotation(X2))
     p_rel = wp.quat_rotate(q2_inv, wp.transform_get_translation(X1) - wp.transform_get_translation(X2))
@@ -2318,10 +2428,32 @@ def apply_mjc_particle_f_kernel(
 
 
 @wp.func
+def body_gravity_scale_correction_func(
+    body_mass: wp.array[float],
+    body_gravity_scale: wp.array[wp.float32],
+    gravity: wp.array[wp.vec3],
+    option_world: int,
+    world: int,
+    newton_body: int,
+) -> wp.vec3:
+    """Return the force ``m * (s - 1) * g`` that applies a body's gravity scale on top of MuJoCo's gravity."""
+    # The gravity MuJoCo applies to this world; see update_model_properties_kernel.
+    gravity_index = world
+    if option_world < 0:
+        gravity_index = gravity.shape[0] - 1
+    return body_mass[newton_body] * (body_gravity_scale[newton_body] - 1.0) * gravity[gravity_index]
+
+
+@wp.func
 def apply_mjc_body_f_func(
     mjc_body_to_newton: wp.array2d[wp.int32],
     body_flags: wp.array[wp.int32],
     body_f: wp.array[wp.spatial_vector],
+    body_mass: wp.array[float],
+    body_gravity_scale: wp.array[wp.float32],
+    gravity: wp.array[wp.vec3],
+    option_world: int,
+    gravity_enabled: int,
     # outputs
     xfrc_applied: wp.array2d[wp.spatial_vector],
     world: int,
@@ -2330,14 +2462,23 @@ def apply_mjc_body_f_func(
     """Apply Newton body forces to MuJoCo xfrc_applied array.
 
     Iterates over MuJoCo bodies [world, mjc_body], looks up the Newton body
-    index, and copies its force (zero if ``body_f`` is not given).
+    index, and writes its force (zero if ``body_f`` is not given) plus the
+    gravity scale correction ``m * (s - 1) * g`` at its center of mass.
     """
     newton_body = mjc_body_to_newton[world, mjc_body]
-    if newton_body < 0 or (body_flags[newton_body] & BodyFlags.KINEMATIC) != 0 or not body_f:
+    if newton_body < 0 or (body_flags[newton_body] & BodyFlags.KINEMATIC) != 0:
         xfrc_applied[world, mjc_body] = wp.spatial_vector(wp.vec3(0.0, 0.0, 0.0), wp.vec3(0.0, 0.0, 0.0))
         return
 
-    xfrc_applied[world, mjc_body] = body_f[newton_body]
+    f = wp.spatial_vector(wp.vec3(0.0, 0.0, 0.0), wp.vec3(0.0, 0.0, 0.0))
+    if body_f:
+        f = body_f[newton_body]
+    if gravity_enabled != 0 and body_gravity_scale[newton_body] != 1.0:
+        correction = body_gravity_scale_correction_func(
+            body_mass, body_gravity_scale, gravity, option_world, world, newton_body
+        )
+        f = f + wp.spatial_vector(correction, wp.vec3(0.0, 0.0, 0.0))
+    xfrc_applied[world, mjc_body] = f
 
 
 @wp.kernel
@@ -2345,6 +2486,11 @@ def apply_mjc_body_f_kernel(
     mjc_body_to_newton: wp.array2d[wp.int32],
     body_flags: wp.array[wp.int32],
     body_f: wp.array[wp.spatial_vector],
+    body_mass: wp.array[float],
+    body_gravity_scale: wp.array[wp.float32],
+    gravity: wp.array[wp.vec3],
+    option_world: int,
+    gravity_enabled: int,
     # outputs
     xfrc_applied: wp.array2d[wp.spatial_vector],
 ):
@@ -2353,10 +2499,54 @@ def apply_mjc_body_f_kernel(
         mjc_body_to_newton,
         body_flags,
         body_f,
+        body_mass,
+        body_gravity_scale,
+        gravity,
+        option_world,
+        gravity_enabled,
         xfrc_applied,
         world,
         mjc_body,
     )
+
+
+@wp.kernel
+def update_xfrc_gravity_correction_kernel(
+    mjc_body_to_newton: wp.array2d[wp.int32],
+    body_flags: wp.array[wp.int32],
+    body_mass: wp.array[float],
+    body_gravity_scale: wp.array[wp.float32],
+    gravity: wp.array[wp.vec3],
+    option_world: int,
+    gravity_enabled: int,
+    world_mask: wp.array[wp.bool],
+    replace: bool,
+    # outputs
+    xfrc_applied: wp.array2d[wp.spatial_vector],
+    xfrc_gravity_correction: wp.array2d[wp.vec3],
+):
+    """Swap the gravity scale correction ``xfrc_gravity_correction`` holds in ``xfrc_applied`` for the current one.
+
+    The rest of ``xfrc_applied`` is kept, or cleared with ``replace``, in the worlds ``world_mask`` selects (all
+    if ``None``).
+    """
+    world, mjc_body = wp.tid()
+    if world_mask and not world_mask[world]:
+        return
+    # The correction apply_mjc_body_f_func adds.
+    correction = wp.vec3(0.0, 0.0, 0.0)
+    newton_body = mjc_body_to_newton[world, mjc_body]
+    if newton_body >= 0 and gravity_enabled != 0:
+        if (body_flags[newton_body] & BodyFlags.KINEMATIC) == 0 and body_gravity_scale[newton_body] != 1.0:
+            correction = body_gravity_scale_correction_func(
+                body_mass, body_gravity_scale, gravity, option_world, world, newton_body
+            )
+    f = wp.spatial_vector(correction, wp.vec3(0.0, 0.0, 0.0))
+    if not replace:
+        previous = xfrc_gravity_correction[world, mjc_body]
+        f = xfrc_applied[world, mjc_body] + wp.spatial_vector(correction - previous, wp.vec3(0.0, 0.0, 0.0))
+    xfrc_applied[world, mjc_body] = f
+    xfrc_gravity_correction[world, mjc_body] = correction
 
 
 @wp.func
@@ -2541,6 +2731,22 @@ def update_body_mass_ipos_kernel(
     # update gravcomp
     if body_gravcomp:
         body_gravcomp_out[world, mjc_body] = body_gravcomp[newton_body]
+
+
+@wp.kernel
+def update_body_gravcomp_kernel(
+    mjc_body_to_newton: wp.array2d[wp.int32],
+    body_gravcomp: wp.array[float],
+    body_gravity_scale: wp.array[wp.float32],
+    # outputs
+    body_gravcomp_out: wp.array2d[float],
+):
+    """Write MuJoCo body gravcomp ``s * gravcomp`` for each body's gravity scale ``s``."""
+    world, mjc_body = wp.tid()
+    newton_body = mjc_body_to_newton[world, mjc_body]
+    if newton_body < 0:
+        return
+    body_gravcomp_out[world, mjc_body] = body_gravity_scale[newton_body] * body_gravcomp[newton_body]
 
 
 @wp.func
@@ -3209,6 +3415,24 @@ def update_joint_transforms_kernel(
 
 
 @wp.kernel
+def update_jointless_body_transforms_kernel(
+    mjc_body_ids: wp.array[wp.int32],
+    body_to_newton_jnt: wp.array2d[wp.int32],
+    newton_joint_X_p: wp.array[wp.transform],
+    newton_joint_X_c: wp.array[wp.transform],
+    body_pos: wp.array2d[wp.vec3],
+    body_quat: wp.array2d[wp.quat],
+):
+    """Update relative poses of bodies that have no MuJoCo joint."""
+    world, idx = wp.tid()
+    joint = body_to_newton_jnt[world, idx]
+    tf = newton_joint_X_p[joint] * wp.transform_inverse(newton_joint_X_c[joint])
+    mjc_body = mjc_body_ids[idx]
+    body_pos[world, mjc_body] = tf.p
+    body_quat[world, mjc_body] = quat_xyzw_to_wxyz(tf.q)
+
+
+@wp.kernel
 def update_model_properties_kernel(
     # Newton model properties
     gravity_src: wp.array[wp.vec3],
@@ -3365,7 +3589,7 @@ def update_site_properties_kernel(
     site_to_shape: wp.array2d[wp.int32],
     site_pos: wp.array2d[wp.vec3],
     site_quat: wp.array2d[wp.quat],
-    site_size: wp.array[wp.vec3],
+    site_size: wp.array2d[wp.vec3],
 ):
     """Update MuJoCo site poses and sizes from Newton shape properties."""
     world, site = wp.tid()
@@ -3377,26 +3601,23 @@ def update_site_properties_kernel(
     site_pos[world, site] = tf.p
     site_quat[world, site] = quat_xyzw_to_wxyz(tf.q)
 
-    # site_size has no world dimension in mujoco_warp, so world 0 is the
-    # source of truth; per-world site sizes are not representable.
-    if world == 0:
-        scale = shape_scale[shape]
-        # Mirror export: fill zero components with the first positive one.
-        nonzero = 0.0
-        if scale[0] > 0.0:
-            nonzero = scale[0]
-        elif scale[1] > 0.0:
-            nonzero = scale[1]
-        elif scale[2] > 0.0:
-            nonzero = scale[2]
-        if nonzero > 0.0:
-            site_size[site] = wp.vec3(
-                wp.where(scale[0] == 0.0, nonzero, scale[0]),
-                wp.where(scale[1] == 0.0, nonzero, scale[1]),
-                wp.where(scale[2] == 0.0, nonzero, scale[2]),
-            )
-        else:
-            site_size[site] = wp.vec3(0.01, 0.01, 0.01)
+    scale = shape_scale[shape]
+    # Mirror export: fill zero components with the first positive one.
+    nonzero = 0.0
+    if scale[0] > 0.0:
+        nonzero = scale[0]
+    elif scale[1] > 0.0:
+        nonzero = scale[1]
+    elif scale[2] > 0.0:
+        nonzero = scale[2]
+    if nonzero > 0.0:
+        site_size[world, site] = wp.vec3(
+            wp.where(scale[0] == 0.0, nonzero, scale[0]),
+            wp.where(scale[1] == 0.0, nonzero, scale[1]),
+            wp.where(scale[2] == 0.0, nonzero, scale[2]),
+        )
+    else:
+        site_size[world, site] = wp.vec3(0.01, 0.01, 0.01)
 
 
 @wp.kernel
@@ -4615,6 +4836,37 @@ def convert_warp_particles_to_mj_func(
 
 
 @wp.kernel(enable_backward=False)
+def solver_residual_kernel(
+    nv: int,
+    M_rowadr: wp.array[wp.int32],  # [nv]
+    M_rownnz: wp.array[wp.int32],  # [nv]
+    M: wp.array2d[wp.float32],  # [nworld, nC], MuJoCo Warp sparse mass matrix
+    M_qacc: wp.array2d[wp.float32],  # [nworld, nv], M qacc
+    qfrc_smooth: wp.array2d[wp.float32],  # [nworld, nv]
+    qfrc_constraint: wp.array2d[wp.float32],  # [nworld, nv]
+    # Output
+    residual_out: wp.array[wp.float32],  # [nworld]
+):
+    """Write ``|M qacc - qfrc_smooth - qfrc_constraint| / trace(M)`` per world.
+
+    This is the gradient norm of MuJoCo's constraint-solver cost at the returned ``qacc``, scaled as MuJoCo's own
+    termination test does. ``qfrc_smooth`` is used instead of ``M qacc_smooth`` because MuJoCo Warp does not compute
+    ``qacc_smooth`` when it solves with a warm start. Non-finite values report infinity.
+    """
+    worldid = wp.tid()
+    sum_sq = float(0.0)
+    trace = float(0.0)
+    for i in range(nv):
+        r = M_qacc[worldid, i] - qfrc_smooth[worldid, i] - qfrc_constraint[worldid, i]
+        sum_sq += r * r
+        trace += M[worldid, M_rowadr[i] + M_rownnz[i] - 1]
+    value = wp.sqrt(sum_sq) / wp.max(1.0e-15, trace)
+    if not wp.isfinite(value):
+        value = wp.inf
+    residual_out[worldid] = value
+
+
+@wp.kernel(enable_backward=False)
 def convert_warp_particles_to_mj_kernel(
     particle_q: wp.array[wp.vec3],
     particle_qd: wp.array[wp.vec3],
@@ -4706,6 +4958,11 @@ def push_inputs_to_mjwarp_kernel(
     qfrc_applied: wp.array2d[wp.float32],
     mjc_body_to_newton: wp.array2d[wp.int32],
     body_f: wp.array[wp.spatial_vector],
+    body_mass: wp.array[float],
+    body_gravity_scale: wp.array[wp.float32],
+    gravity: wp.array[wp.vec3],
+    option_world: int,
+    gravity_enabled: int,
     xfrc_applied: wp.array2d[wp.spatial_vector],
     body_free_qd_start: wp.array[wp.int32],
     mjc_actuator_ctrl_source: wp.array[wp.int32],
@@ -4827,7 +5084,19 @@ def push_inputs_to_mjwarp_kernel(
             tid,
         )
     if push_forces and tid < nbody:
-        apply_mjc_body_f_func(mjc_body_to_newton, body_flags, body_f, xfrc_applied, worldid, tid)
+        apply_mjc_body_f_func(
+            mjc_body_to_newton,
+            body_flags,
+            body_f,
+            body_mass,
+            body_gravity_scale,
+            gravity,
+            option_world,
+            gravity_enabled,
+            xfrc_applied,
+            worldid,
+            tid,
+        )
         if has_joint_f:
             apply_mjc_free_joint_f_to_body_f_func(
                 mjc_body_to_newton, body_flags, body_free_qd_start, joint_f, xfrc_applied, worldid, tid

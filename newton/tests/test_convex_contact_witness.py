@@ -379,6 +379,83 @@ def test_convex_contact_tilted_edge(test, device):
                 test.assertGreater(np.diff(np.sort(depths)[:2])[0], 1.0e-5)
 
 
+def test_convex_contact_tilted_edge_corner_witness(test, device):
+    """Keep one contact at a tilted box corner shared with the deepest witness.
+
+    Covers penetrating poses (with positive and zero gap) as well as separated
+    poses whose lowest corner sits inside the contact gap.
+    """
+    # Poses from https://github.com/newton-physics/newton/issues/6124.
+    half = 0.9196429 / 2.0
+    cases = (
+        (0.001, 0.002, 0.1, 2),
+        (0.001, 0.002, 0.0, 2),
+        (0.003, 0.002, 0.1, 2),
+        (0.003, 0.002, 0.0, 2),
+        (0.001, 0.029, 0.1, 2),
+        (0.003, 0.029, 0.1, 2),
+        # The lower corner barely penetrates. Projection and the distance
+        # query can round to opposite sides of the zero-gap threshold.
+        (0.00128, 0.028319917, 0.0, 1),
+    )
+    for reduce_contacts in (True, False):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+        cfg = builder.ShapeConfig(density=1000.0, mu=0.3, gap=0.1, margin=0.0)
+        support = builder.add_body(
+            xform=wp.transform(wp.vec3(0.0, 0.0, -2.0 * half), wp.quat_identity()), is_kinematic=True
+        )
+        builder.add_shape_box(
+            support,
+            hx=1.209,
+            hy=0.6045,
+            hz=half,
+            xform=wp.transform(wp.vec3(0.0, 0.0, half), wp.quat_identity()),
+            cfg=cfg,
+        )
+        cube = builder.add_body()
+        builder.add_shape_box(cube, hx=0.02, hy=0.02, hz=0.02, cfg=cfg)
+        model = builder.finalize(device=device)
+        state = model.state()
+        poses = state.body_q.numpy()
+        pipeline = newton.CollisionPipeline(model, broad_phase="nxn", reduce_contacts=reduce_contacts)
+        contacts = pipeline.contacts()
+        for y, z, gap, expected in cases:
+            model.shape_gap.fill_(gap)
+            rotation = np.array((0.4, y, 0.0, 1.0))
+            rotation /= np.linalg.norm(rotation)
+            poses[cube, :3] = (0.0, 0.0, z)
+            poses[cube, 3:] = rotation
+            state.body_q.assign(poses)
+            pipeline.collide(state, contacts)
+            count = int(contacts.rigid_contact_count.numpy()[0])
+            points = np.hstack(
+                (contacts.rigid_contact_point0.numpy()[:count], contacts.rigid_contact_point1.numpy()[:count])
+            )
+            with test.subTest(reduce_contacts=reduce_contacts, y=y, z=z, gap=gap):
+                test.assertEqual(count, expected)
+                if expected == 2:
+                    test.assertGreater(np.linalg.norm(points[0] - points[1]), 0.03)
+
+        if not reduce_contacts:
+            # The cube rises while the lower corner rotates toward the support.
+            # Over 10 ms its predicted motion just covers the separation. The
+            # nearby witness can fall short, so both need a velocity check.
+            rotation = np.array((0.4, 0.00272, 0.0, 1.0))
+            poses[cube, :3] = (0.0, 0.0, 0.029)
+            poses[cube, 3:] = rotation / np.linalg.norm(rotation)
+            state.body_q.assign(poses)
+            velocities = state.body_qd.numpy()
+            velocities[cube] = (0.0, 0.0, 1.923772, 0.0, 100.0, 0.0)
+            state.body_qd.assign(velocities)
+            model.shape_gap.fill_(0.0)
+            pipeline = newton.CollisionPipeline(
+                model, broad_phase="nxn", reduce_contacts=False, speculative_contact_gap_max=0.1
+            )
+            contacts = pipeline.contacts()
+            pipeline.collide(state, contacts, dt=0.01)
+            test.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
+
+
 def test_convex_contact_sampled_line(test, device):
     """Keep the deepest contact when sampled endpoints lie below the supporting plane."""
     vertices = np.array([[-1, 0, 0], [1, 0, 0], [0, 0, 0.001], [0, -0.1, -0.1], [0, 0.1, -0.1]], dtype=np.float32)
@@ -594,6 +671,7 @@ for function in (
     test_convex_contact_bounded_refinement,
     test_convex_contact_sampled_line,
     test_convex_contact_tilted_edge,
+    test_convex_contact_tilted_edge_corner_witness,
     test_convex_contact_near_planar_face,
     test_convex_contact_witness_margin,
 ):

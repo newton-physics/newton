@@ -7,7 +7,7 @@ import numpy as np
 import warp as wp
 
 from ...core.types import override
-from ...sim import Contacts, Control, JointType, Model, State, StateFlags
+from ...sim import Contacts, Control, JointType, Model, ModelFlags, State, StateFlags
 from ...sim.joint_mimic import has_supported_joint_mimics
 from ..coupled.interface import CouplingInterface
 from ..solver import SolverBase, warn_unsupported_friction_modes
@@ -38,9 +38,9 @@ class SolverSemiImplicit(SolverBase, CouplingInterface):
     After constructing `Model` and `State` objects this time-integrator
     may be used to advance the simulation state forward in time.
 
-    Semi-implicit time integration is a variational integrator that
-    preserves energy, however it not unconditionally stable, and requires a time-step
-    small enough to support the required stiffness and damping forces.
+    Semi-implicit time integration requires a time step small enough for the
+    stiffness and damping forces in the model. By default, rigid body integration
+    damps angular velocity. Set ``angular_damping=0.0`` to disable this damping.
 
     See: https://en.wikipedia.org/wiki/Semi-implicit_Euler_method
 
@@ -126,6 +126,7 @@ class SolverSemiImplicit(SolverBase, CouplingInterface):
             raise ValueError("SolverSemiImplicit does not support JointType.ROD joints.")
 
         super().__init__(model=model)
+        self._validate_body_gravity_scale(applies_scale=False)
         warn_unsupported_friction_modes(model, "SolverSemiImplicit")
         effective_deterministic = deterministic if deterministic is not None else wp.config.deterministic
         deterministic_modules = []
@@ -251,6 +252,21 @@ class SolverSemiImplicit(SolverBase, CouplingInterface):
             else:
                 wp.copy(dst, src)
         return work
+
+    @override
+    def notify_model_changed(self, flags: ModelFlags | int) -> None:
+        """Reject gravity scales the solver does not apply after body, body inertial or body gravity changes.
+
+        Args:
+            flags: Bitmask of :class:`~newton.ModelFlags` or custom ``int`` bits indicating which model properties
+                changed.
+        """
+        self._notify_body_gravity_scale(flags)
+
+    @override
+    def _non_graphable_model_flags(self) -> int:
+        # The gravity scale check skips its host read during capture.
+        return 0
 
     @override
     def step(

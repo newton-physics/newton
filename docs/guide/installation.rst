@@ -40,6 +40,59 @@ Minimum Requirements
      - 13
      - No local CUDA Toolkit required; `Warp <https://github.com/NVIDIA/warp>`__ bundles its own runtime. See :ref:`cuda-compatibility` for version-specific notes.
 
+GPU Memory
+^^^^^^^^^^
+
+Newton has no fixed GPU memory requirement: memory use depends on the scene
+and grows roughly linearly with the number of worlds. Each process also needs
+a fixed amount for the CUDA context and compiled kernels, typically under
+1 GiB. The table below gives rough figures for typical scenes. Treat them as
+orders of magnitude; they change with solver settings and between versions.
+
+.. list-table::
+   :widths: 46 14 14 26
+   :header-rows: 1
+
+   * - Scene
+     - Fixed
+     - Per world
+     - Example total
+   * - Rigid humanoid: Unitree G1 with :class:`~solvers.SolverMuJoCo`
+       (``robot_g1``)
+     - ~0.7 GiB
+     - ~0.4 MiB
+     - 16,384 worlds: ~6.5 GiB
+   * - Cloth and robot: Franka arm and a 6.4k-vertex T-shirt with
+       :class:`~solvers.SolverVBD` (the single-world ``cloth_franka`` scene,
+       copied with :meth:`ModelBuilder.replicate`)
+     - ~0.7 GiB
+     - ~55 MiB
+     - 256 worlds: ~14 GiB
+   * - SDF contact (``nut_bolt_sdf``)
+     - ~0.9 GiB
+     - ~0.25 MiB
+     - 4,096 worlds: ~1.8 GiB
+   * - Hydroelastic contact (``nut_bolt_hydro``)
+     - ~0.6 GiB
+     - ~50 MiB
+     - 256 worlds: ~14 GiB
+
+Much of the per-world memory goes to preallocated contact and constraint
+buffers rather than to the model itself:
+
+- **Cloth** cost grows with mesh resolution. By default, the soft-contact
+  buffer holds a slot for every particle against every shape it can collide
+  with, including shapes shared by all worlds such as the ground, so each robot
+  collision shape adds to it. Sizing ``soft_contact_max`` for the
+  measured peak reduces this; see :ref:`performance-buffer-capacity`.
+- **SDFs** are built once per unique shape and shared by copies made with
+  :meth:`ModelBuilder.replicate`, so they mostly raise the fixed cost.
+- **Hydroelastic contact** allocates large per-world buffers. See
+  :ref:`hydroelastic-memory` to reduce them.
+
+To measure your own scene at several world counts, see
+:ref:`performance-multiple-worlds`.
+
 Platform-Specific Requirements
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 

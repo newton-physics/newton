@@ -205,8 +205,9 @@ class TestMuJoCoActuatorAuthoring(unittest.TestCase):
                         if absolute
                         else mujoco.ActuatorTarget.joint(joint, dof=dof)
                     )
-                    mujoco.add_actuator_motor(builder, target, gear=(2.0,))
+                    mujoco.add_actuator_motor(builder, target, gear=(2.0,), label="drive")
                 solver = newton.solvers.SolverMuJoCo(builder.finalize(), use_mujoco_cpu=True, disable_contacts=True)
+                self.assertEqual([solver.mj_model.actuator(i).name for i in range(2)], ["drive", "drive_1"])
                 data = native.MjData(solver.mj_model)
                 for dof in range(2):
                     data.ctrl[:] = 0.0
@@ -383,8 +384,8 @@ class TestMuJoCoActuatorAuthoring(unittest.TestCase):
     def test_remap_mjcf_actuator_targets_when_merging_builders(self):
         """Offset imported ctrl-direct actuator targets for each merged builder copy."""
         for actuator in (
-            '<motor joint="hinge"/>',
-            '<muscle joint="hinge" force="1" lengthrange="0.5 1.5"/>',
+            '<motor name="act" joint="hinge"/>',
+            '<muscle name="act" joint="hinge" force="1" lengthrange="0.5 1.5"/>',
         ):
             with self.subTest(actuator=actuator):
                 mjcf = f"""
@@ -412,6 +413,7 @@ class TestMuJoCoActuatorAuthoring(unittest.TestCase):
                 np.testing.assert_array_equal(model.mujoco.actuator_trnid.numpy()[:, 0], [0, 1])
                 solver = newton.solvers.SolverMuJoCo(model, use_mujoco_cpu=True, disable_contacts=True)
                 np.testing.assert_array_equal(solver.mj_model.actuator_trnid[:, 0], [0, 1])
+                self.assertEqual([solver.mj_model.actuator(i).name for i in range(2)], ["act", "act_1"])
 
 
 class TestMuJoCoEntityAuthoring(unittest.TestCase):
@@ -525,6 +527,7 @@ class TestMuJoCoEntityAuthoring(unittest.TestCase):
             with self.subTest(use_mujoco_cpu=use_mujoco_cpu):
                 solver = newton.solvers.SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu, disable_contacts=True)
                 self.assertEqual(solver.mj_model.ntendon, 1)
+                np.testing.assert_array_equal(solver.mjc_site_to_newton_shape.numpy(), [[site0, site1, sidesite]])
                 np.testing.assert_array_equal(solver.mj_model.tendon_num, [6])
                 np.testing.assert_array_equal(
                     solver.mj_model.wrap_type,
@@ -742,7 +745,7 @@ class TestMuJoCoEntityAuthoring(unittest.TestCase):
         tendons = [
             mujoco.add_tendon_fixed(blueprint, [(_add_revolute(blueprint, f"hinge{i}")[1], 1.0)]) for i in range(2)
         ]
-        mujoco.add_equality_tendon(blueprint, *tendons, polycoef=(0.0, 0.5))
+        mujoco.add_equality_tendon(blueprint, *tendons, polycoef=(0.0, 0.5), label="couple")
         builder = newton.ModelBuilder()
         builder.replicate(blueprint, 2)
         model = builder.finalize()
@@ -756,6 +759,7 @@ class TestMuJoCoEntityAuthoring(unittest.TestCase):
         np.testing.assert_array_equal(solver.mj_model.eq_type, [native.mjtEq.mjEQ_TENDON])
         np.testing.assert_array_equal(solver.mj_model.eq_obj1id, [0])
         np.testing.assert_array_equal(solver.mj_model.eq_obj2id, [1])
+        self.assertEqual(solver.mj_model.equality(0).name, "couple")
 
         polycoef = np.array([[0.1, 2.0, 0.0, 0.0, 0.0], [0.2, 3.0, 0.0, 0.0, 0.0]], dtype=np.float32)
         model.mujoco.equality_constraint_polycoef.assign(polycoef)
@@ -902,6 +906,7 @@ class TestMuJoCoEntityAuthoring(unittest.TestCase):
         for explicit_anchor in (False, True):
             with self.subTest(explicit_anchor=explicit_anchor):
                 blueprint = newton.ModelBuilder()
+                newton.solvers.SolverMuJoCo.register_custom_attributes(blueprint)
                 body = blueprint.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
                 row = {"mujoco:equality_constraint_body2": body}
                 anchor = wp.vec3()

@@ -20,6 +20,7 @@ from .core.conversions import (
     convert_model_joint_transforms,
     d6_axis_frame_error,
     refresh_masked_body_inertia,
+    validate_joint_friction_load,
     validate_model_structural_updates,
 )
 from .core.joints import JOINT_QMAX, JOINT_QMIN, DofActuationPath, JointActuationType
@@ -61,5 +62,6 @@ __all__ = [
     "rebase_contacts_newton",
     "refresh_masked_body_inertia",
     "reset_body_acceleration",
+    "validate_joint_friction_load",
     "validate_model_structural_updates",
 ]
