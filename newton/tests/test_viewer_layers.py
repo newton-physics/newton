@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -82,8 +81,6 @@ class _MinimalRTXViewer(ViewerRTX):
 
     def __init__(self):
         self.gui = None
-        self._write_lock = threading.RLock()
-        self._recording_state = "recording"
         self._render_result = None
         self._render_products = None
         self._displayed_frame = FrameCache()

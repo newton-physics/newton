@@ -3118,13 +3118,21 @@ class ViewerBase(ABC):
 
         mesh_path = self._qualify(f"/geometry/{base_name}_{len(self._geometry_cache)}")
 
+        mesh_path = self._log_cached_geometry(
+            mesh_path, geo_type, tuple(scale_list), thickness, is_solid, geo_src, mirror
+        )
+        self._geometry_cache[geo_hash] = mesh_path
+        return mesh_path
+
+    def _log_cached_geometry(self, mesh_path, geo_type, geo_scale, thickness, is_solid, geo_src, mirror) -> str:
+        """Create a cache-owned prototype and return its instance source path."""
         if mirror and geo_type in (newton.GeoType.MESH, newton.GeoType.CONVEX_MESH) and geo_src is not None:
             self._log_mesh_winding_flipped(mesh_path, geo_src, thickness, is_solid, hidden=True)
         else:
             self.log_geo(
                 mesh_path,
                 int(geo_type),
-                tuple(scale_list),
+                geo_scale,
                 float(thickness),
                 bool(is_solid),
                 geo_src=geo_src
@@ -3132,7 +3140,6 @@ class ViewerBase(ABC):
                 else None,
                 hidden=True,
             )
-        self._geometry_cache[geo_hash] = mesh_path
         return mesh_path
 
     def _log_mesh_winding_flipped(

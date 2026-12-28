@@ -922,56 +922,24 @@ Instead of rendering in real-time, you can also render the simulation as a time-
     # Save and close the USD file
     viewer.close()
 
-When the viewer closes, constant time samples become default values unless
-the attribute has a different authored default, including one inherited
-through USD composition, contains a value block or retained local spline,
-has nonlinear interpolation between equal quaternion samples, or is not
-composed into the stage (for example, under an inactive ancestor).
-Source samples also remain when compacting them would change the default-time
-value of an independently animated reference or payload. A static override
-can still be compacted when its own default is safe to author.
-Changing geometry, transforms, and visibility retain their animation. This
-reduces the saved data without changing memory use during recording. Both export
-optimizations are skipped when the root layer is not editable or the stage has
-a nonempty session layer, muted layers,
-restricted load rules or population mask, a nondefault asset resolver context,
-or unresolved or aliased composition layers. Contributing layers other than
-the recording must match their saved contents. Variants, relocates, value clips,
-animation blocks, sparse array edits, path expressions, inherits, and specializes
-also prevent optimization. Only local layer opinions
-and independent, single-hop reference and payload arcs are eligible.
-Nested or multiple arcs, composition list deletions or reordering, sublayer
-stacks containing reference or payload arcs, and composition back into the
-recording from another layer retain the recorded data. These conditions can
-conceal geometry dependencies or weaker authored defaults that become relevant
-when the file is reopened or composed.
+Geometry cached by ``log_shapes()`` and model visualization is written with
+static size or mesh data as default values. Each cached prototype has an
+``Xform`` root with a ``geom`` child, beneath a hidden scope so prototype
+visibility does not affect its instances. On save, eligible references to these
+prototypes become native USD instances. Code inspecting the saved geometry
+can use ``Usd.TraverseInstanceProxies()``.
 
-Creating another USD viewer with the same output layer (including through a
-symlink to the output file) replaces the previous recording. The superseded
-viewer reports that it is no longer running, rejects
-further recording operations, and can be cleared or closed without modifying
-the replacement. Callers must also stop editing any USD stage or prim handles
-they retained from the superseded viewer. Once export finalization begins,
-recording is complete. If saving fails, calling ``close()`` again retries
-the save without discarding the finalized recording.
+Constant recorded transforms, visibility, appearance, and debug point or line
+attributes are compacted on save in ordinary viewer recordings. Changing values
+retain their time samples. Export optimization is skipped for stages with
+additional USD composition. Geometry created directly through
+``log_geo()`` and ``log_mesh()`` and references to that geometry retain their
+existing layout and time-sampled geometry behavior. ``ViewerRTX`` continues
+to use mesh-based runtime geometry.
 
-The saved stage uses native USD instancing for simple references to shared
-geometry. Eligible shared sources (including visible ones) and their instances
-store geometry under a ``geom`` child of an ``Xform`` root, with per-instance
-transforms, visibility, and appearance on the root.
-Scripts inspecting the saved scene should traverse geometry with
-``Usd.TraverseInstanceProxies()``. Prototypes with independently authored
-geometry overrides, connected display primvars, nested objects, custom applied
-schemas, or composition dependencies retain their recorded hierarchy.
-Declared model hierarchies, model bounds and draw modes, constraint targets,
-collections, and render/proxy associations also retain their original prims,
-even when the corresponding API schema has not been applied.
-Instancing finalization is also skipped for stages with sublayers. Additional
-references and payloads targeting the recording itself, including via its
-filename or default prim, protect
-their targets from relocation. Geometry that is not an eligible shared source
-retains its original logging path. The live stage and RTX retain their recording
-layout.
+Reusing an output path starts a new recording. Stop logging to the previous
+viewer before reusing its output path; clearing or closing the old viewer will
+leave the replacement recording intact.
 
 External Integrations
 ---------------------

@@ -11,10 +11,6 @@ import tempfile
 import threading
 import warnings
 import weakref
-from collections import defaultdict
-from contextlib import nullcontext
-from dataclasses import dataclass
-from functools import wraps
 from itertools import pairwise
 from typing import Any
 
@@ -36,19 +32,6 @@ from .utils import promote_to_clamped_float_array
 from .viewer import _DEFAULT_LAYER_ID, ViewerBase
 
 logger = logging.getLogger(__name__)
-
-
-def _recording_write(method):
-    """Serialize writes with ownership transfer of this viewer's recording."""
-
-    @wraps(method)
-    def write(self, *args, **kwargs):
-        with self._write_lock:
-            if self._recording_state != "recording":
-                raise RuntimeError(f"This USD viewer's recording is {self._recording_state}")
-            return method(self, *args, **kwargs)
-
-    return write
 
 
 # transforms a cylinder such that it connects the two points pos0, pos1
@@ -109,14 +92,6 @@ class ViewerUSD(ViewerBase):
     _recording_owners: weakref.WeakValueDictionary[Sdf.Layer, ViewerUSD] = weakref.WeakValueDictionary()
     _recording_lock = threading.RLock()
 
-    @dataclass
-    class _ExportComposition:
-        """Authored root-layer dependencies shared by export finalization."""
-
-        target_specs: list[Sdf.AttributeSpec | Sdf.RelationshipSpec]
-        arcs: dict[Sdf.Path, tuple[Sdf.Reference | Sdf.Payload, Sdf.Path | None]]
-        """Arc sites with their authored arcs and resolved root-layer targets, if any."""
-
     def __init__(
         self,
         output_path: str,
@@ -146,8 +121,7 @@ class ViewerUSD(ViewerBase):
         if Usd is None:
             raise ImportError("usd-core package is required for ViewerUSD. Install with: pip install usd-core")
 
-        self._write_lock = threading.RLock()
-        self._recording_state = "recording"
+        self._authoring_cached_geometry = False
         super().__init__()
 
         self.output_path = os.path.abspath(output_path)
@@ -160,43 +134,39 @@ class ViewerUSD(ViewerBase):
         # Create USD stage. If this output path is already registered in the
         # current process, reuse and clear the existing layer instead of
         # calling CreateNew() again (which raises for duplicate identifiers).
-        # Resolve symlinks so aliases cannot acquire separate recording owners
-        # that would later save to the same file.
         recording_path = os.path.realpath(self.output_path)
         with self._recording_lock:
             existing_layer = Sdf.Layer.Find(recording_path)
             if existing_layer is not None:
-                previous_owner = self._recording_owners.get(existing_layer)
-                with previous_owner._write_lock if previous_owner is not None else nullcontext():
-                    existing_layer.Clear()
-                    if previous_owner is not None:
-                        previous_owner._recording_state = "superseded"
-                        del self._recording_owners[existing_layer]
-                    self.stage = Usd.Stage.Open(existing_layer)
+                existing_layer.Clear()
+                self.stage = Usd.Stage.Open(existing_layer)
             else:
                 self.stage = Usd.Stage.CreateNew(recording_path)
             self._recording_owners[self.stage.GetRootLayer()] = self
-            self.stage.SetTimeCodesPerSecond(fps)  # number of timeCodes per second for data storage
-            self.stage.SetFramesPerSecond(fps)  # display frame rate (timeline FPS in DCC tools)
-            self.stage.SetStartTimeCode(0)
+        self.stage.SetTimeCodesPerSecond(fps)  # number of timeCodes per second for data storage
+        self.stage.SetFramesPerSecond(fps)  # display frame rate (timeline FPS in DCC tools)
+        self.stage.SetStartTimeCode(0)
 
-            axis_token = {
-                "X": UsdGeom.Tokens.x,
-                "Y": UsdGeom.Tokens.y,
-                "Z": UsdGeom.Tokens.z,
-            }.get(self.up_axis.strip().upper())
+        axis_token = {
+            "X": UsdGeom.Tokens.x,
+            "Y": UsdGeom.Tokens.y,
+            "Z": UsdGeom.Tokens.z,
+        }.get(self.up_axis.strip().upper())
 
-            UsdGeom.SetStageUpAxis(self.stage, axis_token)
-            UsdGeom.SetStageMetersPerUnit(self.stage, 1.0)
+        UsdGeom.SetStageUpAxis(self.stage, axis_token)
+        UsdGeom.SetStageMetersPerUnit(self.stage, 1.0)
 
-            self.root = UsdGeom.Xform.Define(self.stage, self._root_path)
+        self.root = UsdGeom.Xform.Define(self.stage, self._root_path)
 
-            # apply root scaling
-            self.root.ClearXformOpOrder()
-            s = self.root.AddScaleOp()
-            s.Set(Gf.Vec3d(float(scaling), float(scaling), float(scaling)), 0.0)
+        # apply root scaling
+        self.root.ClearXformOpOrder()
+        s = self.root.AddScaleOp()
+        s.Set(
+            Gf.Vec3d(float(scaling), float(scaling), float(scaling)),
+            Usd.TimeCode.Default() if self._export_gprims else 0.0,
+        )
 
-            self.stage.SetDefaultPrim(self.root.GetPrim())
+        self.stage.SetDefaultPrim(self.root.GetPrim())
 
         # Track current frame
         self._frame_index = 0
@@ -209,6 +179,7 @@ class ViewerUSD(ViewerBase):
         super()._init_extra_layer_state(layer)
         layer._meshes = {}  # mesh_name -> prototype path
         layer._instance_groups = {}  # instance_name -> group prim for individually referenced meshes
+        layer._instance_refs: dict[Sdf.Path, Sdf.Path] = {}  # viewer-authored instance reference paths
         layer._instancers = {}  # instancer_name -> UsdGeom.PointInstancer
         layer._points = {}  # point_name -> UsdGeom.Points
         layer._preview_materials: dict[tuple, Any] = {}  # material key -> UsdShade.Material
@@ -231,7 +202,10 @@ class ViewerUSD(ViewerBase):
         self.root = UsdGeom.Xform.Define(self.stage, self._root_path)
         self.root.ClearXformOpOrder()
         s = self.root.AddScaleOp()
-        s.Set(Gf.Vec3d(float(self.scaling), float(self.scaling), float(self.scaling)), 0.0)
+        s.Set(
+            Gf.Vec3d(float(self.scaling), float(self.scaling), float(self.scaling)),
+            Usd.TimeCode.Default() if self._export_gprims else 0.0,
+        )
         self.stage.SetDefaultPrim(self.root.GetPrim())
         self._frame_index = 0
         self._frame_count = 0
@@ -259,7 +233,16 @@ class ViewerUSD(ViewerBase):
 
     def _remove_active_layer_prims(self):
         names = set(self._meshes) | set(self._instance_groups) | set(self._instancers) | set(self._points)
+        cache_scopes = set()
+        if self._export_gprims:
+            # Cached geometry lives beneath a private hidden scope.
+            cached = set(self._geometry_cache.values())
+            names.difference_update(cached)
+            cache_scopes = {str(Sdf.Path(name).GetParentPath()) for name in cached}
         for name in sorted(names, key=lambda item: self._get_path(item).count("/"), reverse=True):
+            if self._is_layer_owned_path(name):
+                self.stage.RemovePrim(self._get_path(name))
+        for name in sorted(cache_scopes):
             if self._is_layer_owned_path(name):
                 self.stage.RemovePrim(self._get_path(name))
 
@@ -271,37 +254,44 @@ class ViewerUSD(ViewerBase):
         return any(layer_id != _DEFAULT_LAYER_ID for layer_id in self._layers)
 
     def clear_model(self):
-        with self._write_lock:
-            if self._recording_state == "recording" and hasattr(self, "stage") and self.stage is not None:
+        with self._recording_lock:
+            if (
+                hasattr(self, "stage")
+                and self.stage is not None
+                and self._recording_owners.get(self.stage.GetRootLayer()) is self
+            ):
                 if self._active_layer_id == _DEFAULT_LAYER_ID and not self._has_user_layers():
                     self._reset_stage()
                 else:
                     self._remove_active_layer_prims()
 
-            super().clear_model()
+        super().clear_model()
 
     @override
-    @_recording_write
-    def set_model(self, model: newton.Model | None):
-        """Set the model for the current recording.
+    def _log_cached_geometry(self, mesh_path, geo_type, geo_scale, thickness, is_solid, geo_src, mirror) -> str:
+        if not self._export_gprims:
+            return super()._log_cached_geometry(mesh_path, geo_type, geo_scale, thickness, is_solid, geo_src, mirror)
 
-        Args:
-            model: The Newton model to visualize.
-        """
-        super().set_model(model)
+        # Hide only the cache container, not the referenced prototype. This
+        # keeps instance visibility independent of the prototype's visibility.
+        base_path = mesh_path
+        suffix = 1
+        while self.stage.GetPrimAtPath(self._get_path(mesh_path)):
+            mesh_path = f"{base_path}_{suffix}"
+            suffix += 1
+        path = self._get_path(mesh_path)
+        self._ensure_scopes_for_path(self.stage, path)
+        scope = UsdGeom.Scope.Define(self.stage, path)
+        scope.GetVisibilityAttr().Set("invisible")
+        self._authoring_cached_geometry = True
+        try:
+            return super()._log_cached_geometry(
+                f"{mesh_path}/prototype", geo_type, geo_scale, thickness, is_solid, geo_src, mirror
+            )
+        finally:
+            self._authoring_cached_geometry = False
 
     @override
-    @_recording_write
-    def log_state(self, state: newton.State):
-        """Log simulation state to the current recording.
-
-        Args:
-            state: The current state of the simulation.
-        """
-        super().log_state(state)
-
-    @override
-    @_recording_write
     def begin_frame(self, time: float):
         """
         Begin a new frame at the given simulation time.
@@ -335,449 +325,144 @@ class ViewerUSD(ViewerBase):
         Returns:
             bool: False if the frame limit is exceeded, True otherwise.
         """
-        if self._recording_state != "recording" or self.stage is None:
-            return False
         if self.num_frames is not None:
             return self._frame_count < self.num_frames
         return True
 
-    @staticmethod
-    def _matches_saved_layer(layer: Sdf.Layer, saved: Sdf.Layer) -> bool:
-        """Compare authored paths and values without converting large arrays to text."""
-        paths = []
-        saved_paths = []
-        layer.Traverse(Sdf.Path.absoluteRootPath, paths.append)
-        saved.Traverse(Sdf.Path.absoluteRootPath, saved_paths.append)
-        # Connection and relationship target specs have no fields of their own
-        # in the Sdf schema. Their authored paths are in their parent list ops.
-        paths = [path for path in paths if not path.IsTargetPath()]
-        saved_paths = [path for path in saved_paths if not path.IsTargetPath()]
-        # ListInfoKeys excludes child names, which are covered by traversal.
-        if set(paths) != set(saved_paths):
-            return False
-        for path in paths:
-            spec = layer.GetObjectAtPath(path)
-            saved_spec = saved.GetObjectAtPath(path)
-            if spec is None or saved_spec is None:
-                return False
-            keys = set(spec.ListInfoKeys())
-            if keys != set(saved_spec.ListInfoKeys()):
-                return False
-            try:
-                if any(spec.GetInfo(key) != saved_spec.GetInfo(key) for key in keys):
-                    return False
-            except (TypeError, ValueError):
-                return False
-        return True
-
-    def _get_export_composition(self) -> _ExportComposition | None:
-        """Collect root-layer dependencies if the composition is safe to optimize.
-
-        Only local layer opinions and independent, single-hop references and
-        payloads are supported. More complex composition can hide geometry
-        dependencies or weaker authored defaults elsewhere in the stage.
-        """
-        from pxr import Ar, Tf
-
-        stage = self.stage
-        if stage.GetCompositionErrors():
-            return None
-        root = stage.GetRootLayer()
-        session = stage.GetSessionLayer()
-        layers = set(stage.GetUsedLayers())
-        context = stage.GetPathResolverContext()
-        if context != Ar.GetResolver().CreateDefaultContextForAsset(root.realPath):
-            return None
-        composition = self._ExportComposition([], {})
-        asset_layers = {}
-        arc_sites = {layer: set() for layer in layers}
-        arc_targets = set()
-        unsupported_fields = {
-            "clips",
-            "clipSets",
-            "relocates",
-            Sdf.PrimSpec.InheritPathsKey,
-            Sdf.PrimSpec.SpecializesKey,
-            Sdf.PrimSpec.VariantSelectionKey,
-            Sdf.PrimSpec.VariantSetNamesKey,
-        }
-        arc_keys = (Sdf.PrimSpec.ReferencesKey, Sdf.PrimSpec.PayloadKey)
-        path_expression_types = (Sdf.ValueTypeNames.PathExpression, Sdf.ValueTypeNames.PathExpressionArray)
-        connection_key = Sdf.AttributeSpec.ConnectionPathsKey
-        target_key = Sdf.RelationshipSpec.TargetsKey
-        check_array_edits = Usd.GetVersion() >= (0, 26, 3)
-
-        def resolve_layer(anchor, asset_path):
-            if not asset_path:
-                return anchor
-            key = (anchor, asset_path)
-            if key not in asset_layers:
-                asset_layers[key] = Sdf.Layer.FindRelativeToLayer(anchor, asset_path)
-            return asset_layers[key]
-
-        with Ar.ResolverContextBinder(context):
-            for layer in layers:
-                if layer.HasRelocates():
-                    return None
-                # A filesystem alias may be a separate cached Sdf layer that
-                # will see different data when the root is saved and reopened.
-                if layer != root and layer != session:
-                    if layer.dirty or not layer.realPath or not root.realPath:
-                        return None
-                    try:
-                        if os.path.samefile(layer.realPath, root.realPath):
-                            return None
-                        # A clean cached layer can still differ from the file
-                        # that a new process will load after export.
-                        if (
-                            layer.GetFileFormat().formatId not in ("usd", "usda", "usdc")
-                            or layer.GetFileFormatArguments()
-                            or layer.GetExternalAssetDependencies()
-                        ):
-                            return None
-                        saved_layer = Sdf.Layer.OpenAsAnonymous(layer.realPath)
-                        if not saved_layer or not self._matches_saved_layer(layer, saved_layer):
-                            return None
-                    except (OSError, Tf.ErrorException):
-                        return None
-                # Inactive or unresolved assets may conceal opinions that are
-                # not represented in the live stage's used-layer set.
-                if any(resolve_layer(layer, asset) not in layers for asset in layer.subLayerPaths):
-                    return None
-
-                paths = []
-                layer.Traverse(Sdf.Path.absoluteRootPath, paths.append)
-                for path in paths:
-                    if path.ContainsPrimVariantSelection():
-                        return None
-                    if path.IsPropertyPath():
-                        prop = layer.GetPropertyAtPath(path)
-                        if isinstance(prop, Sdf.AttributeSpec):
-                            if prop.typeName in path_expression_types:
-                                return None
-                            default = prop.default if prop.HasInfo("default") else None
-                            # Animation blocks hide samples but still allow
-                            # weaker defaults to resolve.
-                            if isinstance(default, Sdf.AnimationBlock):
-                                return None
-                            # Array edits compose with weaker values, so even
-                            # compacting samples on a separate weaker spec can
-                            # change their animation.
-                            if (
-                                check_array_edits
-                                and prop.typeName.isArray
-                                and (
-                                    hasattr(default, "ComposeOver")
-                                    or any(
-                                        hasattr(layer.QueryTimeSample(path, time), "ComposeOver")
-                                        for time in layer.ListTimeSamplesForPath(path)
-                                    )
-                                )
-                            ):
-                                return None
-                            if layer == root and prop.HasInfo(connection_key):
-                                composition.target_specs.append(prop)
-                        elif layer == root and isinstance(prop, Sdf.RelationshipSpec) and prop.HasInfo(target_key):
-                            composition.target_specs.append(prop)
-                        continue
-                    if not path.IsPrimPath():
-                        continue
-                    spec = layer.GetPrimAtPath(path)
-                    fields = spec.ListInfoKeys()
-                    if unsupported_fields.intersection(fields):
-                        return None
-                    arcs = []
-                    for key in arc_keys:
-                        if key in fields:
-                            arc_list = spec.GetInfo(key)
-                            if arc_list.deletedItems or arc_list.orderedItems:
-                                return None
-                            arcs.extend(arc_list.GetAddedOrExplicitItems())
-                    if not arcs:
-                        continue
-                    if len(arcs) != 1:
-                        return None
-                    arc = arcs[0]
-                    target_layer = resolve_layer(layer, arc.assetPath)
-                    if target_layer not in layers:
-                        return None
-                    if target_layer == root:
-                        if layer != root:
-                            return None
-                    target = arc.primPath or target_layer.GetDefaultPrimAsPath()
-                    if not target.IsPrimPath():
-                        return None
-                    if (target_layer, target) not in arc_targets and target_layer.GetPrimAtPath(target) is None:
-                        return None
-                    arc_sites[layer].add(path)
-                    arc_targets.add((target_layer, target))
-                    if layer == root:
-                        composition.arcs[path] = (arc, target if target_layer == root else None)
-
-        # Sublayers can contribute additional arcs or weaker defaults at a
-        # referenced prim. Allow purely local layer stacks as before.
-        if arc_targets and any(layer.subLayerPaths for layer in layers):
-            return None
-        arc_ancestors = {
-            layer: {
-                ancestor for parent in {path.GetParentPath() for path in sites} for ancestor in parent.GetPrefixes()
-            }
-            for layer, sites in arc_sites.items()
-        }
-        # A single-hop arc graph has no nested authoring sites or targets
-        # overlapping other arc sites. Otherwise introducing a default in
-        # one branch can mask a weaker authored default in another branch.
-        if any(sites & arc_ancestors[layer] for layer, sites in arc_sites.items()):
-            return None
-        if any(
-            target in arc_ancestors[layer] or any(prefix in arc_sites[layer] for prefix in target.GetPrefixes())
-            for layer, target in arc_targets
-        ):
-            return None
-        return composition
-
-    def _collapse_constant_time_samples(self, composition: _ExportComposition):
-        """Replace constant time samples with default values in the export layer."""
-        layer = self.stage.GetRootLayer()
-        paths = []
-        layer.Traverse(Sdf.Path.absoluteRootPath, paths.append)
-
-        # Decide from the original composed defaults before authoring any new
-        # defaults that could affect other attributes through references.
-        candidates = {}
-        animated_overrides = []
-        for path in paths:
-            spec = layer.GetAttributeAtPath(path)
-            if spec is None:
-                continue
-
-            times = layer.ListTimeSamplesForPath(path)
-            if (times or spec.HasInfo("spline")) and not spec.HasInfo("default"):
-                animated_overrides.append(path)
-            if not times:
-                continue
-
-            # Erasing samples can reactivate a spline retained on the same spec.
-            if spec.HasInfo("spline"):
-                continue
-
-            value = layer.QueryTimeSample(path, times[0])
-            if isinstance(value, (Sdf.ValueBlock, Sdf.AnimationBlock)):
-                continue
-
-            if any(layer.QueryTimeSample(path, time) != value for time in times[1:]):
-                continue
-
-            # Preserve a distinct value requested at the default time code.
-            if spec.HasInfo("default") and spec.default != value:
-                continue
-
-            attr = self.stage.GetAttributeAtPath(path)
-            if not attr:
-                continue
-            info = attr.GetResolveInfo(Usd.TimeCode.Default())
-            if info.ValueIsBlocked() or (info.GetSource() == Usd.ResolveInfoSourceDefault and attr.Get() != value):
-                continue
-
-            if len(times) > 1 and spec.typeName.scalarType in (
-                Sdf.ValueTypeNames.Quath,
-                Sdf.ValueTypeNames.Quatf,
-                Sdf.ValueTypeNames.Quatd,
-            ):
-                # Identical non-unit quaternions can interpolate nonlinearly,
-                # with the largest deviation at the midpoint. Use USD's own
-                # interpolation, including for quaternion arrays.
-                start, end = max(pairwise(times), key=lambda interval: interval[1] - interval[0])
-                midpoint = 0.5 * start + 0.5 * end
-                if self.stage.GetInterpolationType() != Usd.InterpolationTypeLinear or attr.Get(midpoint) != value:
-                    continue
-
-            candidates[path] = (spec, times, value)
-
-        # A source default also resolves at dependent sites that retain their
-        # own animation. Protect such defaults unless the site is itself
-        # being compacted or its resolved default would stay the same.
-        # Export composition permits only independent, single-hop arcs.
-        for path in animated_overrides:
-            if path in candidates:
-                continue
-            for prefix in path.GetPrimPath().GetPrefixes():
-                if prefix not in composition.arcs:
-                    continue
-                _, target = composition.arcs[prefix]
-                if target is not None:
-                    source_path = path.ReplacePrefix(prefix, target)
-                    candidate = candidates.get(source_path)
-                    if candidate is not None:
-                        attr = self.stage.GetAttributeAtPath(path)
-                        if not attr or attr.Get() != candidate[2]:
-                            del candidates[source_path]
-                break
-
-        with Sdf.ChangeBlock():
-            for spec, times, value in candidates.values():
-                spec.default = value
-                for time in times:
-                    layer.EraseTimeSample(spec.path, time)
-
-    @staticmethod
-    def _is_instance_root_property(name: str) -> bool:
-        """Identify properties that remain editable on an instance root."""
-        return name in (
-            "visibility",
-            "purpose",
-            "xformOpOrder",
-            "primvars:displayColor",
-            "primvars:displayOpacity",
-        ) or name.startswith(("xformOp:", "material:binding", "primvars:displayColor:", "primvars:displayOpacity:"))
-
-    def _finalize_instances(self, composition: _ExportComposition) -> None:
-        """Enable native instancing for simple, unmodified references at export time.
-
-        Keep the recording hierarchy when a source or instance has separately
-        authored geometry, descendants, or composition dependencies that would
-        be affected by moving the geometry under an instance root.
-        """
-        from ..usd.utils import get_applied_api_schemas  # noqa: PLC0415
-
+    def _recording_export_edits(self):
+        """Find constant samples and instance roots in the viewer's generated recording."""
         stage = self.stage
         layer = stage.GetRootLayer()
-        if layer.subLayerPaths:
-            return
+        # Only optimize the local recording, not a stage assembled by the caller.
+        if (
+            not layer.permissionToEdit
+            or layer.subLayerPaths
+            or not stage.GetSessionLayer().empty
+            or stage.GetMutedLayers()
+            or stage.GetLoadRules() != Usd.StageLoadRules.LoadAll()
+            or stage.GetPopulationMask() != Usd.StagePopulationMask.All()
+            or stage.GetInterpolationType() != Usd.InterpolationTypeLinear
+            or layer.HasRelocates()
+        ):
+            return [], []
 
-        sources = {prim.GetPath() for state in self._layers.values() for prim in state._meshes.values() if prim}
-        groups = {prim.GetPath() for state in self._layers.values() for prim in state._instance_groups.values() if prim}
-        references = defaultdict(list)
-        unsafe_targets = set()
-        geometry_targets = set()
-
-        for path, (arc, target) in composition.arcs.items():
-            if target is None:
-                continue
-            if isinstance(arc, Sdf.Reference) and not arc.assetPath and arc.primPath and path.GetParentPath() in groups:
-                references[target].append(path)
-            else:
-                unsafe_targets.add(target)
-
-        # Inspect authored relationship and connection list edits, including
-        # edits beneath inactive or instance roots.
-        connection_key = Sdf.AttributeSpec.ConnectionPathsKey
-        target_key = Sdf.RelationshipSpec.TargetsKey
-        for prop in composition.target_specs:
-            path = prop.path
-            is_relationship = isinstance(prop, Sdf.RelationshipSpec)
-            target_list = prop.GetInfo(target_key if is_relationship else connection_key)
-            # Every authored list edit can depend on the original target path.
-            target_paths = (
-                target_list.explicitItems
-                if target_list.isExplicit
-                else (*target_list.GetAddedOrExplicitItems(), *target_list.deletedItems, *target_list.orderedItems)
-            )
-            targets = [target.MakeAbsolutePath(path.GetPrimPath()) for target in target_paths]
-            geometry_targets.update(
-                target.GetPrimPath()
-                for target in targets
-                if target.IsPropertyPath() and not self._is_instance_root_property(target.name)
-            )
-            owner = stage.GetPrimAtPath(path.GetPrimPath()) if is_relationship and prop.name == "prototypes" else None
-            if not (owner and owner.IsA(UsdGeom.PointInstancer)):
-                geometry_targets.update(target for target in targets if target.IsPrimPath())
-
-        composition_paths = set(composition.arcs) | references.keys() | unsafe_targets
-        model_properties = {"extentsHint", "proxyPrim", *UsdGeom.ModelAPI.GetSchemaAttributeNames()}
-        for source in sorted(sources):
-            instances = references.get(source)
-            if not instances:
-                continue
-            roots = {source, *instances}
-            if roots & unsafe_targets:
-                continue
-            if any(
-                ancestor in composition_paths for path in (source, *instances) for ancestor in path.GetPrefixes()[:-1]
-            ):
-                continue
-            prim = stage.GetPrimAtPath(source)
-            spec = layer.GetPrimAtPath(source)
-            if not prim or spec is None or source in composition.arcs:
-                continue
-            instance_prims = [stage.GetPrimAtPath(path) for path in instances]
-            if not prim.IsActive() or any(not instance or not instance.IsActive() for instance in instance_prims):
-                continue
-            children = prim.GetAllChildren()
-            wrapped = (
-                prim.IsA(UsdGeom.Xform)
-                and len(children) == 1
-                and children[0].GetName() == "geom"
-                and children[0].IsA(UsdGeom.Gprim)
-                and not children[0].GetAllChildren()
-            )
-            if not wrapped and (children or not prim.IsA(UsdGeom.Gprim)):
-                continue
-            # Model and hierarchy properties can be meaningful without an
-            # applied schema token. Keep their owning prims intact.
-            if any(
-                obj.HasAuthoredMetadata("kind")
-                or obj.HasAuthoredMetadata("assetInfo")
-                or any(
-                    name in model_properties or name.startswith(("model:", "constraintTargets:", "collection:"))
-                    for name in obj.GetAuthoredPropertyNames()
-                )
-                or any(api != "MaterialBindingAPI" for api in get_applied_api_schemas(obj))
-                for obj in (prim, *children, *instance_prims)
-            ):
-                continue
-            # Local descendant or geometry opinions would be hidden by native
-            # instancing or become invalid if the source geometry moved.
-            if any(
-                item.nameChildren
-                or item.typeName
-                or any(not self._is_instance_root_property(prop.name) for prop in item.properties)
-                for item in (layer.GetPrimAtPath(path) for path in instances)
-            ):
-                continue
-
-            if not wrapped:
-                if roots & geometry_targets:
+        refs = {}
+        instances = []
+        sampled = {}
+        instance_fields = (
+            "visibility",
+            "xformOp:translate",
+            "xformOp:orient",
+            "xformOp:scale",
+            "primvars:displayColor",
+            "primvars:displayOpacity",
+        )
+        debug_fields = (
+            "visibility",
+            "positions",
+            "orientations",
+            "scales",
+            "protoIndices",
+            "points",
+            "widths",
+            "primvars:displayColor",
+            "primvars:displayColor:indices",
+            "primvars:displayOpacity",
+            "primvars:displayOpacity:indices",
+        )
+        for state in self._layers.values():
+            cached = {Sdf.Path(self._get_path(name)) for name in state._geometry_cache.values()}
+            for path, target in state._instance_refs.items():
+                spec = layer.GetPrimAtPath(path)
+                if spec is None:
                     continue
-                # Only constant display values can inherit from an Xform.
-                # Connections on these primvars do not inherit onto geometry.
-                if any(
-                    pv
-                    and (
-                        pv.GetAttr().HasAuthoredConnections()
-                        or pv.GetIndicesAttr().HasAuthoredConnections()
-                        or (pv.HasAuthoredValue() and pv.GetInterpolation() != UsdGeom.Tokens.constant)
-                    )
-                    for path in roots
-                    for name in ("displayColor", "displayOpacity")
-                    for pv in (UsdGeom.PrimvarsAPI(stage.GetPrimAtPath(path)).GetPrimvar(name),)
+                refs[path] = target
+                if target not in cached or tuple(spec.referenceList.GetAppliedItems()) != (
+                    Sdf.Reference(primPath=target),
                 ):
                     continue
-                child_path = source.AppendChild("geom")
-                if stage.GetPrimAtPath(child_path):
+                prototype = stage.GetPrimAtPath(target)
+                child = prototype.GetChild("geom") if prototype else None
+                if not prototype or not prototype.IsA(UsdGeom.Xform) or not child or not child.IsA(UsdGeom.Gprim):
                     continue
-                properties = [prop for prop in spec.properties if not self._is_instance_root_property(prop.name)]
+                sampled[path.GetParentPath()] = ("visibility",)
+                sampled[path] = instance_fields
+                # The cache already has a geometry child. Only native instance
+                # roots without local descendant edits are eligible.
+                if (
+                    not spec.nameChildren
+                    and not spec.typeName
+                    and not (spec.HasInfo("instanceable") and not spec.instanceable)
+                ):
+                    instances.append(spec)
+            for prim in (*state._instancers.values(), *state._points.values()):
+                if prim:
+                    sampled[prim.GetPath()] = debug_fields
 
-            # Update each source and its instances in one round of USD change processing.
-            with Sdf.ChangeBlock():
-                if not wrapped:
-                    child = Sdf.CreatePrimInLayer(layer, child_path)
-                    child.specifier = Sdf.SpecifierDef
-                    child.typeName = spec.typeName
-                    # Move properties without remapping their targets to the new geometry child.
-                    edit = Sdf.BatchNamespaceEdit()
-                    for prop in properties:
-                        edit.Add(prop.path, child_path.AppendProperty(prop.name))
-                    if not layer.Apply(edit):
-                        # The property move is atomic; remove the unused child on failure.
-                        cleanup = Sdf.BatchNamespaceEdit()
-                        cleanup.Add(Sdf.NamespaceEdit.Remove(child_path))
-                        layer.Apply(cleanup)
-                        raise RuntimeError(f"Failed to move USD geometry properties from '{source}'")
-                    spec.typeName = "Xform"
-                # Author in the saved layer regardless of the stage's current edit target.
-                for path in instances:
-                    layer.GetPrimAtPath(path).instanceable = True
+        # Do not infer composition dependencies in arbitrary USD. Only the
+        # expected internal prototype references can participate in this pass.
+        sampled_ancestors = {prefix for path in sampled for prefix in path.GetPrefixes()}
+        paths = []
+        layer.Traverse(Sdf.Path.absoluteRootPath, paths.append)
+        for path in paths:
+            if path.ContainsPrimVariantSelection():
+                return [], []
+            spec = layer.GetPrimAtPath(path)
+            if spec is None:
+                continue
+            if any(
+                spec.HasInfo(key)
+                for key in ("payload", "inheritPaths", "specializes", "clips", "clipSets", "relocates")
+            ):
+                return [], []
+            if spec.HasInfo("references"):
+                target = refs.get(path)
+                if (
+                    target is None
+                    or target in sampled_ancestors
+                    or any(prefix in sampled for prefix in target.GetPrefixes())
+                    or tuple(spec.referenceList.GetAppliedItems()) != (Sdf.Reference(primPath=target),)
+                    or spec.referenceList.deletedItems
+                    or spec.referenceList.orderedItems
+                ):
+                    return [], []
+
+        samples = []
+        fields = {"custom", "typeName", "variability", "timeSamples", "default", "interpolation", "elementSize"}
+        for path, names in sampled.items():
+            for name in names:
+                attr_path = path.AppendProperty(name)
+                spec = layer.GetAttributeAtPath(attr_path)
+                if spec is None or not fields.issuperset(spec.ListInfoKeys()):
+                    continue
+                times = layer.ListTimeSamplesForPath(attr_path)
+                if not times:
+                    continue
+                value = layer.QueryTimeSample(attr_path, times[0])
+                if isinstance(value, (Sdf.ValueBlock, Sdf.AnimationBlock)) or hasattr(value, "ComposeOver"):
+                    continue
+                if any(layer.QueryTimeSample(attr_path, time) != value for time in times[1:]):
+                    continue
+                attr = stage.GetAttributeAtPath(attr_path)
+                if not attr:
+                    continue
+                info = attr.GetResolveInfo(Usd.TimeCode.Default())
+                if info.ValueIsBlocked() or (info.GetSource() == Usd.ResolveInfoSourceDefault and attr.Get() != value):
+                    continue
+                if spec.HasInfo("default") and spec.default != value:
+                    continue
+                # Identical non-unit quaternion samples can interpolate to a different value.
+                if len(times) > 1 and spec.typeName.scalarType in (
+                    Sdf.ValueTypeNames.Quath,
+                    Sdf.ValueTypeNames.Quatf,
+                    Sdf.ValueTypeNames.Quatd,
+                ):
+                    start, end = max(pairwise(times), key=lambda interval: interval[1] - interval[0])
+                    if attr.Get(0.5 * start + 0.5 * end) != value:
+                        continue
+                samples.append((spec, times, value, spec.HasInfo("default")))
+
+        return samples, [(spec, spec.HasInfo("instanceable"), spec.instanceable) for spec in instances]
 
     @override
     def close(self):
@@ -786,35 +471,38 @@ class ViewerUSD(ViewerBase):
 
         This should be called when all logging is complete to ensure the USD file is written.
         """
-        with self._recording_lock, self._write_lock:
+        with self._recording_lock:
             if self.stage is None:
                 return
             layer = self.stage.GetRootLayer()
-            # Reopening an output path transfers ownership of the shared layer.
-            # A superseded viewer must not finalize or save its successor.
             if self._recording_owners.get(layer) is not self:
                 self.stage = None
                 return
-
-            if self._recording_state != "finalized":
-                self._recording_state = "finalizing"
-                # The saved root layer will be reopened without these stage-specific
-                # composition settings, which can hide authored defaults or dependencies.
-                if (
-                    layer.permissionToEdit
-                    and self.stage.GetSessionLayer().empty
-                    and not self.stage.GetMutedLayers()
-                    and self.stage.GetLoadRules() == Usd.StageLoadRules.LoadAll()
-                    and self.stage.GetPopulationMask() == Usd.StagePopulationMask.All()
-                ):
-                    composition = self._get_export_composition()
-                    if composition is not None:
-                        self._finalize_instances(composition)
-                        self._collapse_constant_time_samples(composition)
-                self._recording_state = "finalized"
-            # Retain the finalized layer for a save retry if writing fails.
-            if not layer.Save():
-                raise RuntimeError(f"Failed to save USD recording '{layer.identifier}'")
+            samples, instances = self._recording_export_edits()
+            try:
+                with Sdf.ChangeBlock():
+                    for spec, times, value, _ in samples:
+                        spec.default = value
+                        for time in times:
+                            layer.EraseTimeSample(spec.path, time)
+                    for spec, _, _ in instances:
+                        spec.instanceable = True
+                if not layer.Save():
+                    raise RuntimeError(f"Failed to save USD recording '{layer.identifier}'")
+            except Exception:
+                # A failed save must leave the recording available for another attempt.
+                with Sdf.ChangeBlock():
+                    for spec, times, value, had_default in samples:
+                        if not had_default:
+                            spec.ClearInfo("default")
+                        for time in times:
+                            layer.SetTimeSample(spec.path, time, value)
+                    for spec, had_instanceable, instanceable in instances:
+                        if had_instanceable:
+                            spec.instanceable = instanceable
+                        else:
+                            spec.ClearInfo("instanceable")
+                raise
             del self._recording_owners[layer]
             self.stage = None
 
@@ -829,7 +517,6 @@ class ViewerUSD(ViewerBase):
             return f"{self._root_path}/{name}"
 
     @override
-    @_recording_write
     def _log_deformable_visual_mesh(self, name, points, indices, *, hidden=False, **kwargs):
         name = self._qualify(name)
         existing = self._meshes.get(name)
@@ -839,7 +526,6 @@ class ViewerUSD(ViewerBase):
         self.log_mesh(name, points, indices, hidden=hidden, **kwargs)
 
     @override
-    @_recording_write
     def log_mesh(
         self,
         name: str,
@@ -892,7 +578,9 @@ class ViewerUSD(ViewerBase):
         """
 
         name = self._qualify(name)
-        self._remove_retyped_prototype(name, UsdGeom.Mesh)
+        cached = self._authoring_cached_geometry
+        if not cached:
+            self._remove_retyped_prototype(name, UsdGeom.Mesh)
 
         # Convert warp arrays to numpy
         points_np = points.numpy().astype(np.float32)
@@ -900,23 +588,26 @@ class ViewerUSD(ViewerBase):
         face_vertex_counts = [3] * (len(indices_np) // 3)
 
         if name not in self._meshes:
-            self._ensure_scopes_for_path(self.stage, self._get_path(name))
+            path = self._get_path(name)
+            self._ensure_scopes_for_path(self.stage, path)
+            if cached:
+                self._meshes[name] = UsdGeom.Xform.Define(self.stage, path)
+                UsdGeom.Mesh.Define(self.stage, f"{path}/geom")
+            else:
+                self._meshes[name] = UsdGeom.Mesh.Define(self.stage, path)
 
-            mesh_prim = UsdGeom.Mesh.Define(self.stage, self._get_path(name))
-
-            # Store the prototype path
-            self._meshes[name] = mesh_prim
-
-        mesh_prim = self._meshes[name]
+        root = self._meshes[name]
+        mesh_prim = UsdGeom.Mesh(root.GetPrim().GetChild("geom")) if cached else root
+        time = Usd.TimeCode.Default() if cached else self._frame_index
         mesh_prim.GetDoubleSidedAttr().Set(not backface_culling)
-        topology_time = self._frame_index if dynamic else Usd.TimeCode.Default()
+        topology_time = time if dynamic else Usd.TimeCode.Default()
         mesh_prim.GetFaceVertexCountsAttr().Set(face_vertex_counts, topology_time)
         mesh_prim.GetFaceVertexIndicesAttr().Set(indices_np, topology_time)
         # These are final triangles, not subdivision control cages. USD only
         # honors the supplied shading normals on polygonal meshes.
         mesh_prim.GetSubdivisionSchemeAttr().Set(UsdGeom.Tokens.none)
-        mesh_prim.GetPointsAttr().Set(points_np, self._frame_index)
-        mesh_prim.GetExtentAttr().Set(UsdGeom.Mesh.ComputeExtent(points_np), self._frame_index)
+        mesh_prim.GetPointsAttr().Set(points_np, time)
+        mesh_prim.GetExtentAttr().Set(UsdGeom.Mesh.ComputeExtent(points_np), time)
 
         valid_texture = texture is not None and uvs is not None
         previous_texture = self._mesh_appearance.get(name, {}).get("texture")
@@ -933,7 +624,7 @@ class ViewerUSD(ViewerBase):
         normals_np = (
             normals.numpy().astype(np.float32) if normals is not None else compute_vertex_normals(points_np, indices_np)
         )
-        mesh_prim.GetNormalsAttr().Set(normals_np, self._frame_index)
+        mesh_prim.GetNormalsAttr().Set(normals_np, time)
         mesh_prim.SetNormalsInterpolation(UsdGeom.Tokens.vertex)
 
         # Set UVs if provided
@@ -970,26 +661,26 @@ class ViewerUSD(ViewerBase):
             material = None
 
         if material is not None:
-            self._bind_material(mesh_prim.GetPrim(), material)
+            self._bind_material(root.GetPrim(), material)
             material_path = str(material.GetPath())
             if material_path != appearance.get("material_path"):
                 appearance["material_path"] = material_path
                 self._refresh_mesh_instance_materials(name)
 
         # how to hide the prototype mesh but not the instances in USD?
-        mesh_prim.GetVisibilityAttr().Set("inherited" if not hidden else "invisible", self._frame_index)
+        if not cached:
+            root.GetVisibilityAttr().Set("inherited" if not hidden else "invisible", time)
 
         if opacity is not None:
-            primvars = UsdGeom.PrimvarsAPI(mesh_prim)
+            primvars = UsdGeom.PrimvarsAPI(root)
             display_opacity = primvars.GetPrimvar("displayOpacity")
             if not display_opacity:
                 display_opacity = primvars.CreatePrimvar(
                     "displayOpacity", Sdf.ValueTypeNames.FloatArray, UsdGeom.Tokens.constant, 1
                 )
-            display_opacity.Set([float(np.clip(opacity, 0.0, 1.0))], self._frame_index)
+            display_opacity.Set([float(np.clip(opacity, 0.0, 1.0))], time)
 
     @override
-    @_recording_write
     def log_geo(
         self,
         name: str,
@@ -1035,30 +726,36 @@ class ViewerUSD(ViewerBase):
         if geo_type == newton.GeoType.ELLIPSOID and not scale:
             scale = [1.0]
 
+        cached = self._authoring_cached_geometry
         is_scaled = geo_type in (newton.GeoType.BOX, newton.GeoType.ELLIPSOID)
-        if is_scaled:
-            self._remove_retyped_prototype(name, UsdGeom.Xform, child_type=schema)
-        else:
-            self._remove_retyped_prototype(name, schema)
+        if not cached:
+            if is_scaled:
+                self._remove_retyped_prototype(name, UsdGeom.Xform, child_type=schema)
+            else:
+                self._remove_retyped_prototype(name, schema)
         path = self._get_path(name)
         self._ensure_scopes_for_path(self.stage, path)
-        # Time-sample the size so re-logging a prototype animates it, like mesh points.
-        time = self._frame_index
+        # Cache entries are immutable. Directly logged geometry can be animated.
+        time = Usd.TimeCode.Default() if cached else self._frame_index
+        if cached or is_scaled:
+            root = UsdGeom.Xform.Define(self.stage, path)
+            gprim = schema.Define(self.stage, f"{path}/geom")
+        else:
+            root = gprim = schema.Define(self.stage, path)
+
         if is_scaled:
             # Instances override the prototype's xformOps, so scale a child
             # Gprim whose schema fallbacks give it unit half-extents.
-            root = UsdGeom.Xform.Define(self.stage, path)
-            gprim = schema.Define(self.stage, f"{path}/geom")
             UsdGeom.XformCommonAPI(gprim).SetScale(Gf.Vec3f(*(scale + scale[:1] * 2)[:3]), time)
         else:
             # Schema fallback axis is Z, matching Newton's shape convention.
-            root = gprim = schema.Define(self.stage, path)
             gprim.GetRadiusAttr().Set(scale[0], time)
             if geo_type != newton.GeoType.SPHERE:
                 gprim.GetHeightAttr().Set(2.0 * scale[1], time)
 
         gprim.GetExtentAttr().Set(UsdGeom.Boundable.ComputeExtentFromPlugins(gprim, time), time)
-        root.GetVisibilityAttr().Set("invisible" if hidden else "inherited", time)
+        if not cached:
+            root.GetVisibilityAttr().Set("inherited" if not hidden else "invisible", time)
         self._meshes[name] = root
         return True
 
@@ -1236,7 +933,6 @@ class ViewerUSD(ViewerBase):
         return f"{self._root_path}/Materials/mat_{safe}"
 
     @override
-    @_recording_write
     def notify_model_changed(self, flags: newton.ModelFlags | int) -> None:
         if flags & newton.ModelFlags.SHAPE_TYPE_AND_SOURCE and self._shape_geometry_changed():
             raise NotImplementedError(
@@ -1247,7 +943,6 @@ class ViewerUSD(ViewerBase):
     # log a set of instances as individual mesh prims, slower but makes it easier
     # to do post-editing of instance materials etc. default for Newton shapes
     @override
-    @_recording_write
     def log_instances(
         self,
         name: str,
@@ -1340,7 +1035,9 @@ class ViewerUSD(ViewerBase):
 
             if not instance:
                 instance = self.stage.DefinePrim(instance_path)
-                instance.GetReferences().AddInternalReference(self._get_path(mesh))
+                prototype_path = Sdf.Path(self._get_path(mesh))
+                instance.GetReferences().AddInternalReference(prototype_path)
+                self._instance_refs[instance.GetPath()] = prototype_path
                 created_instance = True
 
                 _usd_add_xform(instance)
@@ -1441,7 +1138,6 @@ class ViewerUSD(ViewerBase):
         return updated
 
     # log a set of instances as a point instancer, faster but less flexible
-    @_recording_write
     def log_instances_point_instancer(
         self,
         name: str,
@@ -1557,7 +1253,6 @@ class ViewerUSD(ViewerBase):
 
     # Abstract methods that need basic implementations
     @override
-    @_recording_write
     def log_lines(
         self,
         name: str,
@@ -1643,7 +1338,6 @@ class ViewerUSD(ViewerBase):
         instancer.GetVisibilityAttr().Set("inherited" if not hidden else "invisible", self._frame_index)
 
     @override
-    @_recording_write
     def log_points(
         self,
         name: str,
