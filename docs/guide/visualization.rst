@@ -923,19 +923,27 @@ Instead of rendering in real-time, you can also render the simulation as a time-
     viewer.close()
 
 When the viewer closes, constant time samples become default values unless
-the attribute already has a different authored default. Changing geometry,
-transforms, and visibility retain their animation. This reduces the saved
-data without changing memory use during recording.
+the attribute has a different authored default, including one inherited
+through USD composition, contains a value block, or is not composed into the
+stage (for example, under an inactive ancestor). Changing geometry, transforms,
+and visibility retain their animation. This reduces the saved
+data without changing memory use during recording. Both export optimizations
+are skipped when the stage has a nonempty session layer, muted layers,
+restricted load rules or population mask, or variant specs in the root layer.
+These can conceal composition dependencies or defaults that become relevant
+when the file is reopened or a variant is selected.
 
 The saved stage uses native USD instancing for simple references to shared
-geometry. Eligible geometry is stored under a ``geom`` child of an ``Xform``
-root, with per-instance transforms, visibility, and appearance on the root.
+geometry. Eligible shared sources (including visible ones) and their instances
+store geometry under a ``geom`` child of an ``Xform`` root, with per-instance
+transforms, visibility, and appearance on the root.
 Scripts inspecting the saved scene should traverse geometry with
 ``Usd.TraverseInstanceProxies()``. Prototypes with independently authored
 geometry overrides, nested objects, custom applied schemas, or composition
-dependencies retain their recorded hierarchy. Standalone geometry and the live
-stage retain their original logging paths, and RTX continues to use its runtime
-layout.
+dependencies retain their recorded hierarchy. Instancing finalization is also
+skipped for stages with sublayers. Geometry that is not an eligible shared
+source retains its original logging path. The live stage and RTX retain their
+recording layout.
 
 External Integrations
 ---------------------

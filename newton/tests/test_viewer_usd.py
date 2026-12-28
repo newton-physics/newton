@@ -81,8 +81,10 @@ class TestViewerUSD(unittest.TestCase):
         animated = prim.CreateAttribute("animated", Sdf.ValueTypeNames.Double)
         default = prim.CreateAttribute("default", Sdf.ValueTypeNames.Double)
         blocked = prim.CreateAttribute("blocked", Sdf.ValueTypeNames.Double)
+        blocked_default = prim.CreateAttribute("blockedDefault", Sdf.ValueTypeNames.Double)
         default.Set(9.0)
         blocked.Set(Sdf.ValueBlock(), 0)
+        blocked_default.Set(Sdf.ValueBlock())
         for time in (0, 2):
             constant.Set(0.5, time)
             array.Set([1.0, 2.0], time)
@@ -91,6 +93,9 @@ class TestViewerUSD(unittest.TestCase):
 
         copy = viewer.stage.DefinePrim("/root/copy")
         copy.GetReferences().AddInternalReference(prim.GetPath())
+        for time in (0, 2):
+            copy.GetAttribute("default").Set(3.0, time)
+            copy.GetAttribute("blockedDefault").Set(4.0, time)
         path = viewer.stage.GetRootLayer().identifier
         viewer.close()
         stage = Usd.Stage.Open(path)
@@ -104,6 +109,109 @@ class TestViewerUSD(unittest.TestCase):
         self.assertEqual(stage.GetAttributeAtPath("/root/samples.default").Get(), 9.0)
         self.assertEqual(stage.GetAttributeAtPath("/root/samples.default").Get(0), 1.0)
         self.assertEqual(stage.GetAttributeAtPath("/root/samples.blocked").GetTimeSamples(), [0.0])
+        for name, authored, sampled in (("default", 9.0, 3.0), ("blockedDefault", None, 4.0)):
+            attr = stage.GetAttributeAtPath(f"/root/copy.{name}")
+            self.assertEqual(attr.Get(), authored)
+            self.assertEqual(attr.Get(1), sampled)
+            self.assertEqual(attr.GetTimeSamples(), [0.0, 2.0])
+
+    def test_close_collapses_referenced_visibility(self):
+        """Collapse source and instance visibility without depending on traversal order."""
+        viewer = self._make_viewer()
+        xforms = wp.array([wp.transform_identity()], dtype=wp.transform)
+        for source, copies in (("/a", "/b"), ("/d", "/c")):
+            viewer.log_geo(source, newton.GeoType.SPHERE, (0.5,), 0, True, hidden=True)
+            viewer.log_instances(copies, source, xforms, None, None, None)
+        stage = self._save_stage(viewer)
+        for source, copies in (("a", "b"), ("d", "c")):
+            for path, value in ((f"/root/{source}", "invisible"), (f"/root/{copies}/instance_0", "inherited")):
+                attr = UsdGeom.Imageable.Get(stage, path).GetVisibilityAttr()
+                self.assertEqual(attr.Get(), value)
+                self.assertEqual(attr.GetTimeSamples(), [])
+
+    def test_close_preserves_defaults_hidden_by_composition(self):
+        """Keep sampled overrides when live stage settings conceal saved defaults."""
+        from pxr import Sdf
+
+        for mode in ("session", "muted", "unloaded"):
+            with self.subTest(mode=mode):
+                viewer = self._make_viewer()
+                instance = viewer.stage.DefinePrim("/root/copy")
+                if mode == "session":
+                    source = viewer.stage.DefinePrim("/root/source")
+                    source.CreateAttribute("value", Sdf.ValueTypeNames.Double).Set(9.0)
+                    instance.GetReferences().AddInternalReference(source.GetPath())
+                else:
+                    asset_path = os.path.join(viewer._test_work_dir, "source.usda")
+                    asset = Usd.Stage.CreateNew(asset_path)
+                    source = asset.DefinePrim("/source")
+                    source.CreateAttribute("value", Sdf.ValueTypeNames.Double).Set(9.0)
+                    asset.GetRootLayer().Save()
+                    if mode == "muted":
+                        # Mute a sublayer so the referenced source is absent from the live stage.
+                        viewer.stage.GetRootLayer().subLayerPaths.append(asset_path)
+                        instance.GetReferences().AddInternalReference("/source")
+                        viewer.stage.MuteLayer(asset_path)
+                    else:
+                        instance.GetPayloads().AddPayload(asset_path, "/source")
+                        viewer.stage.Unload(instance.GetPath())
+                attr = instance.CreateAttribute("value", Sdf.ValueTypeNames.Double)
+                for time in (0, 2):
+                    attr.Set(1.0, time)
+                if mode == "session":
+                    with Usd.EditContext(viewer.stage, viewer.stage.GetSessionLayer()):
+                        attr.Set(1.0)
+                stage = self._save_stage(viewer)
+                saved = stage.GetAttributeAtPath("/root/copy.value")
+                self.assertEqual(saved.Get(), 9.0)
+                self.assertEqual(saved.Get(1), 1.0)
+                self.assertEqual(saved.GetTimeSamples(), [0.0, 2.0])
+
+    def test_close_preserves_variant_defaults(self):
+        """Keep samples whose resolved defaults can change with variant selection."""
+        from pxr import Sdf
+
+        viewer = self._make_viewer()
+        prim = viewer.stage.DefinePrim("/root/variants")
+        variants = prim.GetVariantSets().AddVariantSet("choice")
+        for name, value in (("a", 9.0), ("b", 1.0)):
+            variants.AddVariant(name)
+            variants.SetVariantSelection(name)
+            with variants.GetVariantEditContext():
+                prim.CreateAttribute("value", Sdf.ValueTypeNames.Double).Set(value)
+        prim.GetAttribute("value").Set(1.0, 0)
+        prim.GetAttribute("value").Set(1.0, 2)
+        stage = self._save_stage(viewer)
+        saved = stage.GetPrimAtPath("/root/variants")
+        saved.GetVariantSet("choice").SetVariantSelection("a")
+        attr = saved.GetAttribute("value")
+        self.assertEqual(attr.Get(), 9.0)
+        self.assertEqual(attr.Get(1), 1.0)
+        self.assertEqual(attr.GetTimeSamples(), [0.0, 2.0])
+
+    def test_close_preserves_inactive_instancers(self):
+        """Save inactive point, line, and shared-prototype instancers for later reactivation."""
+        viewer = self._make_viewer()
+        viewer.points_as_spheres = True
+        points = wp.array([[1, 0, 0]], dtype=wp.vec3)
+        ends = wp.array([[2, 0, 0]], dtype=wp.vec3)
+        xforms = wp.array([wp.transform_identity()], dtype=wp.transform)
+        viewer.log_points("/group/points", points)
+        viewer.log_lines("/group/lines", points, ends, None)
+        viewer.log_geo("/shape", newton.GeoType.SPHERE, (0.5,), 0, True, hidden=True)
+        viewer.log_instances_point_instancer("/group/batch", "/shape", xforms, None, None, None)
+        viewer.log_instances("/copies", "/shape", xforms, None, None, None)
+        viewer.stage.GetPrimAtPath("/root/group").SetActive(False)
+        stage = self._save_stage(viewer)
+        group = stage.GetPrimAtPath("/root/group")
+        self.assertFalse(group.IsActive())
+        group.SetActive(True)
+        for name, expected in (("points", [[1, 0, 0]]), ("lines", [[1.5, 0, 0]]), ("batch", [[0, 0, 0]])):
+            instancer = UsdGeom.PointInstancer.Get(stage, f"/root/group/{name}")
+            self.assertTrue(instancer)
+            np.testing.assert_allclose(instancer.GetPositionsAttr().Get(0), expected)
+            self.assertTrue(all(stage.GetPrimAtPath(path) for path in instancer.GetPrototypesRel().GetTargets()))
+        self.assertTrue(UsdGeom.Sphere.Get(stage, "/root/shape"))
 
     def _save_stage(self, viewer):
         path = viewer.output_path
@@ -253,8 +361,8 @@ class TestViewerUSD(unittest.TestCase):
         np.testing.assert_allclose(geom.GetDisplayColorAttr().Get(0), [[1, 0, 0], [0, 1, 0], [0, 0, 1]])
 
     def test_preserve_geometry_with_custom_schema(self):
-        """Keep a user-applied collision schema on its original geometry prim."""
-        from pxr import UsdPhysics
+        """Keep registered and unregistered schemas on their original geometry prims."""
+        from pxr import Sdf, UsdPhysics
 
         viewer = self._make_viewer()
         xforms = wp.array([wp.transform_identity()], dtype=wp.transform)
@@ -262,11 +370,24 @@ class TestViewerUSD(unittest.TestCase):
         prim = viewer.stage.GetPrimAtPath("/root/shape")
         UsdPhysics.CollisionAPI.Apply(prim).CreateCollisionEnabledAttr(True)
         viewer.log_instances("/copies", "/shape", xforms, None, None, None)
+        points = wp.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=wp.vec3)
+        indices = wp.array([0, 1, 2], dtype=wp.int32)
+        viewer.log_mesh("/mesh", points, indices, hidden=True)
+        mesh = viewer.stage.GetPrimAtPath("/root/mesh")
+        mesh.AddAppliedSchema("PhysicsDeformablePoseAPI:rest")
+        mesh.CreateAttribute("physics:deformablePose:rest:purposes", Sdf.ValueTypeNames.TokenArray).Set(["bindPose"])
+        bind_points = points.numpy() * 2
+        mesh.CreateAttribute("physics:deformablePose:rest:points", Sdf.ValueTypeNames.Point3fArray).Set(bind_points)
+        viewer.log_instances("/mesh_copies", "/mesh", xforms, None, None, None)
         stage = self._save_stage(viewer)
         for path in ("/root/shape", "/root/copies/instance_0"):
             sphere = UsdGeom.Sphere.Get(stage, path)
             self.assertTrue(sphere)
             self.assertTrue(UsdPhysics.CollisionAPI(sphere.GetPrim()).GetCollisionEnabledAttr().Get())
+        for path in ("/root/mesh", "/root/mesh_copies/instance_0"):
+            mesh = UsdGeom.Mesh.Get(stage, path)
+            self.assertTrue(mesh)
+            np.testing.assert_array_equal(newton.usd.get_deformable_bind_pose(mesh.GetPrim()), bind_points)
 
     @requires("PIL")
     def test_saved_texture_and_instance_material(self):

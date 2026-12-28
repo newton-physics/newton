@@ -282,7 +282,12 @@ class ViewerUSD(ViewerBase):
         paths = []
         layer.Traverse(Sdf.Path.absoluteRootPath, paths.append)
 
+        # Decide from the original composed defaults before authoring any new
+        # defaults that could affect other attributes through references.
+        candidates = []
         for path in paths:
+            if path.ContainsPrimVariantSelection():
+                return
             spec = layer.GetAttributeAtPath(path)
             if spec is None:
                 continue
@@ -302,9 +307,20 @@ class ViewerUSD(ViewerBase):
             if spec.HasInfo("default") and spec.default != value:
                 continue
 
-            spec.default = value
-            for time in times:
-                layer.EraseTimeSample(path, time)
+            attr = self.stage.GetAttributeAtPath(path)
+            if not attr:
+                continue
+            info = attr.GetResolveInfo(Usd.TimeCode.Default())
+            if info.ValueIsBlocked() or (info.GetSource() == Usd.ResolveInfoSourceDefault and attr.Get() != value):
+                continue
+
+            candidates.append((spec, times, value))
+
+        with Sdf.ChangeBlock():
+            for spec, times, value in candidates:
+                spec.default = value
+                for time in times:
+                    layer.EraseTimeSample(spec.path, time)
 
     @staticmethod
     def _is_instance_root_property(name: str) -> bool:
@@ -334,9 +350,11 @@ class ViewerUSD(ViewerBase):
         authored geometry, descendants, or composition dependencies that would
         be affected by moving the geometry under an instance root.
         """
+        from ..usd.utils import get_applied_api_schemas  # noqa: PLC0415
+
         stage = self.stage
         layer = stage.GetRootLayer()
-        if layer.subLayerPaths or not stage.GetSessionLayer().empty:
+        if layer.subLayerPaths:
             return
 
         sources = {prim.GetPath() for state in self._layers.values() for prim in state._meshes.values() if prim}
@@ -365,11 +383,8 @@ class ViewerUSD(ViewerBase):
                     targets = rel.targetPathList.GetAppliedItems()
                 targets = [target.MakeAbsolutePath(path.GetPrimPath()) for target in targets]
                 property_targets.update(target for target in targets if target.IsPropertyPath())
-                if not (
-                    rel
-                    and rel.name == "prototypes"
-                    and stage.GetPrimAtPath(path.GetPrimPath()).IsA(UsdGeom.PointInstancer)
-                ):
+                owner = stage.GetPrimAtPath(path.GetPrimPath()) if rel and rel.name == "prototypes" else None
+                if not (owner and owner.IsA(UsdGeom.PointInstancer)):
                     geometry_prim_targets.update(target for target in targets if target.IsPrimPath())
                 continue
 
@@ -421,7 +436,7 @@ class ViewerUSD(ViewerBase):
             if any(
                 api != "MaterialBindingAPI"
                 for obj in (prim, *children, *instance_prims)
-                for api in obj.GetAppliedSchemas()
+                for api in get_applied_api_schemas(obj)
             ):
                 continue
             # Local descendant or geometry opinions would be hidden by native
@@ -478,8 +493,16 @@ class ViewerUSD(ViewerBase):
 
         This should be called when all logging is complete to ensure the USD file is written.
         """
-        self._finalize_instances()
-        self._collapse_constant_time_samples()
+        # The saved root layer will be reopened without these stage-specific
+        # composition settings, which can hide authored defaults or dependencies.
+        if (
+            self.stage.GetSessionLayer().empty
+            and not self.stage.GetMutedLayers()
+            and self.stage.GetLoadRules() == Usd.StageLoadRules.LoadAll()
+            and self.stage.GetPopulationMask() == Usd.StagePopulationMask.All()
+        ):
+            self._finalize_instances()
+            self._collapse_constant_time_samples()
         self.stage.GetRootLayer().Save()
         self.stage = None
 
