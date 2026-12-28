@@ -16,7 +16,7 @@ def reset_tet_volume_targets_kernel(
     world_mask: wp.array[wp.bool],
     reset_all: bool,
     world_count: int,
-    volume_targets: wp.array[wp.mat33],
+    volume_targets: wp.array[wp.vec3],
 ):
     """Reset projection history for tetrahedra in selected worlds."""
     tid = wp.tid()
@@ -27,7 +27,7 @@ def reset_tet_volume_targets_kernel(
             if reset_world_selected(world, world_mask, world_count):
                 selected = True
     if selected:
-        volume_targets[tid] = wp.identity(3, dtype=float)
+        volume_targets[tid] = wp.vec3(1.0)
 
 
 @wp.kernel
@@ -147,8 +147,8 @@ def _solve_volume_stretches(s: wp.vec3, lower: float, upper: float, small: bool)
 
 
 @wp.func
-def project_tet_volume(F: wp.mat33, previous: wp.mat33):
-    """Return the proper rotation and a feasible SL(3) target from the same SVD.
+def project_tet_volume(F: wp.mat33, previous: wp.vec3):
+    """Return the proper rotation, volume residual and projected principal stretches.
 
     Scalar KKT roots give the compression projection. For expansion, test
     both bracketed branches plus a normalized feasible seed. This is an
@@ -160,49 +160,55 @@ def project_tet_volume(F: wp.mat33, previous: wp.mat33):
     error = F - U * wp.diag(s) * wp.transpose(V)
     if wp.ddot(error, error) > 1.0e-12 * wp.ddot(F, F):
         du, ds, dv = wp.svd3(wp.transpose(U) * F * V)
-        U = U * du
-        s = ds
-        V = V * dv
+        # The second SVD also compounds roundoff in the lengths of the
+        # singular vectors. Remove it before evaluating the stretches.
+        ut = wp.transpose(U * du)
+        vt = wp.transpose(V * dv)
+        for axis in range(3):
+            ut[axis] = wp.normalize(ut[axis])
+            vt[axis] = wp.normalize(vt[axis])
+        U = wp.transpose(ut)
+        V = wp.transpose(vt)
+        s = wp.vec3(wp.length(F * vt[0]), wp.length(F * vt[1]), ds[2])
     # Warp's signed SVD places orientation in the smallest singular value.
     correction = wp.identity(3, dtype=float)
     if wp.determinant(U * wp.transpose(V)) < 0.0:
         correction[2, 2] = -1.0
     rotation = U * correction * wp.transpose(V)
-    Q = rotation
-    residual = F - Q
-    best = wp.ddot(residual, residual)
+    # A small singular value can lose most of its relative precision under rotation.
+    # Recover it from the signed determinant to preserve the input volume.
+    if s[0] * s[1] > 0.0:
+        s[2] = wp.float32(wp.determinant(wp.mat33d(F)) / wp.float64(s[0] * s[1]))
+    target = wp.vec3(1.0)
+    best = wp.length_sq(s - target)
     product = s[0] * s[1] * s[2]
     if product > 1.0:
-        # Only expansion has competing roots. Restore unit volume before
-        # comparing history so SVD roundoff cannot accumulate between steps.
-        _, previous_s, _ = wp.svd3(previous)
-        previous_s[2] = 1.0 / (previous_s[0] * previous_s[1])
-        candidate = U * wp.diag(previous_s) * wp.transpose(V)
-        residual = F - candidate
-        if wp.ddot(residual, residual) < best:
-            Q = candidate
-            best = wp.ddot(residual, residual)
+        # All candidates share the current singular vectors. The Frobenius
+        # distances are therefore just distances between principal stretches.
+        distance = wp.length_sq(s - previous)
+        if distance < best:
+            target = previous
+            best = distance
     if product > 0.0:
-        candidate = F / wp.pow(product, 1.0 / 3.0)
-        residual = F - candidate
-        if wp.ddot(residual, residual) < best:
-            Q = candidate
-            best = wp.ddot(residual, residual)
+        candidate = s / wp.pow(product, 1.0 / 3.0)
+        candidate[2] = 1.0 / (candidate[0] * candidate[1])
+        distance = wp.length_sq(s - candidate)
+        if distance < best:
+            target = candidate
+            best = distance
     for branch in range(2):
         small = branch == 1
         lower, upper, active = _volume_multiplier_bracket(s, product, small)
         if active:
             roots = _solve_volume_stretches(s, lower, upper, small)
-            if product > 0.0 and product <= 1.0:
-                # Apply the increment to preserve large, nearly unchanged components.
-                candidate = F + U * wp.diag(roots - s) * wp.transpose(V)
-            else:
-                candidate = U * wp.diag(roots) * wp.transpose(V)
-            residual = F - candidate
-            if wp.ddot(residual, residual) < best:
-                Q = candidate
-                best = wp.ddot(residual, residual)
-    return rotation, Q
+            distance = wp.length_sq(s - roots)
+            if distance < best:
+                target = roots
+                best = distance
+    # Form F - Q directly. Adding a tiny correction to F and subtracting
+    # the rounded matrix again loses the restoring force along a short axis.
+    residual = U * wp.diag(s - target) * wp.transpose(V)
+    return rotation, residual, target
 
 
 @wp.func
@@ -225,7 +231,7 @@ def eval_tet_constraint_kernel(
     tet_indices: wp.array2d[wp.int32],
     tet_poses: wp.array[wp.mat33],
     tet_materials: wp.array2d[float],
-    volume_targets: wp.array[wp.mat33],
+    volume_targets: wp.array[wp.vec3],
     # outputs
     forces: wp.array[wp.vec3],
 ):
@@ -233,14 +239,14 @@ def eval_tet_constraint_kernel(
     tid = wp.tid()
     inv_dm = tet_poses[tid]
     F = tet_deformation_gradient(pos, tet_indices, tet_poses, tid)
-    rotation, target = project_tet_volume(F, volume_targets[tid])
+    rotation, volume_residual, target = project_tet_volume(F, volume_targets[tid])
 
     volume = 1.0 / (6.0 * wp.determinant(inv_dm))
     mu = tet_materials[tid, 0]
     lam = tet_materials[tid, 1]
     stress = (2.0 * mu * volume) * (F - rotation)
     volume_targets[tid] = target
-    stress += (3.0 * lam * volume) * (F - target)
+    stress += (3.0 * lam * volume) * volume_residual
 
     for i in range(4):
         gradient = -(inv_dm[0] + inv_dm[1] + inv_dm[2]) if i == 0 else inv_dm[i - 1]

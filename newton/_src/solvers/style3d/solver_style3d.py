@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from enum import IntFlag
 from typing import Any
 
+import numpy as np
 import warp as wp
 
 from ...core.types import override
@@ -529,7 +530,8 @@ class SolverStyle3D(SolverBase):
                 particles and the model is missing Style3D custom attributes.
             NotImplementedError: If any active particle in the model has
                 :attr:`~newton.ParticleFlags.KINEMATIC`, even with :attr:`Dynamics.AFFINE_BODY`.
-            ValueError: If ``dynamics`` contains unsupported flags, or affine body dynamics
+            ValueError: If a soft grid or mesh uses nonzero surface ``tri_ke`` or ``tri_ka``,
+                ``dynamics`` contains unsupported flags, or affine body dynamics
                 are selected for a model with ROD joints or D6 joints with more than
                 three linear or three angular axes.
         """
@@ -580,8 +582,8 @@ class SolverStyle3D(SolverBase):
         self.config = config
         self._tet_volume_targets = wp.full(
             model.tet_count if enable_deformable else 0,
-            wp.mat33(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
-            dtype=wp.mat33,
+            wp.vec3(1.0),
+            dtype=wp.vec3,
             device=model.device,
         )
         # Number of DOF blocks in the linear system, with three scalar DOFs per block.
@@ -1173,6 +1175,24 @@ class SolverStyle3D(SolverBase):
             )
         )
 
+    def _validate_volume_surface_stiffness(self, model: Model, tri_indices: np.ndarray) -> None:
+        """Check generated volume surfaces without rejecting cloth's generic material defaults."""
+        if not model.volume_count:
+            return
+        faces = tri_indices[np.any(model.tri_materials.numpy()[:, :2] != 0.0, axis=1)]
+        if not len(faces):
+            return
+
+        # Soft grids and meshes record the particle range they own, unlike individual tets.
+        volume = np.full(self._particle_count, -1, dtype=np.int32)
+        starts = model.volume_particle_start.numpy()
+        ends = model.volume_particle_end.numpy()
+        for index, (start, end) in enumerate(zip(starts, ends, strict=True)):
+            volume[start:end] = index
+        owners = volume[faces]
+        if np.any((owners[:, 0] >= 0) & np.all(owners == owners[:, :1], axis=1)):
+            raise ValueError("Style3D requires tri_ke=0.0 and tri_ka=0.0 on soft grid and mesh surfaces.")
+
     def _precompute(self, model: Model):
         with wp.ScopedTimer("SolverStyle3D::precompute()", active=wp.config.log_level <= wp.LOG_INFO):
             if self._particle_count == 0:
@@ -1204,6 +1224,12 @@ class SolverStyle3D(SolverBase):
             tet_indices = model.tet_indices.numpy() if model.tet_count > 0 else []
             tet_poses = model.tet_poses.numpy() if model.tet_count > 0 else []
             tet_materials = model.tet_materials.numpy() if model.tet_count > 0 else []
+            if model.tet_count:
+                # In coupled mode the matrix also has affine rows, but tet kernels only see particles.
+                if tet_indices.min() < 0 or tet_indices.max() >= self._particle_count:
+                    raise ValueError("Tetrahedral PD indices must reference existing particles.")
+                self._validate_volume_surface_stiffness(model, tri_indices)
+                self.collision.set_tet_topology(tet_indices, tri_indices)
 
             def assemble(max_neighbors):
                 """Assemble from scratch so failed attempts never contribute partial entries."""
