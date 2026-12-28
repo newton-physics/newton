@@ -347,19 +347,33 @@ class TestViewerUSD(unittest.TestCase):
             np.testing.assert_allclose(builder.shape_transform[shape], expected_xform, atol=1.0e-6)
 
     def test_point_instancer_shares_wrapped_geometry(self):
-        """Preserve point-instancer bounds when the same source is natively instanced."""
-        viewer = self._make_viewer()
+        """Preserve native instances and point-instancer bounds with either edit target."""
         xforms = wp.array([wp.transform_identity(), wp.transform((2, 0, 0), wp.quat_identity())], dtype=wp.transform)
+        for geo_type, scale in ((newton.GeoType.SPHERE, (0.5,)), (newton.GeoType.BOX, (0.5, 0.5, 0.5))):
+            for use_session in (False, True):
+                with self.subTest(geo_type=geo_type, use_session=use_session):
+                    viewer = self._make_viewer()
+                    viewer.log_geo("/shape", geo_type, scale, 0, True)
+                    viewer.log_instances("/copies", "/shape", xforms, None, None, None)
+                    viewer.log_instances_point_instancer("/batch", "/shape", xforms, None, None, None)
 
-        viewer.log_geo("/shape", newton.GeoType.SPHERE, (0.5,), 0, True)
-        viewer.log_instances("/copies", "/shape", xforms, None, None, None)
-        viewer.log_instances_point_instancer("/batch", "/shape", xforms, None, None, None)
-        stage = self._save_stage(viewer)
-        inst = UsdGeom.PointInstancer.Get(stage, "/root/batch")
-        self.assertTrue(stage.GetPrimAtPath("/root/copies/instance_0").IsInstance())
-        np.testing.assert_allclose(
-            UsdGeom.PointInstancer.ComputeExtentAtTime(inst, 0, 0), [[-0.5, -0.5, -0.5], [2.5, 0.5, 0.5]]
-        )
+                    live_stage = viewer.stage
+                    session = live_stage.GetSessionLayer()
+                    if use_session:
+                        live_stage.SetEditTarget(session)
+                    self.assertTrue(session.empty)
+                    stage = self._save_stage(viewer)
+                    roots = [stage.GetPrimAtPath(f"/root/copies/instance_{i}") for i in range(2)]
+                    self.assertTrue(all(root.IsInstance() for root in roots))
+                    self.assertEqual(roots[0].GetPrototype(), roots[1].GetPrototype())
+                    self.assertTrue(session.empty)
+                    for root in roots:
+                        self.assertTrue(stage.GetRootLayer().GetPrimAtPath(root.GetPath()).instanceable)
+                    inst = UsdGeom.PointInstancer.Get(stage, "/root/batch")
+                    np.testing.assert_allclose(
+                        UsdGeom.PointInstancer.ComputeExtentAtTime(inst, 0, 0),
+                        [[-0.5, -0.5, -0.5], [2.5, 0.5, 0.5]],
+                    )
 
     def test_preserve_geometry_property_dependency(self):
         """Preserve property targets while allowing instancing for root properties."""

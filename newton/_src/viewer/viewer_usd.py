@@ -488,8 +488,9 @@ class ViewerUSD(ViewerBase):
                     for prop in properties:
                         spec.RemoveProperty(prop)
                     spec.typeName = "Xform"
-            for instance in instance_prims:
-                instance.SetInstanceable(True)
+            # Author in the saved layer regardless of the stage's current edit target.
+            for path in instances:
+                layer.GetPrimAtPath(path).instanceable = True
 
     @override
     def close(self):
