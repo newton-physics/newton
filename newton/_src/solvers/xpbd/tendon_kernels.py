@@ -19,7 +19,7 @@ from ..tendon_kernels import (
     tendon_damping_bounds,
     tendon_damping_tangent,
     tendon_damping_tension,
-    tendon_material_tension,
+    tendon_elongation,
     tendon_segment_length_rate,
 )
 
@@ -65,7 +65,8 @@ def update_tendon_diagnostics(
     attachment_l = seg_attachment_l[seg]
     attachment_r = seg_attachment_r[seg]
     length = wp.length(attachment_r - attachment_l)
-    seg_material_tension[seg] = tendon_material_tension(length, seg_rest_length[seg], compliance)
+    elongation = tendon_elongation(elasticity, seg, length, seg_rest_length[seg])
+    seg_material_tension[seg] = wp.max(elongation, 0.0) / wp.max(compliance, 1.0e-30)
     length_rate = tendon_segment_length_rate(
         body_q,
         body_qd,
@@ -81,7 +82,7 @@ def update_tendon_diagnostics(
     )
     damping = seg_damping[seg]
     seg_damping_tension[seg] = tendon_damping_tension(
-        length - seg_rest_length[seg],
+        elongation,
         extension_start[seg],
         tendon_damping_bounds(damping * length_rate, damping, other_rates[seg]),
         damping / dt,
@@ -178,13 +179,13 @@ def solve_tendon_stretch(
     d = seg_length[seg]
 
     # Keep the signed gap so slack can release an accumulated multiplier.
-    err = d - rest
+    err = tendon_elongation(elasticity, seg, d, rest)
     if d <= 1.0e-8:
         seg_lambda[seg] = 0.0
         seg_delta_lambda[seg] = 0.0
         return
 
-    material_tension = tendon_material_tension(d, rest, compliance)
+    material_tension = wp.max(err, 0.0) / wp.max(compliance, 1.0e-30)
     seg_material_tension[seg] = material_tension
 
     # constraint direction

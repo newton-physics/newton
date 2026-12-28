@@ -1,0 +1,1 @@
+Remove a private re-export module left behind when the tri-mesh collision module moved to newton._src.geometry.

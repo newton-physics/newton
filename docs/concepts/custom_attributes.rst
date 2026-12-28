@@ -1129,6 +1129,127 @@ out-of-range value raises a ``ValueError`` that names the attribute, the row,
 and the row's label when the frequency declares a
 :attr:`~newton.ModelBuilder.CustomFrequency.label_attribute`.
 
+Lifecycle Hooks
+---------------
+
+``references`` covers values that only need an index offset. Rows whose
+meaning depends on body frames, on placement transforms, or on other rows can
+declare callbacks on :class:`~newton.ModelBuilder.CustomAttribute` instead. The
+builder calls them at fixed points and passes the data it already computed, so
+the code that owns the attribute also owns its merge and collapse behavior:
+
+* :attr:`~newton.ModelBuilder.CustomAttribute.reference_value_transformer`
+  remaps the stored values of one attribute for each merged copy, for example
+  when the referenced entity kind differs per row.
+* :attr:`~newton.ModelBuilder.CustomAttribute.merge_handler` runs once after
+  ``add_builder()``, ``add_world()``, or ``replicate()`` merged all copies. It
+  receives the destination row ranges and placement transforms of every copy.
+* :attr:`~newton.ModelBuilder.CustomAttribute.collapse_fixed_joints_handler`
+  runs during :meth:`~newton.ModelBuilder.collapse_fixed_joints`, after bodies
+  and joints were rebuilt and before body and joint references are rewritten.
+  It receives the body and joint remaps and the transform of every merged body
+  into its new parent.
+* :attr:`~newton.ModelBuilder.CustomAttribute.preserve_referenced_bodies` keeps
+  every body that the attribute references from being merged into the world,
+  so data stored in that body's frame stays valid.
+* :attr:`~newton.ModelBuilder.CustomAttribute.loop_joint_resolver` reports
+  joints that close a kinematic loop, so they do not form weld groups for the
+  parent-child collision filter.
+
+Each distinct callback runs once per operation, even when several attributes
+declare it. The following attribute stores a point in the frame of a body, or
+in the world frame for rows without a body. Collapsing the fixed joint moves the
+point into the frame of the surviving body, and adding the builder with a
+transform moves the world-frame points with it:
+
+.. testcode:: custom-hooks
+
+   import newton
+   import warp as wp
+
+
+   def collapse_points(builder, context):
+       points = builder.custom_attributes["demo:link_point"].values
+       bodies = builder.custom_attributes["demo:link_body"].values
+       for row, body in enumerate(bodies):
+           if body in context["body_merged_transform"]:
+               transform = context["body_merged_transform"][body]
+               points[row] = wp.transform_point(transform, points[row])
+
+
+   def place_world_points(destination, context):
+       source = context["builder"]
+       row_count = context["custom_frequency_counts"]["demo:link"]
+       bodies = source.custom_attributes["demo:link_body"].values
+       points = destination.custom_attributes["demo:link_point"].values
+       starts = context["custom_frequency_starts"]["demo:link"]
+       for copy, xform in zip(context["moved_copies"], context["moved_xforms"]):
+           placement = wp.transform(xform[:3], xform[3:])
+           for row in range(row_count):
+               if bodies[row] < 0:
+                   index = int(starts[copy]) + row
+                   points[index] = wp.transform_point(placement, points[index])
+
+
+   def make_robot():
+       builder = newton.ModelBuilder()
+       builder.add_custom_frequency(
+           newton.ModelBuilder.CustomFrequency(name="link", namespace="demo")
+       )
+       builder.add_custom_attribute(
+           newton.ModelBuilder.CustomAttribute(
+               name="link_body",
+               namespace="demo",
+               frequency="demo:link",
+               dtype=wp.int32,
+               default=-1,
+               references="body",
+               preserve_referenced_bodies=True,
+           )
+       )
+       builder.add_custom_attribute(
+           newton.ModelBuilder.CustomAttribute(
+               name="link_point",
+               namespace="demo",
+               frequency="demo:link",
+               dtype=wp.vec3,
+               collapse_fixed_joints_handler=collapse_points,
+               merge_handler=place_world_points,
+           )
+       )
+       base = builder.add_link(mass=1.0)
+       tip = builder.add_link(mass=1.0)
+       hinge = builder.add_joint_revolute(parent=-1, child=base, axis=(0.0, 0.0, 1.0))
+       weld = builder.add_joint_fixed(
+           parent=base,
+           child=tip,
+           parent_xform=wp.transform((0.5, 0.0, 0.0), wp.quat_identity()),
+       )
+       builder.add_articulation([hinge, weld])
+       builder.add_custom_values(
+           **{"demo:link_body": tip, "demo:link_point": wp.vec3(0.1, 0.0, 0.0)}
+       )
+       builder.add_custom_values(
+           **{"demo:link_body": -1, "demo:link_point": wp.vec3(0.0, 0.0, 1.0)}
+       )
+       return builder
+
+
+   robot = make_robot()
+   robot.collapse_fixed_joints()
+   assert robot.custom_attributes["demo:link_body"].values == [0, -1]
+   assert robot.custom_attributes["demo:link_point"].values[0] == wp.vec3(0.6, 0.0, 0.0)
+
+   scene = newton.ModelBuilder()
+   scene.add_builder(make_robot(), xform=wp.transform((2.0, 0.0, 0.0), wp.quat_identity()))
+   assert scene.custom_attributes["demo:link_point"].values[1] == wp.vec3(2.0, 0.0, 1.0)
+
+Callbacks may update the builder's custom attribute values in place. They must
+treat the source builder passed to a merge handler as read-only.
+:class:`~newton.solvers.SolverMuJoCo` uses these hooks for its equality
+constraints, which store anchors in body frames and target either joints or
+tendons.
+
 Querying Counts
 ---------------
 

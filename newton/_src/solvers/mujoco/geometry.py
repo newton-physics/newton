@@ -68,7 +68,7 @@ def build_shape_layout(
     body_count = model.body_count // model.world_count
     local_bodies = bodies.copy()
     local_bodies[bodies >= 0] %= body_count
-    attrs = model.mujoco
+    attrs = getattr(model, "mujoco", None)
     condim = resolve_shape_condim(model)
     priority = (
         attrs.geom_priority.numpy() if hasattr(attrs, "geom_priority") else np.zeros(model.shape_count, dtype=int)

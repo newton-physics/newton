@@ -186,10 +186,110 @@ class CustomAttribute:
     Mutually exclusive with :attr:`references`; the callback owns reference remapping.
     """
 
+    preserve_referenced_bodies: bool = field(default=False, kw_only=True)
+    """Keep the bodies this attribute references out of the world in fixed-joint collapse.
+
+    Applies only to attributes that declare ``references="body"``. When ``True``,
+    :meth:`ModelBuilder.collapse_fixed_joints` does not merge a body referenced by
+    any row of this attribute into the world, so the reference keeps a body frame
+    instead of becoming ``-1``. Use it for rows that store data in a body's local
+    frame, such as constraint anchors.
+    """
+
+    merge_handler: Callable[[ModelBuilder, dict[str, Any]], None] | None = field(default=None, kw_only=True)
+    """Callback that fixes up merged rows after :meth:`ModelBuilder.add_builder`,
+    :meth:`ModelBuilder.add_world`, or :meth:`ModelBuilder.replicate`.
+
+    Use this for merge behavior that :attr:`references` and
+    :attr:`reference_value_transformer` cannot express, such as placing
+    world-frame data with each copy's transform or renumbering IDs against
+    the destination's existing rows. The destination builder invokes
+    ``merge_handler(destination, context)`` once per merge call, after every
+    entity and custom attribute of all copies was merged. Each distinct
+    handler runs once per call, even when several attributes of the source
+    builder declare it. All arrays in ``context`` have one entry per copy, in
+    copy order:
+
+    - ``"builder"`` (:class:`ModelBuilder`): The source builder. Treat it as
+      read-only.
+    - ``"copy_count"`` (``int``): Number of copies merged by this call.
+    - ``"worlds"`` (``np.ndarray[int64]``): Destination world of each copy,
+      ``-1`` for global copies.
+    - ``"label_prefixes"`` (``Sequence[str | None]``): Label prefix of each copy.
+    - ``"entity_counts"`` (``dict[str, int]``): Number of entities each copy
+      adds, per built-in entity kind.
+    - ``"entity_starts"`` (``dict[str, np.ndarray[int64]]``): Destination index
+      of the first row of each copy, per built-in entity kind. The keys match
+      ``"entity_offsets"`` of :attr:`reference_value_transformer`.
+    - ``"custom_frequency_counts"`` (``dict[str, int]``): Number of rows each
+      copy adds, per custom frequency of the source builder.
+    - ``"custom_frequency_starts"`` (``dict[str, np.ndarray[int64]]``):
+      Destination index of the first row of each copy, per custom frequency
+      of the source builder.
+    - ``"moved_copies"`` (``np.ndarray[int64]``): Indices of the copies placed
+      with a non-identity transform.
+    - ``"moved_xforms"`` (``np.ndarray[float32]``, shape ``[len(moved_copies), 7]``):
+      The placement transform of each moved copy as ``(px, py, pz, qx, qy, qz, qw)``.
+    """
+
+    collapse_fixed_joints_handler: Callable[[ModelBuilder, dict[str, Any]], None] | None = field(
+        default=None, kw_only=True
+    )
+    """Callback that fixes up rows when :meth:`ModelBuilder.collapse_fixed_joints` merges bodies.
+
+    Use this when rows store data that depends on body frames or on the
+    existence of joints, for example a point expressed in a body's local frame.
+    The builder invokes ``collapse_fixed_joints_handler(builder, context)``
+    once per call, for every distinct handler its attributes declare. The
+    callback runs after bodies, joints, and built-in-frequency custom
+    attributes were rebuilt, but before values of attributes that declare
+    ``references="body"`` or ``references="joint"`` are rewritten, so those
+    values still hold the original indices. ``context`` contains:
+
+    - ``"body_remap"`` (``dict[int, int]``): New index of every retained
+      original body. ``-1`` maps to ``-1``.
+    - ``"joint_remap"`` (``dict[int, int]``): New index of every retained
+      original joint. Removed joints are absent.
+    - ``"articulation_remap"`` (``dict[int, int]``): New index of every
+      retained original articulation.
+    - ``"body_merged_parent"`` (``dict[int, int]``): For every removed original
+      body, the original index of the retained body it was merged into, or
+      ``-1`` for the world. Look up its new index in ``body_remap``.
+    - ``"body_merged_transform"`` (``dict[int, wp.transform]``): For every
+      removed original body, the transform from its frame to the frame of the
+      body it was merged into.
+    - ``"verbose"`` (``bool``): The ``verbose`` argument of the call.
+
+    After the callback returns, references to bodies follow merges to the
+    surviving body and references to removed joints become ``-1``.
+    """
+
+    loop_joint_resolver: Callable[[ModelBuilder], Iterable[int]] | None = field(default=None, kw_only=True)
+    """Callback that returns the joints this attribute's rows mark as loop closures.
+
+    Such joints close a kinematic loop and never place a body, even when they
+    are a body's first joint to the world. :class:`ModelBuilder` keeps them out
+    of the kinematic tree that forms the weld groups of its parent-child
+    collision filter, and :meth:`ModelBuilder.collapse_fixed_joints` does not
+    warn that collapsing opens their loops; the rows that declare them handle
+    removed joints in their :attr:`collapse_fixed_joints_handler`. The builder
+    calls ``loop_joint_resolver(builder)`` and expects joint indices in
+    ``[0, builder.joint_count)``.
+    """
+
     def __post_init__(self):
         """Initialize default values and validate dtype compatibility."""
         if self.references is not None and self.reference_value_transformer is not None:
             raise ValueError("references and reference_value_transformer cannot both be specified.")
+        for name in ("merge_handler", "collapse_fixed_joints_handler", "loop_joint_resolver"):
+            callback = getattr(self, name)
+            if callback is not None and not callable(callback):
+                raise TypeError(f"{name} must be callable or None, got {type(callback).__name__}")
+        if (
+            self.preserve_referenced_bodies
+            and Model._normalize_attribute_reference(self.references) != Model.AttributeFrequency.BODY
+        ):
+            raise ValueError("preserve_referenced_bodies requires references='body'.")
         # Allow str dtype for string attributes (stored as Python lists, not warp arrays)
         if self.dtype is not str:
             # ensure dtype is a valid Warp dtype

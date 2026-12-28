@@ -83,7 +83,13 @@ from ..kinematics.constraints import get_max_constraints_per_world
 from ..kinematics.jacobians import ColMajorSparseConstraintJacobians, DenseSystemJacobians, SparseSystemJacobians
 from ..kinematics.limits import LimitsKamino
 from ..linalg import DenseLinearOperatorData, DenseSquareMultiLinearInfo, LinearSolverType
-from ..linalg.blas import _make_masked_zero_kernel_1d, zero_dense_blocks
+from ..linalg.blas import (
+    _make_masked_zero_kernel_1d,
+    block_sparse_gemv,
+    block_sparse_matvec,
+    block_sparse_transpose_matvec,
+    zero_dense_blocks,
+)
 from ..linalg.core import dense_matrix_layout, validate_dense_matrix_shape
 from ..linalg.linear import IterativeSolver
 from ..linalg.sparse_matrix import BlockDType, BlockSparseMatrices
@@ -984,7 +990,9 @@ def _scale_row_vector_kernel(
 
 
 @functools.cache
-def _make_block_sparse_gemv_regularization_kernel(alpha: wp.float32, coupled_rows: bool = False):
+def _make_block_sparse_gemv_regularization_kernel(
+    alpha: wp.float32, coupled_rows: bool, deterministic: wp.DeterministicMode
+):
     # Note: this kernel factory allows to optimize for the common case alpha = 1.0. In use cases where
     # alpha changes over time, this would need to be revisited (to avoid multiple recompilations).
     # With ``coupled_rows``, the regularization also adds the joint-space couplings of decoupled
@@ -992,7 +1000,8 @@ def _make_block_sparse_gemv_regularization_kernel(alpha: wp.float32, coupled_row
     @wp.kernel(
         module="unique",
         module_options={
-            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "deterministic": deterministic,
+            "deterministic_max_records": 0,
             "enable_backward": False,
             "default_grid_stride": False,
         },
@@ -1906,6 +1915,8 @@ class BlockSparseMatrixFreeDelassusOperator(BlockSparseLinearOperators[wp.float3
         jacobians: SparseSystemJacobians | None = None,
         solver: LinearSolverType = None,
         solver_kwargs: dict[str, Any] | None = None,
+        *,
+        deterministic: wp.DeterministicMode = wp.DeterministicMode.NOT_GUARANTEED,
     ):
         """
         Creates a Delassus operator for the given model.
@@ -1928,8 +1939,14 @@ class BlockSparseMatrixFreeDelassusOperator(BlockSparseLinearOperators[wp.float3
             solver: The solver type to use for linear systems defined by the Delassus operator.
                 Must be a subclass of `IterativeSolver`.
             solver_kwargs: Additional keyword arguments to pass to the solver constructor.
+            deterministic: Execution mode for this operator's sparse products.
         """
         super().__init__()
+        self._product_mode = deterministic
+        if deterministic != wp.DeterministicMode.NOT_GUARANTEED:
+            self.Ax_op = functools.partial(block_sparse_matvec, deterministic=deterministic)
+            self.ATy_op = functools.partial(block_sparse_transpose_matvec, deterministic=deterministic)
+            self.gemv_op = functools.partial(block_sparse_gemv, deterministic=deterministic)
 
         # self.bsm represents the constraint Jacobian
         self._model: ModelKamino | None = None
@@ -2962,7 +2979,7 @@ class BlockSparseMatrixFreeDelassusOperator(BlockSparseLinearOperators[wp.float3
             y.zero_()
             # Compute y <- (P @ J @ M^-1) @ v + diag(eta) @ x
             wp.launch(
-                kernel=_make_block_sparse_gemv_regularization_kernel(1.0, coupled_rows=coupled_rows),
+                kernel=_make_block_sparse_gemv_regularization_kernel(1.0, coupled_rows, self._product_mode),
                 dim=(self.bsm.num_matrices, self.bsm.max_of_num_nzb),
                 inputs=[
                     self.bsm.dims,
@@ -3040,7 +3057,7 @@ class BlockSparseMatrixFreeDelassusOperator(BlockSparseLinearOperators[wp.float3
 
             # Compute y <- alpha * (P @ J @ M^-1) @ v + y + alpha * diag(eta) @ x
             wp.launch(
-                kernel=_make_block_sparse_gemv_regularization_kernel(alpha, coupled_rows=coupled_rows),
+                kernel=_make_block_sparse_gemv_regularization_kernel(alpha, coupled_rows, self._product_mode),
                 dim=(self.bsm.num_matrices, self.bsm.max_of_num_nzb),
                 inputs=[
                     self.bsm.dims,

@@ -2609,6 +2609,80 @@ def test_shared_solver_globalizes_external_multiworld_colliders(test, device):
     test.assertEqual(np.unique(collider.face_material_index.numpy()).shape[0], 2)
 
 
+def test_multiworld_masked_reset_uses_external_collider_body_world(test, device):
+    """Verify masked reset selects external collider bodies by the collider model's worlds."""
+    external_builder = newton.ModelBuilder(up_axis=newton.Axis.Y, gravity=(0.0, 0.0, 0.0))
+    local_builder = newton.ModelBuilder(up_axis=newton.Axis.Y, gravity=(0.0, 0.0, 0.0))
+    body = local_builder.add_body(xform=wp.transform(wp.vec3(0.0, 1.0, 0.0), wp.quat_identity()))
+    local_builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+    external_builder.add_world(local_builder)
+    external_builder.add_world(local_builder)
+    external_model = external_builder.finalize(device=device)
+    external_body_world = external_model.body_world.numpy()
+    np.testing.assert_array_equal(external_body_world, (0, 1))
+
+    # Particle models whose own body-to-world map differs from the collider model's:
+    # global bodies with mismatched/matching counts, then no bodies at all.
+    # Reject invalid pose counts before a masked reset can read out of bounds.
+    for particle_body_count, separate_worlds in ((3, True), (2, True), (0, True), (2, False)):
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Y, gravity=(0.0, 0.0, 0.0))
+        for _ in range(particle_body_count):
+            builder.add_body()
+        if separate_worlds:
+            model = _make_two_world_particle_model(device, builder=builder)
+        else:
+            # External collider worlds do not share the single-world solver namespace.
+            SolverImplicitMPM.register_custom_attributes(builder)
+            builder.add_world(_make_mpm_particle_builder(gravity=(0.0, 0.0, 0.0)))
+            model = builder.finalize(device=device)
+        np.testing.assert_array_equal(model.body_world.numpy(), np.full(particle_body_count, -1))
+
+        config = _make_mpm_config()
+        config.separate_worlds = separate_worlds
+        if not separate_worlds:
+            config.collider_basis = "pic"
+            config.strain_basis = "pic"
+        solver = SolverImplicitMPM(model, config)
+        solver.setup_collider(model=external_model)
+        state = model.state()
+        if particle_body_count == 3:
+            previous = solver._last_step_data.body_q_prev.numpy().copy()
+            for mask in (None, wp.array((True, True, True), dtype=wp.bool, device=device)):
+                with test.assertRaisesRegex(ValueError, r"state.body_q has shape .* expected \(2,\)"):
+                    solver.reset(state, world_mask=mask)
+                np.testing.assert_array_equal(solver._last_step_data.body_q_prev.numpy(), previous)
+        if particle_body_count == 0:
+            test.assertIsNone(state.body_q)
+            solver.reset(state)
+            with test.assertRaisesRegex(ValueError, r"state.body_q must be a Warp array"):
+                solver.reset(state, world_mask=wp.array((True, True, True), dtype=wp.bool, device=device))
+        state.body_q = wp.clone(external_model.body_q)
+        solver.reset(state)
+
+        body_q = state.body_q.numpy()
+        body_q[:, 0] += 1.0
+        state.body_q.assign(body_q)
+        marker = np.zeros_like(body_q)
+        body_q_prev = solver._last_step_data.body_q_prev
+
+        masks = (
+            (((False, True, False), 1), ((False, False, True), -1))
+            if separate_worlds
+            else (((True, True), -1), ((True, False), 0), ((False, True), -1))
+        )
+        reset_worlds = external_body_world if separate_worlds else np.full(external_model.body_count, -1)
+        for world_mask, selected_world in masks:
+            body_q_prev.assign(marker)
+            solver.reset(state, world_mask=wp.array(world_mask, dtype=wp.bool, device=device))
+            expected = marker.copy()
+            expected[reset_worlds == selected_world] = body_q[reset_worlds == selected_world]
+            np.testing.assert_array_equal(
+                body_q_prev.numpy(),
+                expected,
+                err_msg=f"particle_body_count={particle_body_count}, world_mask={world_mask}",
+            )
+
+
 def test_pic_strain_basis_empty_cells(test, device):
     """Construct and step a particle-based strain basis on grids with empty cells.
 
@@ -3021,6 +3095,46 @@ def test_proxy_particle_gravity_is_not_coupling_feedback(test, device):
         expected_velocity = np.array([0.0, 0.0, step * gravity * dt])
         np.testing.assert_allclose(state_1.particle_qd.numpy()[0], expected_velocity, atol=1.0e-4)
         state_0, state_1 = state_1, state_0
+
+
+def test_proxy_mass_scale_with_kinematic_collider(test, device):
+    """A kinematic collider must not freeze the mass of another proxy at its pre-coupling value."""
+    builder = _make_mpm_particle_builder(dimensions=(1, 1, 1))
+    dynamic = builder.add_body()
+    kinematic = builder.add_body(is_kinematic=True)
+    bodies = [dynamic, kinematic]
+    for body in bodies:
+        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+    model = builder.finalize(device=device)
+    coupled = SolverCoupledProxy(
+        model=model,
+        entries=[
+            SolverCoupled.Entry(name="rigid", solver=SolverSemiImplicit, bodies=bodies),
+            SolverCoupled.Entry(
+                name="mpm",
+                solver=lambda view: SolverImplicitMPM(view, _make_mpm_config()),
+                particles=range(model.particle_count),
+            ),
+        ],
+        coupling=SolverCoupledProxy.Config(
+            proxies=[SolverCoupledProxy.Proxy(source="rigid", destination="mpm", bodies=bodies, mass_scale=10.0)]
+        ),
+    )
+    solver = coupled.solver("mpm")
+    expected = 10.0 * model.body_mass.numpy()[dynamic]
+    np.testing.assert_allclose(solver._mpm_model.collider_body_mass.numpy(), [expected, 0.0])
+
+    # An explicit override remains authoritative even on a subsequent proxy mass refresh.
+    override = wp.full_like(model.body_mass, value=3.0)
+    solver.setup_collider(body_mass=override)
+    coupled.notify_model_changed(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
+    np.testing.assert_array_equal(solver._mpm_model.collider_body_mass.numpy(), [3.0, 3.0])
+
+    # The parent model is external to the MPM view. Its massless kinematic body needs no masking.
+    model.body_mass.assign([1.0, 0.0])
+    solver.setup_collider(model=model)
+    model.body_mass.assign([2.0, 0.0])
+    np.testing.assert_array_equal(solver._mpm_model.collider_body_mass.numpy(), [2.0, 0.0])
 
 
 def test_proxy_rewind_leaves_rigid_colliders_alone(test, device):
@@ -4081,6 +4195,13 @@ add_function_test(
 
 add_function_test(
     TestImplicitMPM,
+    "test_multiworld_masked_reset_uses_external_collider_body_world",
+    test_multiworld_masked_reset_uses_external_collider_body_world,
+    devices=basic_devices,
+)
+
+add_function_test(
+    TestImplicitMPM,
     "test_pic_strain_basis_empty_cells",
     test_pic_strain_basis_empty_cells,
     devices=devices,
@@ -4118,6 +4239,14 @@ add_function_test(
     TestImplicitMPM,
     "test_proxy_particle_gravity_is_not_coupling_feedback",
     test_proxy_particle_gravity_is_not_coupling_feedback,
+    devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestImplicitMPM,
+    "test_proxy_mass_scale_with_kinematic_collider",
+    test_proxy_mass_scale_with_kinematic_collider,
     devices=devices,
     check_output=False,
 )
@@ -4212,7 +4341,34 @@ add_function_test(
     TestImplicitMPM, "test_flow_rule_empty_node_viscosity", test_flow_rule_empty_node_viscosity, devices=devices
 )
 
+
+def test_ellipsoid_collider_impulse(test, device):
+    """Support ``GeoType.ELLIPSOID`` colliders and accumulate finite contact impulses."""
+    builder = _make_mpm_particle_builder(gravity=(0.0, -9.81, 0.0), velocity=(0.0, -1.0, 0.0))
+    body = builder.add_body(xform=wp.transform((0.05, -0.12, 0.05), wp.quat_identity()), mass=1.0)
+    builder.add_shape_ellipsoid(body, rx=0.35, ry=0.12, rz=0.25)
+    model = builder.finalize(device=device)
+
+    config = _make_mpm_config(grid_type="sparse")
+    solver, state = _step_mpm(model, config, step_count=8, dt=0.01)
+
+    end_pos = state.particle_q.numpy()
+    test.assertTrue(np.isfinite(end_pos).all())
+    test.assertGreater(float(np.min(end_pos[:, 1])), -0.05)
+
+    impulses, _positions, collider_ids = solver.collect_collider_impulses(state)
+    impulses_np = impulses.numpy()
+    collider_ids_np = collider_ids.numpy()
+    active = np.flatnonzero(collider_ids_np == body)
+    test.assertGreater(active.size, 0)
+    test.assertTrue(np.isfinite(impulses_np[active]).all())
+    test.assertLess(float(np.sum(impulses_np[active, 1])), 0.0)
+
+
 add_function_test(TestImplicitMPM, "test_inactive_viscous_particles", test_inactive_viscous_particles, devices=devices)
+add_function_test(
+    TestImplicitMPM, "test_ellipsoid_collider_impulse", test_ellipsoid_collider_impulse, devices=basic_devices
+)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2, failfast=True)

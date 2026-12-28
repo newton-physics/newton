@@ -30,6 +30,7 @@ from ..sim.model import Model
 from ..solvers.mujoco import dcmotor
 from ..solvers.mujoco.collision_masks import compile_collision_masks
 from ..solvers.mujoco.constants import (
+    _MJCF_ACTUATOR_DEFAULT_TAGS,
     DEFAULT_LIMIT_SOLREF,
     SOLREF_MODE_FORCE_SPACE,
     SOLREF_MODE_MJCF_DEFAULT,
@@ -74,10 +75,16 @@ _ACTUATOR_SHORTCUT_DEFAULTS = {
     "damper": {
         "mujoco:actuator_gaintype": 1,  # affine
         "mujoco:actuator_biastype": 0,  # none
-        "mujoco:actuator_ctrllimited": 1,  # true
     },
     "adhesion": {"mujoco:actuator_ctrllimited": 1},  # true; <adhesion> has no ctrllimited attribute
 }
+
+# All shortcut elements write the same default actuator's mechanical fields.
+# Activation and gain/bias parameters also depend on the shortcut's dynamics.
+_SHARED_ACTUATOR_NUMERIC_ATTRS = frozenset(
+    {"gear", "damping", "armature", "ctrlrange", "forcerange", "cranklength", "lengthrange"}
+)
+_SHARED_ACTUATOR_DEFAULTS = _SHARED_ACTUATOR_NUMERIC_ATTRS | {"ctrllimited", "forcelimited"}
 
 # Vector attributes that MuJoCo reads with fewer values than their length, keeping
 # the remaining components from the default class (MuJoCo's mjcf_read_table.inc).
@@ -93,6 +100,7 @@ _MJCF_PARTIAL_VECTORS = {
     # An empty value keeps the inherited one, as MuJoCo reads an empty attribute as unset.
     "camera": frozenset({"focal", "focalpixel", "principal", "principalpixel"}),
     "general": _ACTUATOR_VECTORS | {"dynprm", "gainprm", "biasprm"},
+    "actuator": _ACTUATOR_VECTORS,
     **dict.fromkeys(
         ("motor", "position", "velocity", "intvelocity", "pid", "damper", "cylinder", "muscle", "dcmotor"),
         _ACTUATOR_VECTORS,
@@ -110,7 +118,7 @@ def _parse_actuator_parameters(value: str) -> vec10:
 _C_WHITESPACE = " \t\n\v\f\r"
 
 
-def _parse_actuator_gain(text: str) -> float:
+def _parse_actuator_float(text: str) -> float:
     # MuJoCo reads numbers with C's strtod, which also accepts hex floats and nan(...).
     text = text.strip(_C_WHITESPACE)
     if text.lstrip("+-")[:2].lower() == "0x":
@@ -118,6 +126,29 @@ def _parse_actuator_gain(text: str) -> float:
     if re.fullmatch(r"[+-]?nan\([0-9a-z_]*\)", text, re.ASCII | re.IGNORECASE):
         return float(text.partition("(")[0])
     return float(text)
+
+
+def _resolve_dcmotor_parameters(root: ET.Element) -> dict[ET.Element, dict[str, str]]:
+    # Scalar torque limits need no native backend. Current limits depend on the
+    # motor constant MuJoCo infers from the full default hierarchy.
+    limits = {}
+    current_limit_defaults = {}
+    for default in root.iter("default"):
+        motor = default.find("dcmotor")
+        if motor is None:
+            continue
+        saturation = motor.get("saturation", "").split()
+        if not saturation:
+            continue
+        torque = _parse_actuator_float(saturation[0])
+        if torque == 0.0 and len(saturation) > 1 and _parse_actuator_float(saturation[1]) > 0.0:
+            current_limit_defaults[motor] = default.get("class")
+        else:
+            limits[motor] = {
+                "forcerange": f"{-torque} {torque}" if torque > 0.0 else "0 0",
+                "forcelimited": "true" if torque > 0.0 else "auto",
+            }
+    return limits | dcmotor.resolve_native_mjcf_parameters(root, current_limit_defaults)
 
 
 def _load_mujoco_msh(filename: str) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
@@ -777,8 +808,8 @@ def parse_mjcf(
     """
     Parses MuJoCo XML (MJCF) file and adds the bodies and joints to the given ModelBuilder.
     MuJoCo-specific custom attributes are registered on the builder automatically.
-    Importing ``<dcmotor>`` actuators requires the optional ``mujoco-core`` package
-    (included in ``newton[sim]``) to resolve native defaults, and raises
+    Importing ``<dcmotor>`` actuators or resolving current-based saturation in ``<dcmotor>``
+    defaults requires the optional ``mujoco-core`` package (included in ``newton[sim]``) and raises
     :class:`ImportError` if it is unavailable. Other MJCF import remains independent of MuJoCo.
 
     Geom material defaults and RGBA are preserved. Meshes also retain base-color textures
@@ -821,13 +852,18 @@ def parse_mjcf(
               has an MJCF free joint keeps that joint's parameters.
             - ``False``: Creates a FIXED joint (0 DOF).
 
-            Cannot be specified together with ``base_joint``.
+            Cannot be specified together with ``base_joint``. World-root MJCF bodies authored with
+            ``mocap="true"`` always import as world-fixed ``BodyFlags.KINEMATIC`` bodies (0 DOF) and
+            ignore ``floating``.
         base_joint: Custom joint specification for connecting the root body to the world
             (or to ``parent_body`` if specified). This parameter enables hierarchical composition with
             custom mobility. Dictionary with joint parameters as accepted by
             :meth:`ModelBuilder.add_joint` (e.g., joint type, axes, limits, stiffness).
 
-            Cannot be specified together with ``floating``.
+            Cannot be specified together with ``floating``. World-root MJCF bodies authored with
+            ``mocap="true"`` remain world-fixed ``BodyFlags.KINEMATIC`` bodies when ``parent_body == -1``
+            and ignore ``base_joint``; attaching a ``mocap="true"`` root to ``parent_body != -1`` raises
+            a ``ValueError`` (kinematic bodies must be articulation roots).
         parent_body: Parent body index for hierarchical composition. If specified, attaches the
             imported root body to this existing body, making them part of the same kinematic articulation.
             The connection type is determined by ``floating`` or ``base_joint``. If ``-1`` (default),
@@ -891,7 +927,7 @@ def parse_mjcf(
             MuJoCo only at the initial pose, and are logged at debug level. Orthographic cameras are
             skipped and logged. Default is True.
         parse_visuals: Whether visual geometries (non-collision shapes) should be loaded. If False, visual shapes are not loaded (different from `hide_visuals` which loads but hides them). Default is True.
-        parse_mujoco_options: Whether solver options from the MJCF `<option>` tag should be parsed. If True, an authored ``<option gravity="...">`` (or ``<flag gravity="disable"/>``) replaces the gravity of the builder, or of the current world inside ``begin_world()`` / ``end_world()``; the vector is rotated by the up-axis change and, unless ``override_root_xform`` is True, by ``xform``. If False, solver options are not loaded and custom attributes retain their default values; the ``gravity`` and ``filterparent`` flags, which change the Newton model rather than a solver option, are then ignored as well, so the builder gravity is kept. Default is True.
+        parse_mujoco_options: Whether solver options from the MJCF `<option>` tag should be parsed. If True, an authored ``<option gravity="...">`` (or ``<flag gravity="disable"/>``) replaces the gravity of the builder, or of the current world inside ``begin_world()`` / ``end_world()``; the vector is rotated by the up-axis change but not by ``xform``. If False, solver options are not loaded and custom attributes retain their default values; the ``gravity`` and ``filterparent`` flags, which change the Newton model rather than a solver option, are then ignored as well, so the builder gravity is kept. Default is True.
         up_axis: The up axis of the MuJoCo scene. The default is Z up.
         ignore_names: A list of regular expressions. Geoms and sites with a name matching one of the regular expressions will be ignored.
         ignore_classes: A list of regular expressions. Geoms and sites with a ``class`` matching one of the regular expressions will be ignored, as will bodies with a matching ``childclass`` and everything nested in them.
@@ -983,7 +1019,7 @@ def parse_mjcf(
             for key in ("kp", "kv", "dampratio"):
                 if key in element.attrib and not element.attrib[key].strip(_C_WHITESPACE):
                     del element.attrib[key]
-    dcmotor_parameters = dcmotor.resolve_mjcf_parameters(root)
+    dcmotor_parameters = _resolve_dcmotor_parameters(root)
     mjcf_dirname = base_dir or "."  # Backward compatible fallback for mesh paths
     start_body_count = len(builder.body_mass)
 
@@ -1141,11 +1177,8 @@ def parse_mjcf(
         if not gravity_enabled:
             option_gravity = wp.vec3()
         elif option_gravity is not None:
-            # Rotate into the builder frame like the USD importer: up-axis change, then xform.
-            gravity_rotation = quat_between_axes(up_axis, builder.up_axis)
-            if not override_root_xform:
-                gravity_rotation = wp.transform_get_rotation(xform) * gravity_rotation
-            option_gravity = wp.quat_rotate(gravity_rotation, option_gravity)
+            # Gravity is world-scoped, so the asset placement xform must not tilt it.
+            option_gravity = wp.quat_rotate(quat_between_axes(up_axis, builder.up_axis), option_gravity)
         if option_gravity is not None:
             if builder.current_world >= 0:
                 builder.world_gravity[builder.current_world] = option_gravity
@@ -1168,6 +1201,28 @@ def parse_mjcf(
                 attrib["texture_rgba"] = layer.get("texture")
         return attrib
 
+    def actuator_attrib(element: ET.Element) -> dict[str, str]:
+        # Empty numeric attributes are unset, so they do not replace inherited values.
+        attrib = {
+            key: value
+            for key, value in element.attrib.items()
+            if key not in _SHARED_ACTUATOR_NUMERIC_ATTRS or value.strip(_C_WHITESPACE)
+        }
+        # These shortcuts force clamping, both when writing defaults and on the actual actuator.
+        if element.tag in {"damper", "adhesion"}:
+            attrib["ctrllimited"] = "true"
+        return attrib
+
+    def shortcut_default_resets(element: ET.Element) -> dict[str, str]:
+        # Native shortcuts in a default class overwrite shared limits that later siblings inherit.
+        if element.tag == "dcmotor":
+            return dcmotor_parameters.get(element, {})
+        if element.tag in {"position", "pid"}:
+            inheritrange = element.get("inheritrange", "").split()
+            if inheritrange and _parse_actuator_float(inheritrange[0]) > 0.0:
+                return {"ctrlrange": "0 0"}
+        return {}
+
     def parse_default(node, parent):
         nonlocal class_parent
         nonlocal class_children
@@ -1186,13 +1241,19 @@ def parse_mjcf(
         for child in node:
             if child.tag == "default":
                 parse_default(child, node.get("class"))
+            elif child.tag in _MJCF_ACTUATOR_DEFAULT_TAGS:
+                defaults = class_defaults[class_name]
+                attrib = actuator_attrib(child)
+                shared = {key: value for key, value in attrib.items() if key in _SHARED_ACTUATOR_DEFAULTS}
+                shared |= shortcut_default_resets(child)
+                defaults["actuator"] = merge_attrib(defaults.get("actuator", {}), shared, tag="actuator")
+                defaults[child.tag] = {
+                    key: value for key, value in attrib.items() if key not in _SHARED_ACTUATOR_DEFAULTS
+                }
             else:
                 class_defaults[class_name][child.tag] = (
                     material_attrib(child) if child.tag == "material" else child.attrib
                 )
-
-    for default in root.findall("default"):
-        parse_default(default, None)
 
     def merge_attrib(default_attrib: dict, incoming_attrib: dict, *, tag: str | None = None) -> dict:
         attrib = default_attrib.copy()
@@ -1217,6 +1278,8 @@ def parse_mjcf(
                     class_defaults[child_name] = merge_attrib(class_defaults[class_name], class_defaults[child_name])
                 resolve_defaults(child_name)
 
+    for default in root.findall("default"):
+        parse_default(default, None)
     resolve_defaults("__all__")
 
     def is_ignored_class(name: str) -> bool:
@@ -1697,8 +1760,8 @@ def parse_mjcf(
 
     def parse_float(attrib, key, default) -> float:
         if key in attrib:
-            if key in ("kp", "kv", "dampratio"):
-                return _parse_actuator_gain(attrib[key])
+            if key in ("kp", "kv", "dampratio", "inheritrange"):
+                return _parse_actuator_float(attrib[key])
             return float(attrib[key])
         else:
             return default
@@ -3068,6 +3131,15 @@ def parse_mjcf(
         )
         has_inertial_definition = any(e.tag == "inertial" for e, _, _ in body_frame_children)
         has_joint_definition = any(e.tag in ("joint", "freejoint") for e, _, _ in body_frame_children)
+        mocap_raw = body_attrib.get("mocap", "false").strip().lower()
+        if mocap_raw not in ("true", "false", "1", "0"):
+            raise ValueError(f"MJCF body '{body_name}' mocap must be 'true' or 'false'; got {mocap_raw!r}.")
+        is_mocap_body = mocap_raw in ("true", "1")
+        if is_mocap_body:
+            if not is_mjcf_root:
+                raise ValueError(f"MJCF body '{body_name}' with mocap=\"true\" must be a child of <worldbody>.")
+            if has_joint_definition:
+                raise ValueError(f"MJCF body '{body_name}' with mocap=\"true\" cannot declare joints.")
         if (
             inertia_from_geom == "false"
             and not ignore_inertial_definitions
@@ -3407,6 +3479,7 @@ def parse_mjcf(
         link = builder.add_link(
             xform=world_xform,  # Use the composed world transform
             label=body_label_path,
+            is_kinematic=is_mocap_body,
             custom_attributes=body_custom_attributes,
         )
         body_name_to_idx[body_name] = link
@@ -3455,7 +3528,9 @@ def parse_mjcf(
         # This handles the case where a MJCF with a <freejoint> is being attached to an existing body
         is_free_joint_with_override = joint_type == JointType.FREE and is_mjcf_root and has_hierarchical_composition
 
-        if (is_mjcf_root and (has_override_params or has_hierarchical_composition)) or is_free_joint_with_override:
+        if (not is_mocap_body or has_hierarchical_composition) and (
+            (is_mjcf_root and (has_override_params or has_hierarchical_composition)) or is_free_joint_with_override
+        ):
             # Extract joint position (used for transform calculation)
             joint_pos = joint_pos[0] if len(joint_pos) > 0 else wp.vec3(0.0, 0.0, 0.0)
             # Rotate joint_pos by body orientation before adding to body position
@@ -4596,9 +4671,9 @@ def parse_mjcf(
         for actuator_elem in actuator_section:
             actuator_type = actuator_elem.tag  # position, velocity, motor, general
 
-            # Merge class defaults for this actuator element
-            # This handles MJCF class inheritance (e.g., <general class="size3" .../>)
-            merged_attrib = resolve_element_attrib(actuator_elem, actuator_type)
+            defaults = resolve_class_defaults(actuator_elem.get("class"), class_defaults["__all__"])
+            actuator_defaults = defaults.get("actuator", {}) | defaults.get(actuator_type, {})
+            merged_attrib = merge_attrib(actuator_defaults, actuator_attrib(actuator_elem), tag=actuator_type)
             if actuator_type == "dcmotor":
                 merged_attrib.update(dcmotor_parameters[actuator_elem])
 

@@ -39,6 +39,8 @@ def _make_solver(
     air_drag=0.0,
     rheology_solver="gs",
     collider_mass=None,
+    proxy=False,
+    deterministic=None,
 ):
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     SolverImplicitMPM.register_custom_attributes(builder)
@@ -51,6 +53,8 @@ def _make_solver(
             body = builder.add_body(mass=collider_mass, inertia=wp.mat33(np.eye(3)), lock_inertia=True)
             builder.add_shape_box(body, hx=3.0, hy=2.0, hz=0.45, cfg=builder.ShapeConfig(density=0.0, mu=0.0))
     model = builder.finalize(device=device)
+    if proxy:
+        model.body_flags.assign(model.body_flags.numpy() | int(newton.BodyFlags.PROXY))
     if young_modulus is not None:
         model.mpm.young_modulus.fill_(young_modulus)
     solver = solver_class(
@@ -71,6 +75,7 @@ def _make_solver(
             gs_colored_contacts=gs_colored_contacts,
             air_drag=air_drag,
         ),
+        deterministic=deterministic,
     )
     return solver, model.state()
 
@@ -475,8 +480,172 @@ def test_colored_contact_dynamic_collider(test, device, capture=False):
                 )
 
 
+def test_deterministic_colored_contact_dynamic_collider_capture(test, device):
+    """Compare unequal impacts on one proxy body across independent CUDA graph rollouts."""
+    positions = tuple((x, y, 0.4) for x, y in product(np.linspace(-2.4, 2.4, 20), np.linspace(-1.4, 1.4, 12)))
+    velocity = np.zeros((len(positions), 3), dtype=np.float32)
+    velocity[:, 2] = -np.random.default_rng(5044).uniform(0.5, 2.0, len(positions))
+    dt = 0.001
+
+    def rollout():
+        solver, state = _make_solver(
+            device,
+            positions=positions,
+            contact=True,
+            collider_basis="pic27",
+            collider_mass=64.0,
+            proxy=True,
+            gs_colored_contacts=None,
+            rheology_solver="gs-soa",
+            velocity_basis="B2",
+            solver_class=SolverImplicitMPM,
+            young_modulus=12000.0,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        )
+        # Discard the warmup step's accumulated impulse before capturing a fresh impact.
+        solver.step(state, state, None, None, dt)
+        state = solver.model.state()
+        state.particle_qd.assign(velocity)
+        solver.coupling_notify_input_state_update(state, newton.StateFlags.BODY_QD)
+        with wp.ScopedCapture(device=device) as graph:
+            solver.step(state, state, None, None, dt)
+        wp.capture_launch(graph.graph)
+        impulses, points, ids = solver.collect_collider_impulses(state)
+        impulse, position = impulses.numpy(), points.numpy()
+        wrench = wp.empty(1, dtype=wp.spatial_vector)
+        solver.coupling_harvest_proxy_wrenches(
+            wp.array([0], dtype=int),
+            wrench,
+            body_qd_before=state.body_qd,
+            state=state,
+            state_out=state,
+            contacts=None,
+            dt=dt,
+        )
+        forces = impulse.astype(np.float64) / dt
+        terms = np.column_stack((forces, np.cross(position, forces)))
+        test.assertLess(forces[:, 2].sum(), -1.0)
+        test.assertGreater(np.unique(impulse[:, 2]).size, 3)
+        # Scale roundoff by the input magnitudes when opposing torques cancel.
+        scale = np.maximum(np.abs(terms).sum(axis=0), 1.0)
+        np.testing.assert_allclose((wrench.numpy()[0] - terms.sum(axis=0)) / scale, 0.0, atol=2.0e-6)
+        return impulse, position, ids.numpy(), wrench.numpy()
+
+    with wp.ScopedDevice(device):
+        for a, b in zip(rollout(), rollout(), strict=True):
+            np.testing.assert_array_equal(a.view(np.uint32), b.view(np.uint32))
+
+
 class TestImplicitMPMGimp(unittest.TestCase):
     pass
+
+
+def test_particle_updates_are_bitwise_repeatable(
+    test,
+    device,
+    integration_scheme,
+    velocity_basis="Q1",
+    strain_basis="P0",
+    volume_recovery_time=None,
+    solver_mode="auto",
+):
+    """Compare independent rollouts with particles spanning multiple grid cells."""
+    rng = np.random.default_rng(5044)
+    positions = rng.uniform(0.15, 3.85, (512, 3))
+    velocities = rng.uniform(-0.3, 0.3, (512, 3))
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    SolverImplicitMPM.register_custom_attributes(builder)
+    for position, velocity in zip(positions.tolist(), velocities.tolist(), strict=True):
+        builder.add_particle(pos=position, vel=velocity, mass=1.0, radius=0.2)
+    model = builder.finalize(device=device)
+    config = SolverImplicitMPM.Config(
+        voxel_size=1.0,
+        grid_type="fixed",
+        grid_padding=1,
+        max_active_cell_count=512,
+        integration_scheme=integration_scheme,
+        velocity_basis=velocity_basis,
+        strain_basis=strain_basis,
+        volume_recovery_time=volume_recovery_time,
+        solver=solver_mode,
+        warmstart_mode="particles",
+        max_iterations=5,
+        tolerance=0.0,
+        air_drag=0.0,
+    )
+    if volume_recovery_time is not None:
+        # Keep recovery active so grid volume roundoff affects particle updates.
+        config.volume_recovery_target = 0.1
+
+    class CheckColoringMPM(SolverImplicitMPM):
+        def _solve_rheology(self, scratch, rigidity_operator):
+            # Inspect live scratch arrays before the step returns them to the temporary store.
+            color_offsets = scratch.color_offsets.numpy()
+            color_blocks = scratch.color_indices.numpy()
+            row_offsets = scratch.strain_matrix.offsets.numpy()
+            columns = scratch.strain_matrix.columns.numpy()
+            test.assertGreater(color_offsets[-1], 0)
+            test.assertGreater(row_offsets[-1], 0)
+            for color in range(len(color_offsets) - 1):
+                begin, end = color_offsets[color : color + 2]
+                written = set()
+                for block in range(begin, end):
+                    row_begin, row_end = color_blocks[:, block]
+                    targets = set(columns[row_offsets[row_begin] : row_offsets[row_end]])
+                    test.assertFalse(written & targets, f"Color {color} has overlapping velocity write targets")
+                    written.update(targets)
+            return super()._solve_rheology(scratch, rigidity_operator)
+
+    reference = None
+    for rollout in range(3):
+        solver_type = CheckColoringMPM if rollout == 0 and strain_basis == "Q1" else SolverImplicitMPM
+        solver = solver_type(model, config, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+        state_in, state_out = model.state(), model.state()
+        for _ in range(4):
+            solver.step(state_in, state_out, None, None, 0.01)
+            state_in, state_out = state_out, state_in
+        arrays = (state_in.particle_q, state_in.particle_qd, state_in.mpm.particle_stress)
+        values = tuple(array.numpy() for array in arrays)
+        for value in values:
+            test.assertTrue(np.isfinite(value).all())
+        if reference is None:
+            reference = values
+        else:
+            for name, actual, expected in zip(("position", "velocity", "stress"), values, reference, strict=True):
+                np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32), err_msg=name)
+
+
+for scheme in ("pic", "gimp"):
+    add_function_test(
+        TestImplicitMPMGimp,
+        f"test_{scheme}_particle_updates_are_bitwise_repeatable",
+        test_particle_updates_are_bitwise_repeatable,
+        devices=get_cuda_test_devices(mode="basic"),
+        integration_scheme=scheme,
+    )
+
+add_function_test(
+    TestImplicitMPMGimp,
+    "test_gimp_b3_grid_recovery_is_bitwise_repeatable",
+    test_particle_updates_are_bitwise_repeatable,
+    devices=get_cuda_test_devices(mode="basic"),
+    integration_scheme="gimp",
+    velocity_basis="B3",
+    strain_basis="Q1",
+    volume_recovery_time=0.1,
+)
+
+
+add_function_test(
+    TestImplicitMPMGimp,
+    "test_gimp_b3_gs_is_bitwise_repeatable",
+    test_particle_updates_are_bitwise_repeatable,
+    devices=get_cuda_test_devices(mode="basic"),
+    integration_scheme="gimp",
+    velocity_basis="B3",
+    strain_basis="Q1",
+    solver_mode="gs",
+)
 
 
 for name, func in (
@@ -505,6 +674,13 @@ add_function_test(
     test_colored_contact_dynamic_collider,
     devices=get_cuda_test_devices(mode="basic"),
     capture=True,
+)
+
+add_function_test(
+    TestImplicitMPMGimp,
+    "test_deterministic_colored_contact_dynamic_collider_capture",
+    test_deterministic_colored_contact_dynamic_collider_capture,
+    devices=get_cuda_test_devices(mode="basic"),
 )
 
 add_function_test(

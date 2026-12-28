@@ -388,16 +388,21 @@ add_function_test(
 
 def test_small_convex_contact_footprint(test, device, *, split=False):
     """Preserve both sides of submillimeter contact faces in either shape order."""
-    for scale, geometry, swap in product((1.0, 10.0), ("box", "cylinder_face", "cylinder_edge"), (False, True)):
+    for scale, geometry, swap in product(
+        (1.0, 10.0), ("box", "square", "cylinder_face", "cylinder_edge"), (False, True)
+    ):
         with test.subTest(scale=scale, geometry=geometry, swap=swap):
             builder = newton.ModelBuilder()
-            cylinder = geometry != "box"
+            if geometry == "square" and scale == 1.0:
+                # The 0.8 mm square has a valid axial moment of about 9.9e-13 kg m^2.
+                builder.inertia_absolute_tolerance = 1.0e-13
+            cylinder = geometry.startswith("cylinder")
             phase = wp.pi / 64 if geometry == "cylinder_face" else 0.0
             rotation = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), -wp.pi / 2)
             rotation *= wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), phase)
             radius = 0.00725 * scale
             half_width = radius * np.sin(phase) if cylinder else 0.0004 * scale
-            half_height = 0.024375 * scale
+            half_height = half_width if geometry == "square" else 0.024375 * scale
             bottom = radius * np.cos(phase) if cylinder else radius
             pose = wp.transform(wp.vec3(0.585, -0.22, 0.23 + bottom - 1.0e-5 * scale), rotation)
             body = builder.add_body(xform=pose)
@@ -726,8 +731,13 @@ add_function_test(
 
 
 def test_parallel_cylinder_contact_endpoints(test, device, *, split=False):
-    """Retain both endpoints of the contact line between parallel cylinders."""
-    rotations = (wp.quat_identity(), wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 2.0, 3.0)), 0.7))
+    """Retain both endpoints and the exact side normal of the contact line between parallel cylinders."""
+    # Rotated scenes, such as Y-up, leave a rounding-level cross product between the shared axes.
+    rotations = (
+        wp.quat_identity(),
+        wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), -0.5 * wp.pi),
+        wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 2.0, 3.0)), 0.7),
+    )
     for swap, rotation in product((False, True), rotations):
         with test.subTest(swap=swap, rotation=rotation):
             frame = wp.transform(wp.vec3(0.0), rotation)
@@ -750,6 +760,11 @@ def test_parallel_cylinder_contact_endpoints(test, device, *, split=False):
             point1 = contacts.rigid_contact_point1.numpy()[:count]
             points = np.where((shape0 == large)[:, None], point1, point0)
             np.testing.assert_allclose(np.sort(points[:, 2]), [-0.0075, 0.0075], atol=1.0e-5)
+            # The normal points from shape 0 to shape 1 along the frame's x axis.
+            side = np.asarray(wp.quat_rotate(rotation, wp.vec3(1.0, 0.0, 0.0)))
+            normals = contacts.rigid_contact_normal.numpy()[:count]
+            expected = np.where((shape0 == large)[:, None], side, -side)
+            np.testing.assert_allclose(normals, expected, atol=1.0e-6)
 
 
 add_function_test(
@@ -1010,6 +1025,60 @@ add_function_test(
     TestBoxContactNormal,
     "test_squat_cylinder_side_contact_split",
     test_squat_cylinder_side_contact_split,
+    devices=get_test_devices(),
+)
+
+
+@requires("scipy")
+def test_convex_support_edge_under_yaw(test, device):
+    """Keep both ends of a resting edge when a tilted support sample reaches a raised vertex."""
+    vertices = list(product((-0.005, 0.005), (-0.005, 0.005), (0.005, 0.010)))
+    vertices.extend([(-0.001, 0.0, 0.0), (0.001, 0.0, 0.0), (0.002, 0.0006, 0.000038)])
+    hull = newton.Mesh(np.array(vertices), [0, 1, 2], compute_inertia=False).compute_convex_hull()
+    builder = newton.ModelBuilder()
+    cfg = builder.ShapeConfig(gap=0.0, margin=0.0)
+    cases = []
+    for yaw, swap in product((26.05, 26.15), (False, True)):
+        builder.begin_world()
+        rotation = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), float(np.radians(yaw)))
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, -1.0e-5), rotation))
+        for is_hull in (swap, not swap):
+            if is_hull:
+                shape = builder.add_shape_convex_hull(body, mesh=hull, cfg=cfg)
+            else:
+                builder.add_shape_box(
+                    -1,
+                    xform=wp.transform(wp.vec3(0.0, 0.0, -0.025), wp.quat_identity()),
+                    hx=0.025,
+                    hy=0.025,
+                    hz=0.025,
+                    cfg=cfg,
+                )
+        cases.append((yaw, swap, shape))
+        builder.end_world()
+
+    model = builder.finalize(device)
+    pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
+    contacts = pipeline.contacts()
+    pipeline.collide(model.state(), contacts)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    shape0 = contacts.rigid_contact_shape0.numpy()[:count]
+    shape1 = contacts.rigid_contact_shape1.numpy()[:count]
+    point0 = contacts.rigid_contact_point0.numpy()[:count]
+    point1 = contacts.rigid_contact_point1.numpy()[:count]
+    for yaw, swap, shape in cases:
+        with test.subTest(yaw=yaw, swap=swap):
+            # Only the 2 mm edge penetrates. The adjacent vertex clears the box by 28 micrometers.
+            points = np.concatenate((point0[shape0 == shape], point1[shape1 == shape]))
+            test.assertGreaterEqual(len(points), 2)
+            np.testing.assert_allclose([points[:, 0].min(), points[:, 0].max()], [-0.001, 0.001], atol=1.0e-6)
+            np.testing.assert_allclose(points[:, 1:], 0.0, atol=1.0e-6)
+
+
+add_function_test(
+    TestBoxContactNormal,
+    "test_convex_support_edge_under_yaw",
+    test_convex_support_edge_under_yaw,
     devices=get_test_devices(),
 )
 

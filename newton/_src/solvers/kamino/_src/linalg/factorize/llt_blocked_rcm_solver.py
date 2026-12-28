@@ -507,17 +507,17 @@ class LLTBlockedRCMSolver(DirectSolver[wp.float32, wp.int32]):
             )
         self._reorder_attached_to = A
 
-    @override
-    def _factorize_impl(self, A: wp.array2d[Any]) -> None:
-        # Ordinary compute may change the numerical permutation or matrix
-        # dimensions, so the next sparse capture must rebuild its ordered mask.
-        if self._structural_ready is not None:
-            self._structural_ready.zero_()
-        info = self._operator.info
-        num_blocks = info.num_blocks
+    def _reorder_if_needed(self, A: wp.array2d[Any]) -> None:
+        self._ensure_reorder_launches_bound(A)
+        if self._device.is_cpu:
+            # The callback skips cached blocks eagerly and checks their live
+            # dimensions on replay. Recording it does not initialize anything.
+            self._reorder_callback()
+            return
+
         is_capturing = bool(self._device.is_capturing)
         capture_id = None
-        if is_capturing and self._device.is_cuda:
+        if is_capturing:
             capture = self._device.captures.get(self._device.stream)
             if capture is not None:
                 capture_id = capture.capture_id
@@ -534,19 +534,14 @@ class LLTBlockedRCMSolver(DirectSolver[wp.float32, wp.int32]):
             elif not is_capturing:
                 valid = self._rcm_scratch["permutation_valid"].numpy()
                 valid_dims = self._rcm_scratch["permutation_dim"].numpy()
+                dims = self._operator.info.dim.numpy()
                 self._permutation_initialized = all(
                     int(is_valid) != 0 and int(valid_dim) == expected_dim
-                    for is_valid, valid_dim, expected_dim in zip(valid, valid_dims, info.dim.numpy(), strict=True)
+                    for is_valid, valid_dim, expected_dim in zip(valid, valid_dims, dims, strict=True)
                 )
                 self._permutation_initialized_during_capture = False
                 self._permutation_capture_id = None
 
-        # Bind / rebind views to the current A buffer.
-        self._ensure_reorder_launches_bound(A)
-
-        # Compute per-block P via the batched RCM callback. The callback is a
-        # set of recorded Warp launches and is safe to replay under CUDA graph
-        # capture initiated by the caller.
         if not self._reuse_permutation or not self._permutation_initialized:
             self._reorder_callback()
             # Later calls are ordered behind these launches on the same stream,
@@ -554,6 +549,16 @@ class LLTBlockedRCMSolver(DirectSolver[wp.float32, wp.int32]):
             self._permutation_initialized = True
             self._permutation_initialized_during_capture = self._reuse_permutation and is_capturing
             self._permutation_capture_id = capture_id if self._permutation_initialized_during_capture else None
+
+    @override
+    def _factorize_impl(self, A: wp.array2d[Any]) -> None:
+        # Factoring A can change its permutation or active dimensions. Invalidate
+        # the tile mask cached by compute_sparse() for the previous ordering.
+        if self._structural_ready is not None:
+            self._structural_ready.zero_()
+        info = self._operator.info
+        num_blocks = info.num_blocks
+        self._reorder_if_needed(A)
 
         # 2. Fused: build inv_P, permute A -> A_hat, and reduce |A_hat| into the
         #    raw tile pattern in a single launch. Each thread writes only its

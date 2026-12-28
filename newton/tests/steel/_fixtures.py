@@ -941,7 +941,7 @@ def _solver(model, *, enabled, velocity_limits=False, **options):
         assert solver._tree_plan is not None
     else:
         assert solver._tree_plan is None
-        assert solver._tree_net_wrenches == ()
+        assert solver._tree_net_wrench is None
     solver._prepare_augmented_state(model.state())
     return solver
 
@@ -1488,3 +1488,19 @@ def synthetic_fixture(*, worlds=3, witnesses=5, patches=True, seed=4, device="cp
     for name in ("_phi", "_target_velocity", "_row_rebound_velocity"):
         setattr(solver, name, zero((worlds, dense)))
     return solver, state, augmented, contacts
+
+
+def split_platforms(height, *, fixed=False):
+    """Build independent moving platforms with sixteen boxes on each."""
+    b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    if fixed:
+        # The split tail indexes global IDs, including holes left by fixed articulations.
+        b.add_articulation([b.add_joint_fixed(-1, b.add_link())])
+    for j in range(64):
+        x = float(j * 3)
+        base = b.add_body(xform=wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity()))
+        b.add_shape_box(base, hx=1.0, hy=1.0, hz=0.1)
+        for i in range(16):
+            p = wp.vec3(x + (i % 4 - 1.5) * 0.4, (i // 4 - 1.5) * 0.4, height)
+            b.add_shape_box(b.add_body(xform=wp.transform(p, wp.quat_identity())), hx=0.1, hy=0.1, hz=0.1)
+    return b.finalize(device="cuda:0")
