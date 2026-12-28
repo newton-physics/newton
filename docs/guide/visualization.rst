@@ -953,6 +953,9 @@ Scripts inspecting the saved scene should traverse geometry with
 ``Usd.TraverseInstanceProxies()``. Prototypes with independently authored
 geometry overrides, connected display primvars, nested objects, custom applied
 schemas, or composition dependencies retain their recorded hierarchy.
+Declared model hierarchies, model bounds and draw modes, constraint targets,
+collections, and render/proxy associations also retain their original prims,
+even when the corresponding API schema has not been applied.
 Instancing finalization is also skipped for stages with sublayers. Additional
 references and payloads targeting the recording itself, including via its
 filename or default prim, protect

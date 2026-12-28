@@ -612,6 +612,7 @@ class ViewerUSD(ViewerBase):
                 geometry_targets.update(target for target in targets if target.IsPrimPath())
 
         composition_paths = set(composition.arcs) | references.keys() | unsafe_targets
+        model_properties = {"extentsHint", "proxyPrim", *UsdGeom.ModelAPI.GetSchemaAttributeNames()}
         for source in sorted(sources):
             instances = references.get(source)
             if not instances:
@@ -640,12 +641,17 @@ class ViewerUSD(ViewerBase):
             )
             if not wrapped and (children or not prim.IsA(UsdGeom.Gprim)):
                 continue
-            # Custom applied schemas can attach semantics to the geometry
-            # prim itself (for example, collision properties).
+            # Model and hierarchy properties can be meaningful without an
+            # applied schema token. Keep their owning prims intact.
             if any(
-                api != "MaterialBindingAPI"
+                obj.HasAuthoredMetadata("kind")
+                or obj.HasAuthoredMetadata("assetInfo")
+                or any(
+                    name in model_properties or name.startswith(("model:", "constraintTargets:", "collection:"))
+                    for name in obj.GetAuthoredPropertyNames()
+                )
+                or any(api != "MaterialBindingAPI" for api in get_applied_api_schemas(obj))
                 for obj in (prim, *children, *instance_prims)
-                for api in get_applied_api_schemas(obj)
             ):
                 continue
             # Local descendant or geometry opinions would be hidden by native

@@ -1092,6 +1092,176 @@ class TestViewerUSD(unittest.TestCase):
             self.assertTrue(mesh)
             np.testing.assert_array_equal(newton.usd.get_deformable_bind_pose(mesh.GetPrim()), bind_points)
 
+    def test_preserve_model_hierarchy(self):
+        """Preserve model bounds, draw mode, asset metadata, and constraint targets."""
+        from pxr import Gf, Kind, Sdf, Vt
+
+        viewer = self._make_viewer()
+        xforms = wp.array([wp.transform((3, 0, 0), wp.quat_identity())], dtype=wp.transform)
+        viewer.log_geo("/shape", newton.GeoType.SPHERE, (0.5,), 0, True)
+        viewer.log_instances("/copies", "/shape", xforms, None, None, None)
+        stage = viewer.stage
+        Usd.ModelAPI(stage.GetPrimAtPath("/root")).SetKind(Kind.Tokens.assembly)
+        Usd.ModelAPI(stage.GetPrimAtPath("/root/copies")).SetKind(Kind.Tokens.assembly)
+        source = stage.GetPrimAtPath("/root/shape")
+        model = Usd.ModelAPI(source)
+        model.SetKind(Kind.Tokens.component)
+        model.SetAssetIdentifier(Sdf.AssetPath("model.usda"))
+        model.SetAssetName("shape")
+        model.SetAssetVersion("1")
+        model.SetPayloadAssetDependencies([Sdf.AssetPath("payload.usda")])
+        geom_model = UsdGeom.ModelAPI(source)
+        geom_model.SetExtentsHint(Vt.Vec3fArray([Gf.Vec3f(-2), Gf.Vec3f(2)]))
+        geom_model.CreateModelDrawModeAttr(UsdGeom.Tokens.bounds)
+        geom_model.CreateModelApplyDrawModeAttr(True)
+        target = geom_model.CreateConstraintTarget("attachment")
+        target.GetAttr().Set(Gf.Matrix4d(1).SetTranslate(Gf.Vec3d(1, 2, 3)))
+        target.SetIdentifier("attachment")
+        self.assertFalse(source.HasAPI(UsdGeom.ModelAPI))
+
+        def model_data(stage, path):
+            prim = stage.GetPrimAtPath(path)
+            api = UsdGeom.ModelAPI(prim)
+            bounds = UsdGeom.BBoxCache(0, [UsdGeom.Tokens.default_], useExtentsHint=True).ComputeWorldBound(prim)
+            target = api.GetConstraintTarget("attachment")
+            self.assertTrue(target)
+            return (
+                bounds.ComputeAlignedRange(),
+                api.ComputeModelDrawMode(),
+                Usd.ModelAPI(prim).GetAssetInfo(),
+                target.GetIdentifier(),
+                target.ComputeInWorldSpace(0),
+            )
+
+        paths = ("/root/shape", "/root/copies/instance_0")
+        expected = [model_data(stage, path) for path in paths]
+        self.assertEqual(expected[0][0], Gf.Range3d(Gf.Vec3d(-2), Gf.Vec3d(2)))
+        self.assertEqual(expected[0][1], UsdGeom.Tokens.bounds)
+        stage = self._save_stage(viewer)
+        for path, data in zip(paths, expected, strict=True):
+            self.assertTrue(UsdGeom.Sphere.Get(stage, path))
+            self.assertFalse(stage.GetPrimAtPath(path).IsInstance())
+            self.assertEqual(model_data(stage, path), data)
+
+    def test_preserve_unapplied_model_properties(self):
+        """Keep model properties even when a prim has no model kind or applied API."""
+        from pxr import Gf, Sdf, Vt
+
+        viewer = self._make_viewer()
+        xforms = wp.array([wp.transform_identity()], dtype=wp.transform)
+        values = {
+            "model:drawMode": "cards",
+            "model:applyDrawMode": True,
+            "model:drawModeColor": Gf.Vec3f(0.2, 0.3, 0.4),
+            "model:cardGeometry": "box",
+            "model:cardVisibility": "full",
+        }
+        authored = {}
+        for i, name in enumerate(UsdGeom.ModelAPI.GetSchemaAttributeNames()):
+            path = f"/root/shape_{i}"
+            viewer.log_geo(path.removeprefix("/root"), newton.GeoType.SPHERE, (0.5,), 0, True)
+            viewer.log_instances(f"/copies_{i}", path.removeprefix("/root"), xforms, None, None, None)
+            prim = viewer.stage.GetPrimAtPath(path)
+            api = UsdGeom.ModelAPI(prim)
+            suffix = name.split(":")[1]
+            create = getattr(api, f"CreateModel{suffix[0].upper()}{suffix[1:]}Attr")
+            attr = create()
+            value = values.get(name, Sdf.AssetPath("card.png"))
+            attr.Set(value)
+            authored[path] = (name, attr.Get())
+
+        for name in ("extentsHint", "constraintTargets:attachment"):
+            i = len(authored)
+            path = f"/root/shape_{i}"
+            viewer.log_geo(path.removeprefix("/root"), newton.GeoType.SPHERE, (0.5,), 0, True)
+            viewer.log_instances(f"/copies_{i}", path.removeprefix("/root"), xforms, None, None, None)
+            api = UsdGeom.ModelAPI(viewer.stage.GetPrimAtPath(path))
+            if name == "extentsHint":
+                api.SetExtentsHint(Vt.Vec3fArray([Gf.Vec3f(-2), Gf.Vec3f(2)]))
+            else:
+                api.CreateConstraintTarget("attachment").GetAttr().Set(Gf.Matrix4d(1))
+            attr = viewer.stage.GetPrimAtPath(path).GetAttribute(name)
+            authored[path] = (name, attr.Get())
+
+        stage = self._save_stage(viewer)
+        for i, (path, (name, value)) in enumerate(authored.items()):
+            with self.subTest(property=name):
+                self.assertTrue(UsdGeom.Sphere.Get(stage, path))
+                self.assertEqual(stage.GetPrimAtPath(path).GetAttribute(name).Get(), value)
+                self.assertFalse(stage.GetPrimAtPath(f"/root/copies_{i}/instance_0").IsInstance())
+
+    def test_preserve_unapplied_collection_and_proxy(self):
+        """Keep hierarchy associations on their original owning prims."""
+        from pxr import Gf, Kind, Sdf, Vt
+
+        viewer = self._make_viewer()
+        xforms = wp.array([wp.transform_identity()], dtype=wp.transform)
+        for name in ("render_shape", "selection_shape", "ordinary"):
+            viewer.log_geo(f"/{name}", newton.GeoType.SPHERE, (0.5,), 0, True)
+            viewer.log_instances(f"/{name}_copies", f"/{name}", xforms, None, None, None)
+        stage = viewer.stage
+        root = stage.GetPrimAtPath("/root")
+        Usd.ModelAPI(root).SetKind(Kind.Tokens.assembly)
+        UsdGeom.ModelAPI(root).CreateModelDrawModeAttr(UsdGeom.Tokens.bounds)
+        UsdGeom.ModelAPI(root).SetExtentsHint(Vt.Vec3fArray([Gf.Vec3f(-3), Gf.Vec3f(3)]))
+        proxy = UsdGeom.Sphere.Define(stage, "/root/proxy")
+        proxy.CreatePurposeAttr(UsdGeom.Tokens.proxy)
+        render = UsdGeom.Imageable(stage.GetPrimAtPath("/root/render_shape"))
+        render.CreatePurposeAttr(UsdGeom.Tokens.render)
+        render.GetProxyPrimRel().SetTargets([proxy.GetPath()])
+        collection = Usd.CollectionAPI(stage.GetPrimAtPath("/root/selection_shape"), "selection")
+        collection.CreateIncludesRel().SetTargets([proxy.GetPath()])
+        expected_proxy = [prim.GetPath() for prim in render.ComputeProxyPrim()]
+        self.assertTrue(collection.ComputeMembershipQuery().IsPathIncluded(Sdf.Path("/root/proxy")))
+
+        stage = self._save_stage(viewer)
+        render = UsdGeom.Imageable(stage.GetPrimAtPath("/root/render_shape"))
+        collection = Usd.CollectionAPI(stage.GetPrimAtPath("/root/selection_shape"), "selection")
+        proxy_pair = render.ComputeProxyPrim()
+        self.assertIsNotNone(proxy_pair)
+        self.assertEqual([prim.GetPath() for prim in proxy_pair], expected_proxy)
+        self.assertTrue(collection.ComputeMembershipQuery().IsPathIncluded(Sdf.Path("/root/proxy")))
+        for name in ("render_shape", "selection_shape"):
+            self.assertTrue(UsdGeom.Sphere.Get(stage, f"/root/{name}"))
+            self.assertFalse(stage.GetPrimAtPath(f"/root/{name}_copies/instance_0").IsInstance())
+        self.assertTrue(stage.GetPrimAtPath("/root/ordinary_copies/instance_0").IsInstance())
+        root = stage.GetPrimAtPath("/root")
+        self.assertEqual(UsdGeom.ModelAPI(root).ComputeModelDrawMode(), UsdGeom.Tokens.bounds)
+        bounds = UsdGeom.BBoxCache(0, [UsdGeom.Tokens.default_], useExtentsHint=True).ComputeWorldBound(root)
+        self.assertEqual(bounds.ComputeAlignedRange(), Gf.Range3d(Gf.Vec3d(-3), Gf.Vec3d(3)))
+
+    def test_preserve_model_metadata_on_shared_geometry(self):
+        """Protect declared model hierarchy on sources, instances, and wrapped children."""
+        from pxr import Kind
+
+        viewer = self._make_viewer()
+        xforms = wp.array([wp.transform_identity()], dtype=wp.transform)
+        for name, geo_type, size in (
+            ("source_kind", newton.GeoType.SPHERE, (0.5,)),
+            ("instance_kind", newton.GeoType.SPHERE, (0.5,)),
+            ("wrapped_asset", newton.GeoType.BOX, (0.5, 0.5, 0.5)),
+        ):
+            viewer.log_geo(f"/{name}", geo_type, size, 0, True)
+            viewer.log_instances(f"/{name}_copies", f"/{name}", xforms, None, None, None)
+        stage = viewer.stage
+        Usd.ModelAPI(stage.GetPrimAtPath("/root")).SetKind(Kind.Tokens.assembly)
+        Usd.ModelAPI(stage.GetPrimAtPath("/root/instance_kind_copies")).SetKind(Kind.Tokens.assembly)
+        paths = ("/root/source_kind", "/root/instance_kind_copies/instance_0", "/root/wrapped_asset/geom")
+        Usd.ModelAPI(stage.GetPrimAtPath(paths[0])).SetKind(Kind.Tokens.component)
+        Usd.ModelAPI(stage.GetPrimAtPath(paths[1])).SetKind(Kind.Tokens.component)
+        Usd.ModelAPI(stage.GetPrimAtPath(paths[2])).SetAssetName("box")
+
+        stage = self._save_stage(viewer)
+        for name in ("source_kind", "instance_kind", "wrapped_asset"):
+            self.assertFalse(stage.GetPrimAtPath(f"/root/{name}_copies/instance_0").IsInstance())
+        for path in paths[:2]:
+            prim = stage.GetPrimAtPath(path)
+            self.assertTrue(UsdGeom.Sphere(prim))
+            self.assertEqual(Usd.ModelAPI(prim).GetKind(), Kind.Tokens.component)
+        child = stage.GetPrimAtPath(paths[2])
+        self.assertTrue(UsdGeom.Cube(child))
+        self.assertEqual(Usd.ModelAPI(child).GetAssetName(), "box")
+
     @requires("PIL")
     def test_saved_texture_and_instance_material(self):
         """Preserve texture refresh, UVs, and instance opacity after export."""
