@@ -6988,7 +6988,7 @@ class ModelBuilder:
         Builders number negative collision groups independently. A negative group that
         :meth:`add_mjcf` compiled in ``builder`` and that is already used by a shape the copy can
         collide with (a shape in the current world or a global shape, or any shape when merging
-        outside a world context) is renumbered to the smallest unused negative group, so merged
+        outside a world context) is renumbered to the unused negative group closest to zero, so merged
         assets do not suppress each other's contacts. Negative groups assigned by hand (also to
         shapes imported by :meth:`add_mjcf`), unused negative groups, positive groups and group 0 are
         kept. A group that also contains a hand-set shape is treated as hand-set.
