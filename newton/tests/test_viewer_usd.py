@@ -178,6 +178,7 @@ class TestViewerUSD(unittest.TestCase):
         np.testing.assert_allclose(display_color, colors.numpy(), atol=1e-6)
 
     def test_reuses_existing_layer_for_same_output_path(self):
+        """Protect a replacement recording from the superseded viewer."""
         temp_file = tempfile.NamedTemporaryFile(suffix=".usda", delete=False)
         temp_file.close()
         self.addCleanup(lambda: os.path.exists(temp_file.name) and os.remove(temp_file.name))
@@ -198,13 +199,18 @@ class TestViewerUSD(unittest.TestCase):
 
         # Create second viewer for the same output path; this should reuse the same
         # underlying layer and clear any previous contents.
-        viewer2 = ViewerUSD(output_path=temp_file.name, num_frames=1, points_as_spheres=False)
+        viewer2 = ViewerUSD(
+            output_path=temp_file.name, fps=24, up_axis="Y", scaling=2.0, num_frames=1, points_as_spheres=False
+        )
         self.addCleanup(viewer2.close)
         self.addCleanup(lambda: setattr(viewer2, "output_path", ""))
 
         # Verify that the stage/layer reuse actually occurred.
         self.assertIsNotNone(viewer2.stage)
         self.assertIs(viewer1.stage.GetRootLayer(), viewer2.stage.GetRootLayer())
+        self.assertEqual(viewer2.stage.GetTimeCodesPerSecond(), 24.0)
+        self.assertEqual(UsdGeom.GetStageUpAxis(viewer2.stage), "Y")
+        np.testing.assert_array_equal(viewer2.root.GetOrderedXformOps()[0].Get(), [2.0, 2.0, 2.0])
 
         # Verify that viewer2 cleared/overwrote viewer1's data.
         prim_after = UsdGeom.Points.Get(viewer2.stage, path).GetPrim()
@@ -219,6 +225,36 @@ class TestViewerUSD(unittest.TestCase):
         self.assertEqual(layer.ExportToString(), recorded)
         stage = self._save_stage(viewer2)
         np.testing.assert_array_equal(UsdGeom.Points.Get(stage, replacement).GetPointsAttr().Get(), points.numpy())
+
+    def test_failed_replacement_preserves_recording(self):
+        """Keep the previous viewer usable when a same-path replacement fails to initialize."""
+        viewer = self._make_viewer()
+        points = wp.array([[0, 0, 0]], dtype=wp.vec3)
+        xforms = wp.array([wp.transform_identity()], dtype=wp.transform)
+        path = viewer.log_points("/points", points)
+        viewer.log_shapes("/spheres", newton.GeoType.SPHERE, 0.5, xforms)
+        layer = viewer.stage.GetRootLayer()
+        original = layer.ExportToString()
+
+        with mock.patch.object(ViewerUSD, "set_model", side_effect=RuntimeError("initialization failed")):
+            with self.assertRaisesRegex(RuntimeError, "initialization failed"):
+                ViewerUSD(output_path=viewer.output_path)
+        self.assertEqual(layer.ExportToString(), original)
+
+        viewer.begin_frame(1.0 / viewer.fps)
+        moved = wp.array([[1, 0, 0]], dtype=wp.vec3)
+        viewer.log_points("/points", moved)
+        moved_xforms = wp.array([wp.transform((1, 0, 0), wp.quat_identity())], dtype=wp.transform)
+        viewer.log_shapes("/spheres", newton.GeoType.SPHERE, 0.5, moved_xforms)
+        stage = self._save_stage(viewer)
+        attr = UsdGeom.Points.Get(stage, path).GetPointsAttr()
+        np.testing.assert_array_equal(attr.Get(0), points.numpy())
+        np.testing.assert_array_equal(attr.Get(1), moved.numpy())
+        root = stage.GetPrimAtPath("/root/spheres/instance_0")
+        self.assertTrue(root.IsInstance())
+        translate = root.GetAttribute("xformOp:translate")
+        np.testing.assert_array_equal(translate.Get(0), points.numpy()[0])
+        np.testing.assert_array_equal(translate.Get(1), moved.numpy()[0])
 
     def test_partial_texture_write_can_be_retried(self):
         """Keep failed exports unpublished so a retry writes a complete image."""
@@ -978,6 +1014,53 @@ class TestViewerUSD(unittest.TestCase):
         np.testing.assert_allclose(instancer.ComputeExtentAtTime(0, 0), [[-0.5, -0.5, -0.5], [2.5, 0.5, 0.5]])
         self.assertEqual(instancer.GetPositionsAttr().GetTimeSamples(), [])
 
+    def test_debug_motion_preserves_sample_times(self):
+        """Preserve motion evaluated from sample times on points, lines and point instancers."""
+        viewer = self._make_viewer()
+        points = wp.array([[0, 0, 0]], dtype=wp.vec3)
+        ends = wp.array([[0, 0, 1]], dtype=wp.vec3)
+        xforms = wp.array([wp.transform_identity()], dtype=wp.transform)
+        viewer.log_geo("/source", newton.GeoType.SPHERE, (0.5,), 0, True, hidden=True)
+        for frame in (0, 2):
+            viewer.begin_frame(frame / viewer.fps)
+            viewer.points_as_spheres = False
+            viewer.log_points("/points", points)
+            viewer.points_as_spheres = True
+            viewer.log_points("/spheres", points)
+            viewer.log_points("/static", points)
+            viewer.log_lines("/lines", points, ends, None)
+            viewer.log_instances_point_instancer("/batch", "/source", xforms, None, None, None)
+
+        point_geom = UsdGeom.Points.Get(viewer.stage, "/root/points")
+        spheres = UsdGeom.PointInstancer.Get(viewer.stage, "/root/spheres")
+        lines = UsdGeom.PointInstancer.Get(viewer.stage, "/root/lines")
+        batch = UsdGeom.PointInstancer.Get(viewer.stage, "/root/batch")
+        for frame in (0, 2):
+            point_geom.GetVelocitiesAttr().Set([(1, 0, 0)], frame)
+            spheres.GetVelocitiesAttr().Set([(0, 0, 0)], frame)
+            spheres.GetAccelerationsAttr().Set([(2, 0, 0)], frame)
+            lines.GetAngularVelocitiesAttr().Set([(0, 90, 0)], frame)
+            batch.GetVelocitiesAttr().Set([(1, 0, 0)], frame)
+
+        expected_points = np.asarray(point_geom.ComputePointsAtTime(1, 0))
+        np.testing.assert_allclose(expected_points, [[1 / viewer.fps, 0, 0]], atol=1.0e-7)
+        expected_transforms = {}
+        for instancer in (spheres, lines, batch):
+            expected = np.asarray(instancer.ComputeInstanceTransformsAtTime(1, 0))
+            self.assertFalse(np.allclose(expected, np.asarray(instancer.ComputeInstanceTransformsAtTime(0, 0))))
+            expected_transforms[instancer.GetPath()] = expected
+
+        stage = self._save_stage(viewer)
+        point_geom = UsdGeom.Points.Get(stage, "/root/points")
+        self.assertEqual(point_geom.GetPointsAttr().GetTimeSamples(), [0.0, 2.0])
+        np.testing.assert_allclose(point_geom.ComputePointsAtTime(1, 0), expected_points)
+        for path, expected in expected_transforms.items():
+            with self.subTest(path=path):
+                instancer = UsdGeom.PointInstancer.Get(stage, path)
+                self.assertEqual(instancer.GetPositionsAttr().GetTimeSamples(), [0.0, 2.0])
+                np.testing.assert_allclose(instancer.ComputeInstanceTransformsAtTime(1, 0), expected)
+        self.assertEqual(UsdGeom.PointInstancer.Get(stage, "/root/static").GetPositionsAttr().GetTimeSamples(), [])
+
     @requires("PIL")
     def test_cached_textured_mesh_instance_materials(self):
         """Keep cache-owned mesh UVs and per-instance material overrides on native instances."""
@@ -1039,6 +1122,38 @@ class TestViewerUSD(unittest.TestCase):
         root = UsdGeom.Imageable.Get(stage, "/root/sphere/instance_0")
         self.assertTrue(root.GetPrim().IsInstance())
         self.assertEqual([root.ComputeVisibility(t) for t in (0, 1)], ["inherited", "invisible"])
+
+    def test_interrupted_finalization_preserves_samples(self):
+        """Restore erased time samples when finalization is interrupted and recording resumes."""
+        from pxr import Sdf
+
+        viewer = self._make_viewer()
+        points = wp.array([[0, 0, 0]], dtype=wp.vec3)
+        for frame in (0, 2):
+            viewer.begin_frame(frame / viewer.fps)
+            path = viewer.log_points("/points", points)
+        layer = viewer.stage.GetRootLayer()
+        original = layer.ExportToString()
+        erase_sample = Sdf.Layer.EraseTimeSample
+
+        def interrupt(layer, path, time):
+            erase_sample(layer, path, time)
+            if path.name == "points" and time == 2.0:
+                raise KeyboardInterrupt()
+
+        with mock.patch.object(Sdf.Layer, "EraseTimeSample", interrupt), self.assertRaises(KeyboardInterrupt):
+            viewer.close()
+        self.assertEqual(layer.ExportToString(), original)
+
+        viewer.begin_frame(4.0 / viewer.fps)
+        moved = wp.array([[4, 0, 0]], dtype=wp.vec3)
+        viewer.log_points("/points", moved)
+        stage = self._save_stage(viewer)
+        attr = UsdGeom.Points.Get(stage, path).GetPointsAttr()
+        self.assertEqual(attr.GetTimeSamples(), [0.0, 2.0, 4.0])
+        np.testing.assert_array_equal(attr.Get(0), points.numpy())
+        np.testing.assert_array_equal(attr.Get(2), points.numpy())
+        np.testing.assert_array_equal(attr.Get(4), moved.numpy())
 
     def test_close_saves_edit_locked_recording(self):
         """Save without optimization when a caller has locked the layer for editing."""

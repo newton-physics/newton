@@ -931,15 +931,18 @@ can use ``Usd.TraverseInstanceProxies()``.
 
 Constant recorded transforms, visibility, appearance, and debug point or line
 attributes are compacted on save in ordinary viewer recordings. Changing values
-retain their time samples. Export optimization is skipped for stages with
-additional USD composition. Geometry created directly through
+retain their time samples, as do debug primitives with authored velocities,
+accelerations or angular velocities because USD uses sample times to evaluate
+motion. Export optimization is skipped for stages with additional USD
+composition. Geometry created directly through
 ``log_geo()`` and ``log_mesh()`` and references to that geometry retain their
 existing layout and time-sampled geometry behavior. ``ViewerRTX`` continues
 to use mesh-based runtime geometry.
 
 Reusing an output path starts a new recording. Stop logging to the previous
 viewer before reusing its output path; clearing or closing the old viewer will
-leave the replacement recording intact.
+leave the replacement recording intact. If a replacement fails to initialize,
+the previous viewer retains its recording.
 
 External Integrations
 ---------------------

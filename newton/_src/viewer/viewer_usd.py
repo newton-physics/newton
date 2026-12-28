@@ -131,48 +131,23 @@ class ViewerUSD(ViewerBase):
         self.num_frames = num_frames
         self.points_as_spheres = points_as_spheres
 
-        # Create USD stage. If this output path is already registered in the
-        # current process, reuse and clear the existing layer instead of
-        # calling CreateNew() again (which raises for duplicate identifiers).
+        # Initialize a replacement in memory before taking over an existing
+        # layer, so a failed constructor leaves the current recording intact.
         recording_path = os.path.realpath(self.output_path)
         with self._recording_lock:
             existing_layer = Sdf.Layer.Find(recording_path)
             if existing_layer is not None:
-                existing_layer.Clear()
-                self.stage = Usd.Stage.Open(existing_layer)
+                self.stage = Usd.Stage.CreateInMemory()
             else:
                 self.stage = Usd.Stage.CreateNew(recording_path)
+            self._reset_stage()
+            self.set_model(None)
+            if existing_layer is not None:
+                stage = Usd.Stage.Open(existing_layer)
+                existing_layer.TransferContent(self.stage.GetRootLayer())
+                self.stage = stage
+                self.root = UsdGeom.Xform.Get(stage, self._root_path)
             self._recording_owners[self.stage.GetRootLayer()] = self
-        self.stage.SetTimeCodesPerSecond(fps)  # number of timeCodes per second for data storage
-        self.stage.SetFramesPerSecond(fps)  # display frame rate (timeline FPS in DCC tools)
-        self.stage.SetStartTimeCode(0)
-
-        axis_token = {
-            "X": UsdGeom.Tokens.x,
-            "Y": UsdGeom.Tokens.y,
-            "Z": UsdGeom.Tokens.z,
-        }.get(self.up_axis.strip().upper())
-
-        UsdGeom.SetStageUpAxis(self.stage, axis_token)
-        UsdGeom.SetStageMetersPerUnit(self.stage, 1.0)
-
-        self.root = UsdGeom.Xform.Define(self.stage, self._root_path)
-
-        # apply root scaling
-        self.root.ClearXformOpOrder()
-        s = self.root.AddScaleOp()
-        s.Set(
-            Gf.Vec3d(float(scaling), float(scaling), float(scaling)),
-            Usd.TimeCode.Default() if self._export_gprims else 0.0,
-        )
-
-        self.stage.SetDefaultPrim(self.root.GetPrim())
-
-        # Track current frame
-        self._frame_index = 0
-        self._frame_count = 0
-
-        self.set_model(None)
 
     @override
     def _init_extra_layer_state(self, layer) -> None:
@@ -396,8 +371,15 @@ class ViewerUSD(ViewerBase):
                 ):
                     instances.append(spec)
             for prim in (*state._instancers.values(), *state._points.values()):
-                if prim:
-                    sampled[prim.GetPath()] = debug_fields
+                if not prim:
+                    continue
+                # USD evaluates motion relative to the recorded sample times.
+                if any(
+                    attr.GetName() in ("velocities", "accelerations", "angularVelocities")
+                    for attr in prim.GetPrim().GetAuthoredAttributes()
+                ):
+                    continue
+                sampled[prim.GetPath()] = debug_fields
 
         # Do not infer composition dependencies in arbitrary USD. Only the
         # expected internal prototype references can participate in this pass.
@@ -489,8 +471,8 @@ class ViewerUSD(ViewerBase):
                         spec.instanceable = True
                 if not layer.Save():
                     raise RuntimeError(f"Failed to save USD recording '{layer.identifier}'")
-            except Exception:
-                # A failed save must leave the recording available for another attempt.
+            except BaseException:
+                # A failed or interrupted save must leave the recording available for another attempt.
                 with Sdf.ChangeBlock():
                     for spec, times, value, had_default in samples:
                         if not had_default:
