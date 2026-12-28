@@ -929,10 +929,16 @@ stage (for example, under an inactive ancestor). Changing geometry, transforms,
 and visibility retain their animation. This reduces the saved
 data without changing memory use during recording. Both export optimizations
 are skipped when the stage has a nonempty session layer, muted layers,
-restricted load rules or population mask, or variant specs in any contributing
-layer (including sublayers, references, and payloads).
-These can conceal composition dependencies or defaults that become relevant
-when the file is reopened or a variant is selected.
+restricted load rules or population mask, a nondefault asset resolver context,
+or unresolved or aliased composition layers. Contributing layers other than
+the recording must match their saved contents. Variants, relocates, value clips, path expressions,
+inherits, and specializes also prevent optimization. Only local layer opinions
+and independent, single-hop reference and payload arcs are eligible.
+Nested or multiple arcs, composition list deletions or reordering, sublayer
+stacks containing reference or payload arcs, and composition back into the
+recording from another layer retain the recorded data. These conditions can
+conceal geometry dependencies or weaker authored defaults that become relevant
+when the file is reopened or composed.
 
 The saved stage uses native USD instancing for simple references to shared
 geometry. Eligible shared sources (including visible ones) and their instances
@@ -940,11 +946,14 @@ store geometry under a ``geom`` child of an ``Xform`` root, with per-instance
 transforms, visibility, and appearance on the root.
 Scripts inspecting the saved scene should traverse geometry with
 ``Usd.TraverseInstanceProxies()``. Prototypes with independently authored
-geometry overrides, nested objects, custom applied schemas, or composition
-dependencies retain their recorded hierarchy. Instancing finalization is also
-skipped for stages with sublayers. Geometry that is not an eligible shared
-source retains its original logging path. The live stage and RTX retain their
-recording layout.
+geometry overrides, connected display primvars, nested objects, custom applied
+schemas, or composition dependencies retain their recorded hierarchy.
+Instancing finalization is also skipped for stages with sublayers. Additional
+references and payloads targeting the recording itself, including via its
+filename or default prim, protect
+their targets from relocation. Geometry that is not an eligible shared source
+retains its original logging path. The live stage and RTX retain their recording
+layout.
 
 External Integrations
 ---------------------

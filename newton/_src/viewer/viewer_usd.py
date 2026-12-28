@@ -10,6 +10,7 @@ import os
 import tempfile
 import warnings
 from collections import defaultdict
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -87,6 +88,14 @@ class ViewerUSD(ViewerBase):
     _root_path = "/root"
     _export_gprims = True
     _supports_deformable_visual_meshes = True
+
+    @dataclass
+    class _ExportComposition:
+        """Authored root-layer dependencies shared by export finalization."""
+
+        target_specs: list[Sdf.AttributeSpec | Sdf.RelationshipSpec]
+        arcs: dict[Sdf.Path, tuple[Sdf.Reference | Sdf.Payload, Sdf.Path | None]]
+        """Arc sites with their authored arcs and resolved root-layer targets, if any."""
 
     def __init__(
         self,
@@ -276,14 +285,179 @@ class ViewerUSD(ViewerBase):
             return self._frame_count < self.num_frames
         return True
 
-    def _has_variant_specs(self) -> bool:
-        """Check for alternate composition opinions in all contributing layers."""
-        for layer in self.stage.GetUsedLayers():
-            paths = []
-            layer.Traverse(Sdf.Path.absoluteRootPath, paths.append)
-            if any(path.ContainsPrimVariantSelection() for path in paths):
-                return True
-        return False
+    @staticmethod
+    def _matches_saved_layer(layer: Sdf.Layer, saved: Sdf.Layer) -> bool:
+        """Compare authored paths and values without converting large arrays to text."""
+        paths = []
+        saved_paths = []
+        layer.Traverse(Sdf.Path.absoluteRootPath, paths.append)
+        saved.Traverse(Sdf.Path.absoluteRootPath, saved_paths.append)
+        # Connection and relationship target specs have no fields of their own
+        # in the Sdf schema. Their authored paths are in their parent list ops.
+        paths = [path for path in paths if not path.IsTargetPath()]
+        saved_paths = [path for path in saved_paths if not path.IsTargetPath()]
+        # ListInfoKeys excludes child names, which are covered by traversal.
+        if set(paths) != set(saved_paths):
+            return False
+        for path in paths:
+            spec = layer.GetObjectAtPath(path)
+            saved_spec = saved.GetObjectAtPath(path)
+            if spec is None or saved_spec is None:
+                return False
+            keys = set(spec.ListInfoKeys())
+            if keys != set(saved_spec.ListInfoKeys()):
+                return False
+            try:
+                if any(spec.GetInfo(key) != saved_spec.GetInfo(key) for key in keys):
+                    return False
+            except (TypeError, ValueError):
+                return False
+        return True
+
+    def _get_export_composition(self) -> _ExportComposition | None:
+        """Collect root-layer dependencies if the composition is safe to optimize.
+
+        Only local layer opinions and independent, single-hop references and
+        payloads are supported. More complex composition can hide geometry
+        dependencies or weaker authored defaults elsewhere in the stage.
+        """
+        from pxr import Ar, Tf
+
+        stage = self.stage
+        if stage.GetCompositionErrors():
+            return None
+        root = stage.GetRootLayer()
+        session = stage.GetSessionLayer()
+        layers = set(stage.GetUsedLayers())
+        context = stage.GetPathResolverContext()
+        if context != Ar.GetResolver().CreateDefaultContextForAsset(root.realPath):
+            return None
+        composition = self._ExportComposition([], {})
+        asset_layers = {}
+        arc_sites = {layer: set() for layer in layers}
+        arc_targets = set()
+        unsupported_fields = {
+            "clips",
+            "clipSets",
+            "relocates",
+            Sdf.PrimSpec.InheritPathsKey,
+            Sdf.PrimSpec.SpecializesKey,
+            Sdf.PrimSpec.VariantSelectionKey,
+            Sdf.PrimSpec.VariantSetNamesKey,
+        }
+        arc_keys = (Sdf.PrimSpec.ReferencesKey, Sdf.PrimSpec.PayloadKey)
+        path_expression_types = (Sdf.ValueTypeNames.PathExpression, Sdf.ValueTypeNames.PathExpressionArray)
+        connection_key = Sdf.AttributeSpec.ConnectionPathsKey
+        target_key = Sdf.RelationshipSpec.TargetsKey
+
+        def resolve_layer(anchor, asset_path):
+            if not asset_path:
+                return anchor
+            key = (anchor, asset_path)
+            if key not in asset_layers:
+                asset_layers[key] = Sdf.Layer.FindRelativeToLayer(anchor, asset_path)
+            return asset_layers[key]
+
+        with Ar.ResolverContextBinder(context):
+            for layer in layers:
+                if layer.HasRelocates():
+                    return None
+                # A filesystem alias may be a separate cached Sdf layer that
+                # will see different data when the root is saved and reopened.
+                if layer != root and layer != session:
+                    if layer.dirty or not layer.realPath or not root.realPath:
+                        return None
+                    try:
+                        if os.path.samefile(layer.realPath, root.realPath):
+                            return None
+                        # A clean cached layer can still differ from the file
+                        # that a new process will load after export.
+                        if (
+                            layer.GetFileFormat().formatId not in ("usd", "usda", "usdc")
+                            or layer.GetFileFormatArguments()
+                            or layer.GetExternalAssetDependencies()
+                        ):
+                            return None
+                        saved_layer = Sdf.Layer.OpenAsAnonymous(layer.realPath)
+                        if not saved_layer or not self._matches_saved_layer(layer, saved_layer):
+                            return None
+                    except (OSError, Tf.ErrorException):
+                        return None
+                # Inactive or unresolved assets may conceal opinions that are
+                # not represented in the live stage's used-layer set.
+                if any(resolve_layer(layer, asset) not in layers for asset in layer.subLayerPaths):
+                    return None
+
+                paths = []
+                layer.Traverse(Sdf.Path.absoluteRootPath, paths.append)
+                for path in paths:
+                    if path.ContainsPrimVariantSelection():
+                        return None
+                    if path.IsPropertyPath():
+                        prop = layer.GetPropertyAtPath(path)
+                        if isinstance(prop, Sdf.AttributeSpec):
+                            if prop.typeName in path_expression_types:
+                                return None
+                            if layer == root and prop.HasInfo(connection_key):
+                                composition.target_specs.append(prop)
+                        elif layer == root and isinstance(prop, Sdf.RelationshipSpec) and prop.HasInfo(target_key):
+                            composition.target_specs.append(prop)
+                        continue
+                    if not path.IsPrimPath():
+                        continue
+                    spec = layer.GetPrimAtPath(path)
+                    fields = spec.ListInfoKeys()
+                    if unsupported_fields.intersection(fields):
+                        return None
+                    arcs = []
+                    for key in arc_keys:
+                        if key in fields:
+                            arc_list = spec.GetInfo(key)
+                            if arc_list.deletedItems or arc_list.orderedItems:
+                                return None
+                            arcs.extend(arc_list.GetAddedOrExplicitItems())
+                    if not arcs:
+                        continue
+                    if len(arcs) != 1:
+                        return None
+                    arc = arcs[0]
+                    target_layer = resolve_layer(layer, arc.assetPath)
+                    if target_layer not in layers:
+                        return None
+                    if target_layer == root:
+                        if layer != root:
+                            return None
+                    target = arc.primPath or target_layer.GetDefaultPrimAsPath()
+                    if not target.IsPrimPath():
+                        return None
+                    if (target_layer, target) not in arc_targets and target_layer.GetPrimAtPath(target) is None:
+                        return None
+                    arc_sites[layer].add(path)
+                    arc_targets.add((target_layer, target))
+                    if layer == root:
+                        composition.arcs[path] = (arc, target if target_layer == root else None)
+
+        # Sublayers can contribute additional arcs or weaker defaults at a
+        # referenced prim. Allow purely local layer stacks as before.
+        if arc_targets and any(layer.subLayerPaths for layer in layers):
+            return None
+        arc_ancestors = {
+            layer: {
+                ancestor for parent in {path.GetParentPath() for path in sites} for ancestor in parent.GetPrefixes()
+            }
+            for layer, sites in arc_sites.items()
+        }
+        # A single-hop arc graph has no nested authoring sites or targets
+        # overlapping other arc sites. Otherwise introducing a default in
+        # one branch can mask a weaker authored default in another branch.
+        if any(sites & arc_ancestors[layer] for layer, sites in arc_sites.items()):
+            return None
+        if any(
+            target in arc_ancestors[layer] or any(prefix in arc_sites[layer] for prefix in target.GetPrefixes())
+            for layer, target in arc_targets
+        ):
+            return None
+        return composition
 
     def _collapse_constant_time_samples(self):
         """Replace constant time samples with default values in the export layer."""
@@ -340,17 +514,7 @@ class ViewerUSD(ViewerBase):
             "primvars:displayOpacity",
         ) or name.startswith(("xformOp:", "material:binding", "primvars:displayColor:", "primvars:displayOpacity:"))
 
-    @staticmethod
-    def _has_other_composition(spec: Sdf.PrimSpec) -> bool:
-        return bool(
-            spec.payloadList.GetAppliedItems()
-            or spec.inheritPathList.GetAppliedItems()
-            or spec.specializesList.GetAppliedItems()
-            or len(spec.variantSelections)
-            or len(spec.variantSets)
-        )
-
-    def _finalize_instances(self) -> None:
+    def _finalize_instances(self, composition: _ExportComposition) -> None:
         """Enable native instancing for simple, unmodified references at export time.
 
         Keep the recording hierarchy when a source or instance has separately
@@ -367,67 +531,48 @@ class ViewerUSD(ViewerBase):
         sources = {prim.GetPath() for state in self._layers.values() for prim in state._meshes.values() if prim}
         groups = {prim.GetPath() for state in self._layers.values() for prim in state._instance_groups.values() if prim}
         references = defaultdict(list)
-        composition_paths = set()
         unsafe_targets = set()
         geometry_targets = set()
 
-        # Inspect authored specs once. Composed prim traversal can visit a
-        # reference repeatedly and miss overrides below instance roots.
-        paths = []
-        layer.Traverse(Sdf.Path.absoluteRootPath, paths.append)
+        for path, (arc, target) in composition.arcs.items():
+            if target is None:
+                continue
+            if isinstance(arc, Sdf.Reference) and not arc.assetPath and arc.primPath and path.GetParentPath() in groups:
+                references[target].append(path)
+            else:
+                unsafe_targets.add(target)
+
+        # Inspect authored relationship and connection list edits, including
+        # edits beneath inactive or instance roots.
         connection_key = Sdf.AttributeSpec.ConnectionPathsKey
         target_key = Sdf.RelationshipSpec.TargetsKey
-        for path in paths:
-            if path.IsPropertyPath():
-                attr = layer.GetAttributeAtPath(path)
-                rel = None if attr else layer.GetRelationshipAtPath(path)
-                if attr and attr.HasInfo(connection_key):
-                    target_list = attr.GetInfo(connection_key)
-                elif rel and rel.HasInfo(target_key):
-                    target_list = rel.GetInfo(target_key)
-                else:
-                    continue
-                # Every authored list edit can depend on the original target path.
-                target_paths = (
-                    target_list.explicitItems
-                    if target_list.isExplicit
-                    else (*target_list.GetAddedOrExplicitItems(), *target_list.deletedItems, *target_list.orderedItems)
-                )
-                targets = [target.MakeAbsolutePath(path.GetPrimPath()) for target in target_paths]
-                geometry_targets.update(
-                    target.GetPrimPath()
-                    for target in targets
-                    if target.IsPropertyPath() and not self._is_instance_root_property(target.name)
-                )
-                owner = stage.GetPrimAtPath(path.GetPrimPath()) if rel and rel.name == "prototypes" else None
-                if not (owner and owner.IsA(UsdGeom.PointInstancer)):
-                    geometry_targets.update(target for target in targets if target.IsPrimPath())
-                continue
-
-            if not path.IsPrimPath():
-                continue
-            spec = layer.GetPrimAtPath(path)
-            unsafe_targets.update(spec.inheritPathList.GetAppliedItems())
-            unsafe_targets.update(spec.specializesList.GetAppliedItems())
-            unsafe_targets.update(
-                p.primPath for p in spec.payloadList.GetAppliedItems() if not p.assetPath and p.primPath
+        for prop in composition.target_specs:
+            path = prop.path
+            is_relationship = isinstance(prop, Sdf.RelationshipSpec)
+            target_list = prop.GetInfo(target_key if is_relationship else connection_key)
+            # Every authored list edit can depend on the original target path.
+            target_paths = (
+                target_list.explicitItems
+                if target_list.isExplicit
+                else (*target_list.GetAddedOrExplicitItems(), *target_list.deletedItems, *target_list.orderedItems)
             )
-            refs = spec.referenceList.GetAppliedItems()
-            if refs or self._has_other_composition(spec):
-                composition_paths.add(path)
-            if not refs:
-                continue
-            internal = [ref.primPath for ref in refs if not ref.assetPath and ref.primPath]
-            if len(refs) != 1 or len(internal) != 1 or path.GetParentPath() not in groups:
-                unsafe_targets.update(internal)
-                continue
-            references[internal[0]].append(path)
+            targets = [target.MakeAbsolutePath(path.GetPrimPath()) for target in target_paths]
+            geometry_targets.update(
+                target.GetPrimPath()
+                for target in targets
+                if target.IsPropertyPath() and not self._is_instance_root_property(target.name)
+            )
+            owner = stage.GetPrimAtPath(path.GetPrimPath()) if is_relationship and prop.name == "prototypes" else None
+            if not (owner and owner.IsA(UsdGeom.PointInstancer)):
+                geometry_targets.update(target for target in targets if target.IsPrimPath())
 
-        composition_paths.update(references)
-        composition_paths.update(unsafe_targets)
+        composition_paths = set(composition.arcs) | references.keys() | unsafe_targets
         for source in sorted(sources):
             instances = references.get(source)
-            if not instances or source in unsafe_targets:
+            if not instances:
+                continue
+            roots = {source, *instances}
+            if roots & unsafe_targets:
                 continue
             if any(
                 ancestor in composition_paths for path in (source, *instances) for ancestor in path.GetPrefixes()[:-1]
@@ -435,7 +580,7 @@ class ViewerUSD(ViewerBase):
                 continue
             prim = stage.GetPrimAtPath(source)
             spec = layer.GetPrimAtPath(source)
-            if not prim or spec is None or spec.referenceList.GetAppliedItems() or self._has_other_composition(spec):
+            if not prim or spec is None or source in composition.arcs:
                 continue
             instance_prims = [stage.GetPrimAtPath(path) for path in instances]
             if not prim.IsActive() or any(not instance or not instance.IsActive() for instance in instance_prims):
@@ -463,19 +608,23 @@ class ViewerUSD(ViewerBase):
             if any(
                 item.nameChildren
                 or item.typeName
-                or self._has_other_composition(item)
                 or any(not self._is_instance_root_property(prop.name) for prop in item.properties)
                 for item in (layer.GetPrimAtPath(path) for path in instances)
             ):
                 continue
 
             if not wrapped:
-                roots = {source, *instances}
                 if roots & geometry_targets:
                     continue
-                # Only constant display primvars can inherit from an Xform.
+                # Only constant display values can inherit from an Xform.
+                # Connections on these primvars do not inherit onto geometry.
                 if any(
-                    pv and pv.HasAuthoredValue() and pv.GetInterpolation() != UsdGeom.Tokens.constant
+                    pv
+                    and (
+                        pv.GetAttr().HasAuthoredConnections()
+                        or pv.GetIndicesAttr().HasAuthoredConnections()
+                        or (pv.HasAuthoredValue() and pv.GetInterpolation() != UsdGeom.Tokens.constant)
+                    )
                     for path in roots
                     for name in ("displayColor", "displayOpacity")
                     for pv in (UsdGeom.PrimvarsAPI(stage.GetPrimAtPath(path)).GetPrimvar(name),)
@@ -516,16 +665,16 @@ class ViewerUSD(ViewerBase):
         """
         # The saved root layer will be reopened without these stage-specific
         # composition settings, which can hide authored defaults or dependencies.
-        # Other variant selections can also expose different composition opinions.
         if (
             self.stage.GetSessionLayer().empty
             and not self.stage.GetMutedLayers()
             and self.stage.GetLoadRules() == Usd.StageLoadRules.LoadAll()
             and self.stage.GetPopulationMask() == Usd.StagePopulationMask.All()
-            and not self._has_variant_specs()
         ):
-            self._finalize_instances()
-            self._collapse_constant_time_samples()
+            composition = self._get_export_composition()
+            if composition is not None:
+                self._finalize_instances(composition)
+                self._collapse_constant_time_samples()
         self.stage.GetRootLayer().Save()
         self.stage = None
 

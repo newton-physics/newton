@@ -100,6 +100,7 @@ class TestViewerUSD(unittest.TestCase):
         asset = Usd.Stage.CreateNew(asset_path)
         source = asset.DefinePrim("/source")
         source.CreateAttribute("value", Sdf.ValueTypeNames.Double).Set(2.0)
+        source.CreateRelationship("dependency").AddTarget("/source")
         asset.GetRootLayer().Save()
         external = viewer.stage.DefinePrim("/root/external")
         external.GetReferences().AddReference(asset_path, "/source")
@@ -112,6 +113,10 @@ class TestViewerUSD(unittest.TestCase):
         external_value = stage.GetAttributeAtPath("/root/external.value")
         self.assertEqual(external_value.Get(), 2.0)
         self.assertEqual(external_value.GetTimeSamples(), [])
+        self.assertEqual(
+            stage.GetPrimAtPath("/root/external").GetRelationship("dependency").GetTargets(),
+            [Sdf.Path("/root/external")],
+        )
         for name, value in (("constant", 0.5), ("array", [1.0, 2.0])):
             attr = stage.GetAttributeAtPath(f"/root/samples.{name}")
             self.assertEqual(attr.GetTimeSamples(), [])
@@ -480,6 +485,429 @@ class TestViewerUSD(unittest.TestCase):
         stage = self._save_stage(viewer)
         self.assertAlmostEqual(UsdGeom.Sphere.Get(stage, nested_path).GetRadiusAttr().Get(0), 2.0)
         self.assertAlmostEqual(UsdGeom.Sphere.Get(stage, "/root/outer/nested/instance_0").GetRadiusAttr().Get(0), 0.5)
+
+    def test_preserve_layer_qualified_geometry_dependencies(self):
+        """Resolve reference and payload dependencies on the recording's own layer."""
+        from pxr import Sdf
+
+        xforms = wp.array([wp.transform_identity()], dtype=wp.transform)
+        for arc in ("reference", "payload"):
+            for mode in (
+                "internal",
+                "absolute",
+                "relative",
+                "internal_default",
+                "external_default",
+                "source_default",
+                "external_source_default",
+                "unrelated",
+            ):
+                with self.subTest(arc=arc, mode=mode):
+                    viewer = self._make_viewer()
+                    for name in ("shape", "other"):
+                        viewer.log_geo(f"/{name}", newton.GeoType.SPHERE, (0.5,), 0, True, hidden=True)
+                        viewer.log_instances(f"/{name}_copies", f"/{name}", xforms, None, None, None)
+                    target = Sdf.Path("/root/shape")
+                    asset_path = ""
+                    custom_path = "/root/custom"
+                    if mode in ("absolute", "relative", "external_default", "external_source_default"):
+                        asset_path = viewer.output_path if mode == "absolute" else os.path.basename(viewer.output_path)
+                    if mode in ("internal_default", "external_default"):
+                        target = Sdf.Path.emptyPath
+                        custom_path = "/custom"
+                    elif mode in ("source_default", "external_source_default"):
+                        viewer.stage.SetDefaultPrim(viewer.stage.GetPrimAtPath("/root/shape"))
+                        target = Sdf.Path.emptyPath
+                    elif mode == "unrelated":
+                        asset_path = os.path.join(viewer._test_work_dir, "unrelated.usda")
+                        asset = Usd.Stage.CreateNew(asset_path)
+                        UsdGeom.Sphere.Define(asset, target).GetRadiusAttr().Set(1.0)
+                        asset.GetRootLayer().Save()
+                    custom = viewer.stage.DefinePrim(custom_path)
+                    if arc == "reference":
+                        if target:
+                            custom.GetReferences().AddReference(asset_path, target)
+                        else:
+                            custom.GetReferences().AddReference(asset_path)
+                    else:
+                        if target:
+                            custom.GetPayloads().AddPayload(asset_path, target)
+                        else:
+                            custom.GetPayloads().AddPayload(asset_path)
+                    geometry_path = f"{custom_path}/shape" if custom_path == "/custom" else custom_path
+                    UsdGeom.Sphere.Get(viewer.stage, geometry_path).GetRadiusAttr().Set(2.0, 0)
+                    stage = self._save_stage(viewer)
+
+                    self.assertAlmostEqual(UsdGeom.Sphere.Get(stage, geometry_path).GetRadiusAttr().Get(0), 2.0)
+                    self.assertEqual(
+                        stage.GetPrimAtPath("/root/shape_copies/instance_0").IsInstance(), mode == "unrelated"
+                    )
+                    # Direct dependencies on one source must not prevent safe instancing of another.
+                    self.assertEqual(
+                        stage.GetPrimAtPath("/root/other_copies/instance_0").IsInstance(), custom_path != "/custom"
+                    )
+
+    def test_preserve_instance_composition_dependencies(self):
+        """Keep overrides composed through a viewer instance rather than its source."""
+        xforms = wp.array([wp.transform_identity()], dtype=wp.transform)
+        for arc in ("reference", "payload", "inherit", "specializes"):
+            with self.subTest(arc=arc):
+                viewer = self._make_viewer()
+                viewer.log_geo("/shape", newton.GeoType.SPHERE, (0.5,), 0, True, hidden=True)
+                viewer.log_instances("/copies", "/shape", xforms, None, None, None)
+                target = "/root/copies/instance_0"
+                custom = viewer.stage.DefinePrim("/root/custom")
+                if arc == "reference":
+                    custom.GetReferences().AddInternalReference(target)
+                elif arc == "payload":
+                    custom.GetPayloads().AddInternalPayload(target)
+                elif arc == "inherit":
+                    custom.GetInherits().AddInherit(target)
+                else:
+                    custom.GetSpecializes().AddSpecialize(target)
+                UsdGeom.Sphere(custom).GetRadiusAttr().Set(2.0, 0)
+                stage = self._save_stage(viewer)
+                self.assertAlmostEqual(UsdGeom.Sphere.Get(stage, "/root/custom").GetRadiusAttr().Get(0), 2.0)
+                self.assertFalse(stage.GetPrimAtPath(target).IsInstance())
+
+    def test_preserve_indirect_layer_dependencies(self):
+        """Keep overrides through a contributing, inactive, or stale external layer."""
+        from pxr import Sdf
+
+        xforms = wp.array([wp.transform_identity()], dtype=wp.transform)
+        for mode in ("active", "inactive", "stale"):
+            with self.subTest(mode=mode):
+                viewer = self._make_viewer()
+                viewer.log_geo("/shape", newton.GeoType.SPHERE, (0.5,), 0, True, hidden=True)
+                viewer.log_instances("/copies", "/shape", xforms, None, None, None)
+                bridge_path = os.path.join(viewer._test_work_dir, "bridge.usda")
+                bridge = Usd.Stage.CreateNew(bridge_path)
+                source = bridge.DefinePrim("/bridge")
+                if mode == "stale":
+                    UsdGeom.Sphere.Define(bridge, "/bridge")
+                else:
+                    source.GetReferences().AddReference(os.path.basename(viewer.output_path), "/root/shape")
+                UsdGeom.Sphere(source).GetRadiusAttr().Set(2.0, 0)
+                bridge.GetRootLayer().Save()
+                custom = viewer.stage.DefinePrim("/root/custom")
+                custom.GetReferences().AddReference(bridge_path, "/bridge")
+                custom.SetActive(mode != "inactive")
+                if mode == "stale":
+                    # The saved bridge now references the recording, while
+                    # the live stage still sees the independently defined sphere.
+                    replacement = Sdf.Layer.CreateAnonymous()
+                    replacement.TransferContent(bridge.GetRootLayer())
+                    spec = replacement.GetPrimAtPath("/bridge")
+                    spec.ClearInfo("typeName")
+                    spec.referenceList.prependedItems = [
+                        Sdf.Reference(os.path.basename(viewer.output_path), "/root/shape")
+                    ]
+                    replacement_path = os.path.join(viewer._test_work_dir, "replacement.usda")
+                    replacement.Export(replacement_path)
+                    os.replace(replacement_path, bridge_path)
+                stage = self._save_stage(viewer)
+                if mode == "stale":
+                    bridge.GetRootLayer().Reload(True)
+                stage.GetPrimAtPath("/root/custom").SetActive(True)
+                self.assertAlmostEqual(UsdGeom.Sphere.Get(stage, "/root/custom").GetRadiusAttr().Get(0), 2.0)
+                self.assertFalse(stage.GetPrimAtPath("/root/copies/instance_0").IsInstance())
+
+    def test_preserve_aliased_recording_dependency(self):
+        """Preserve overrides from a second layer handle for the recording file."""
+        from pxr import Sdf
+
+        viewer = self._make_viewer()
+        viewer.log_geo("/shape", newton.GeoType.SPHERE, (0.5,), 0, True, hidden=True)
+        viewer.log_instances(
+            "/copies", "/shape", wp.array([wp.transform_identity()], dtype=wp.transform), None, None, None
+        )
+        layer = viewer.stage.GetRootLayer()
+        layer.Save()
+        alias = os.path.join(viewer._test_work_dir, "alias.usda")
+        try:
+            os.symlink(viewer.output_path, alias)
+        except OSError as exc:
+            self.skipTest(f"Symbolic links are unavailable: {exc}")
+        custom = viewer.stage.DefinePrim("/root/custom")
+        custom.GetReferences().AddReference(alias, "/root/shape")
+        UsdGeom.Sphere(custom).GetRadiusAttr().Set(2.0, 0)
+        stage = self._save_stage(viewer)
+        # Reload the separately cached layer as a consumer reopening the saved file would.
+        alias_layer = Sdf.Layer.FindRelativeToLayer(stage.GetRootLayer(), alias)
+        self.assertTrue(alias_layer)
+        alias_layer.Reload(True)
+        self.assertAlmostEqual(UsdGeom.Sphere.Get(stage, "/root/custom").GetRadiusAttr().Get(0), 2.0)
+        self.assertFalse(stage.GetPrimAtPath("/root/copies/instance_0").IsInstance())
+
+    def test_close_preserves_defaults_across_composition_branches(self):
+        """Keep weaker authored defaults visible alongside stronger numeric samples."""
+        from pxr import Sdf
+
+        for arc in ("reference", "payload", "specializes"):
+            with self.subTest(arc=arc):
+                viewer = self._make_viewer()
+                source = viewer.stage.DefinePrim("/root/source")
+                attr = source.CreateAttribute("value", Sdf.ValueTypeNames.Double)
+                attr.Set(1.0, 0)
+                attr.Set(1.0, 2)
+                weaker = viewer.stage.DefinePrim("/root/weaker")
+                weaker.CreateAttribute("value", Sdf.ValueTypeNames.Double).Set(9.0)
+                copy = viewer.stage.DefinePrim("/root/copy")
+                copy.GetReferences().AddInternalReference(source.GetPath())
+                if arc == "reference":
+                    copy.GetReferences().AddInternalReference(weaker.GetPath())
+                elif arc == "payload":
+                    copy.GetPayloads().AddInternalPayload(weaker.GetPath())
+                else:
+                    copy.GetSpecializes().AddSpecialize(weaker.GetPath())
+                stage = self._save_stage(viewer)
+                saved = stage.GetAttributeAtPath("/root/copy.value")
+                self.assertEqual(saved.Get(), 9.0)
+                self.assertEqual(saved.Get(1), 1.0)
+                self.assertEqual(saved.GetTimeSamples(), [0.0, 2.0])
+
+    def test_close_preserves_local_sublayer_defaults(self):
+        """Collapse local samples when composed sublayer defaults agree."""
+        from pxr import Sdf
+
+        viewer = self._make_viewer()
+        asset_path = os.path.join(viewer._test_work_dir, "defaults.usdc")
+        asset = Usd.Stage.CreateNew(asset_path)
+        source = asset.DefinePrim("/root/source")
+        for name, value in (("constant", 1.0), ("distinct", 9.0)):
+            source.CreateAttribute(name, Sdf.ValueTypeNames.Double).Set(value)
+        asset.GetRootLayer().Save()
+        viewer.stage.GetRootLayer().subLayerPaths.append(asset_path)
+        source = viewer.stage.GetPrimAtPath("/root/source")
+        for name in ("constant", "distinct"):
+            attr = source.GetAttribute(name)
+            for time in (0, 2):
+                attr.Set(1.0, time)
+        stage = self._save_stage(viewer)
+        constant = stage.GetAttributeAtPath("/root/source.constant")
+        self.assertEqual(constant.GetTimeSamples(), [])
+        self.assertEqual(constant.Get(), 1.0)
+        distinct = stage.GetAttributeAtPath("/root/source.distinct")
+        self.assertEqual(distinct.GetTimeSamples(), [0.0, 2.0])
+        self.assertEqual(distinct.Get(), 9.0)
+        self.assertEqual(distinct.Get(1), 1.0)
+
+    def test_close_preserves_samples_with_unsaved_dependency(self):
+        """Keep samples when contributing layer contents differ from disk."""
+        from pxr import Sdf
+
+        for arc in ("reference", "payload", "sublayer"):
+            for dirty in (True, False):
+                with self.subTest(arc=arc, dirty=dirty):
+                    viewer = self._make_viewer()
+                    asset_path = os.path.join(viewer._test_work_dir, "defaults.usda")
+                    asset = Usd.Stage.CreateNew(asset_path)
+                    source = asset.DefinePrim("/root/source")
+                    value = source.CreateAttribute("value", Sdf.ValueTypeNames.Double)
+                    value.Set(1.0 if dirty else 9.0)
+                    asset_layer = asset.GetRootLayer()
+                    asset_layer.Save()
+                    if dirty:
+                        value.Set(9.0)
+                    if arc == "sublayer":
+                        viewer.stage.GetRootLayer().subLayerPaths.append(asset_path)
+                        copy = viewer.stage.GetPrimAtPath("/root/source")
+                    else:
+                        copy = viewer.stage.DefinePrim("/root/source")
+                        if arc == "reference":
+                            copy.GetReferences().AddReference(asset_path, "/root/source")
+                        else:
+                            copy.GetPayloads().AddPayload(asset_path, "/root/source")
+                    attr = copy.GetAttribute("value")
+                    for time in (0, 2):
+                        attr.Set(9.0, time)
+                    if not dirty:
+                        replacement = Sdf.Layer.CreateAnonymous()
+                        replacement.TransferContent(asset_layer)
+                        replacement.GetAttributeAtPath("/root/source.value").default = 1.0
+                        replacement_path = os.path.join(viewer._test_work_dir, "replacement.usda")
+                        replacement.Export(replacement_path)
+                        os.replace(replacement_path, asset_path)
+                    self.assertEqual(asset_layer.dirty, dirty)
+                    self.assertEqual(attr.Get(), 9.0)
+                    viewer.close()
+                    # Reopen against the persisted dependency as a new process would.
+                    asset_layer.Reload(True)
+                    stage = Usd.Stage.Open(viewer.output_path)
+                    attr = stage.GetAttributeAtPath("/root/source.value")
+                    self.assertEqual(attr.Get(), 1.0)
+                    self.assertEqual(attr.Get(1), 9.0)
+                    self.assertEqual(attr.GetTimeSamples(), [0.0, 2.0])
+
+    def test_close_preserves_samples_with_custom_resolver_context(self):
+        """Keep samples when the recording is composed with a different search context."""
+        from pxr import Ar, Sdf
+
+        viewer = self._make_viewer()
+        contexts = []
+        for name, default in (("recording", 9.0), ("reopened", 1.0)):
+            directory = os.path.join(viewer._test_work_dir, name)
+            os.mkdir(directory)
+            asset = Usd.Stage.CreateNew(os.path.join(directory, "defaults.usda"))
+            asset.DefinePrim("/source").CreateAttribute("value", Sdf.ValueTypeNames.Double).Set(default)
+            asset.GetRootLayer().Save()
+            contexts.append(Ar.ResolverContext(Ar.DefaultResolverContext([directory])))
+        viewer.stage = Usd.Stage.Open(viewer.stage.GetRootLayer(), contexts[0])
+        copy = viewer.stage.DefinePrim("/root/copy")
+        copy.GetReferences().AddReference("defaults.usda", "/source")
+        attr = copy.GetAttribute("value")
+        self.assertEqual(attr.Get(), 9.0)
+        for time in (0, 2):
+            attr.Set(9.0, time)
+        viewer.close()
+        stage = Usd.Stage.Open(viewer.output_path, contexts[1])
+        attr = stage.GetAttributeAtPath("/root/copy.value")
+        self.assertEqual(attr.Get(), 1.0)
+        self.assertEqual(attr.Get(1), 9.0)
+        self.assertEqual(attr.GetTimeSamples(), [0.0, 2.0])
+
+    def test_close_preserves_reference_time_offset(self):
+        """Preserve animation on a simple reference with a layer offset."""
+        from pxr import Sdf
+
+        viewer = self._make_viewer()
+        xforms = wp.array([wp.transform_identity()], dtype=wp.transform)
+        for frame, radius in ((0, 0.5), (2, 0.25)):
+            viewer.begin_frame(frame / viewer.fps)
+            viewer.log_geo("/shape", newton.GeoType.SPHERE, (radius,), 0, True, hidden=True)
+            viewer.log_instances("/copies", "/shape", xforms, None, None, None)
+        root = viewer.stage.GetPrimAtPath("/root/copies/instance_0")
+        root.GetReferences().SetReferences([Sdf.Reference("", "/root/shape", Sdf.LayerOffset(3, 2))])
+        radius = UsdGeom.Sphere(root).GetRadiusAttr()
+        expected = [radius.Get(t) for t in (3, 5, 7)]
+        stage = self._save_stage(viewer)
+        root = stage.GetPrimAtPath("/root/copies/instance_0")
+        self.assertTrue(root.IsInstance())
+        radius = UsdGeom.Sphere(root.GetChild("geom")).GetRadiusAttr()
+        np.testing.assert_allclose([radius.Get(t) for t in (3, 5, 7)], expected)
+
+    def test_close_preserves_composition_list_edits(self):
+        """Retain the recorded hierarchy when composition list edits are authored."""
+        from pxr import Sdf
+
+        xforms = wp.array([wp.transform_identity()], dtype=wp.transform)
+        for arc in ("reference", "payload"):
+            for field in ("deletedItems", "orderedItems"):
+                with self.subTest(arc=arc, field=field):
+                    viewer = self._make_viewer()
+                    viewer.log_geo("/shape", newton.GeoType.SPHERE, (0.5,), 0, True, hidden=True)
+                    viewer.log_instances("/copies", "/shape", xforms, None, None, None)
+                    custom = viewer.stage.DefinePrim("/root/custom")
+                    spec = viewer.stage.GetRootLayer().GetPrimAtPath(custom.GetPath())
+                    if arc == "reference":
+                        key = Sdf.PrimSpec.ReferencesKey
+                        setattr(spec.referenceList, field, [Sdf.Reference("", "/root/shape")])
+                    else:
+                        key = Sdf.PrimSpec.PayloadKey
+                        setattr(spec.payloadList, field, [Sdf.Payload("", "/root/shape")])
+                    original = spec.GetInfo(key)
+                    stage = self._save_stage(viewer)
+                    self.assertTrue(UsdGeom.Sphere.Get(stage, "/root/shape"))
+                    self.assertFalse(stage.GetPrimAtPath("/root/copies/instance_0").IsInstance())
+                    saved = stage.GetRootLayer().GetPrimAtPath("/root/custom")
+                    self.assertEqual(saved.GetInfo(key), original)
+
+    def test_close_preserves_value_clips(self):
+        """Preserve geometry whose animated values come from a clip namespace."""
+        from pxr import Sdf
+
+        viewer = self._make_viewer()
+        viewer.log_geo("/shape", newton.GeoType.SPHERE, (0.5,), 0, True, hidden=True)
+        viewer.log_instances(
+            "/copies", "/shape", wp.array([wp.transform_identity()], dtype=wp.transform), None, None, None
+        )
+        clip_path = os.path.join(viewer._test_work_dir, "clip.usda")
+        clip = Usd.Stage.CreateNew(clip_path)
+        radius = UsdGeom.Sphere.Define(clip, "/clip").GetRadiusAttr()
+        radius.Set(0.5, 0)
+        radius.Set(2.0, 2)
+        clip.GetRootLayer().Save()
+        viewer.stage.GetRootLayer().EraseTimeSample("/root/shape.radius", 0)
+        clips = Usd.ClipsAPI(viewer.stage.GetPrimAtPath("/root/shape"))
+        clips.SetClipAssetPaths([Sdf.AssetPath(clip_path)])
+        clips.SetClipPrimPath("/clip")
+        clips.SetClipActive([(0, 0)])
+        clips.SetClipTimes([(0, 0), (2, 2)])
+        stage = self._save_stage(viewer)
+        for path in ("/root/shape", "/root/copies/instance_0"):
+            sphere = UsdGeom.Sphere.Get(stage, path)
+            self.assertTrue(sphere)
+            self.assertAlmostEqual(sphere.GetRadiusAttr().Get(2), 2.0)
+
+    def test_close_preserves_relocated_instance_geometry(self):
+        """Preserve a composed relocation beneath an instance root."""
+        from pxr import Sdf
+
+        viewer = self._make_viewer()
+        viewer.log_geo("/box", newton.GeoType.BOX, (0.5, 0.5, 0.5), 0, True, hidden=True)
+        viewer.log_instances(
+            "/copies", "/box", wp.array([wp.transform_identity()], dtype=wp.transform), None, None, None
+        )
+        old = Sdf.Path("/root/copies/instance_0/geom")
+        new = Sdf.Path("/root/copies/instance_0/relocated")
+        viewer.stage.GetRootLayer().relocates = [(old, new)]
+        stage = self._save_stage(viewer)
+        self.assertFalse(stage.GetPrimAtPath(old))
+        self.assertTrue(UsdGeom.Cube.Get(stage, new))
+
+    def test_close_preserves_collection_expression(self):
+        """Preserve geometry selected by an authored path expression."""
+        from pxr import Sdf
+
+        viewer = self._make_viewer()
+        viewer.log_geo("/shape", newton.GeoType.SPHERE, (0.5,), 0, True, hidden=True)
+        viewer.log_instances(
+            "/copies", "/shape", wp.array([wp.transform_identity()], dtype=wp.transform), None, None, None
+        )
+        root = viewer.stage.GetPrimAtPath("/root")
+        collection = Usd.CollectionAPI.Apply(root, "selected")
+        collection.CreateMembershipExpressionAttr().Set(Sdf.PathExpression("/root/shape"))
+        stage = self._save_stage(viewer)
+        collection = Usd.CollectionAPI.Get(stage.GetPrimAtPath("/root"), "selected")
+        self.assertTrue(collection.ComputeMembershipQuery().IsPathIncluded(Sdf.Path("/root/shape")))
+        self.assertTrue(UsdGeom.Sphere.Get(stage, "/root/shape"))
+
+    def test_preserve_connected_display_primvars(self):
+        """Keep connections on geometry when display values cannot be inherited."""
+        from pxr import Sdf
+
+        xforms = wp.array([wp.transform_identity()], dtype=wp.transform)
+        for name, value_type, value in (
+            ("displayColor", Sdf.ValueTypeNames.Color3fArray, [(1, 0, 0)]),
+            ("displayOpacity", Sdf.ValueTypeNames.FloatArray, [0.5]),
+        ):
+            for root in ("/root/shape", "/root/copies/instance_0"):
+                for indices in (False, True):
+                    with self.subTest(name=name, root=root, indices=indices):
+                        viewer = self._make_viewer()
+                        viewer.log_geo("/shape", newton.GeoType.SPHERE, (0.5,), 0, True, hidden=True)
+                        viewer.log_instances("/copies", "/shape", xforms, None, None, None)
+                        driver = viewer.stage.DefinePrim("/root/driver")
+                        pv = UsdGeom.PrimvarsAPI(viewer.stage.GetPrimAtPath(root)).CreatePrimvar(
+                            name, value_type, UsdGeom.Tokens.constant
+                        )
+                        if indices:
+                            pv.Set(value)
+                            attr = pv.CreateIndicesAttr()
+                            target = driver.CreateAttribute("indices", Sdf.ValueTypeNames.IntArray)
+                            target.Set([0])
+                        else:
+                            attr = pv.GetAttr()
+                            attr.Clear()
+                            target = driver.CreateAttribute("value", value_type)
+                            target.Set(value)
+                        attr.AddConnection(target.GetPath())
+                        attr_path = attr.GetPath()
+                        target_path = target.GetPath()
+                        stage = self._save_stage(viewer)
+                        self.assertTrue(UsdGeom.Sphere.Get(stage, root))
+                        self.assertTrue(UsdGeom.Sphere.Get(stage, "/root/copies/instance_0"))
+                        self.assertEqual(stage.GetAttributeAtPath(attr_path).GetConnections(), [target_path])
 
     def test_preserve_nonconstant_display_primvar(self):
         """Keep nonconstant display primvars on the original geometry."""
