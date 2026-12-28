@@ -14259,30 +14259,35 @@ class ModelBuilder:
             self.add_particle(p, vel, 0.0, radius=particle_radius, custom_attributes=p_custom)
 
         # add tetrahedra
-        for t in range(num_tets):
-            v0 = start_vertex + indices[t * 4 + 0]
-            v1 = start_vertex + indices[t * 4 + 1]
-            v2 = start_vertex + indices[t * 4 + 2]
-            v3 = start_vertex + indices[t * 4 + 3]
+        if num_tets > 0:
+            tets = np.asarray(indices[: num_tets * 4], dtype=np.intp).reshape(num_tets, 4)
+            corners = np.array(self.particle_q[start_vertex:], dtype=np.float32)[tets]
+            edges = corners[:, 1:] - corners[:, :1]
+            Dm, volumes = _tet_rest_geometry(edges[:, 0], edges[:, 1], edges[:, 2])
 
-            t_custom = {k: arr[t] for k, arr in tet_custom.items()} if tet_custom else None
-            volume = self.add_tetrahedron(
-                v0,
-                v1,
-                v2,
-                v3,
-                k_mu=float(k_mu_arr[t]),
-                k_lambda=float(k_lambda_arr[t]),
-                k_damp=float(k_damp_arr[t]),
-                custom_attributes=t_custom,
-            )
+            valid_inds = np.flatnonzero(volumes > 0.0)
+            if len(valid_inds) < num_tets:
+                logger.warning("%d inverted tetrahedral elements", num_tets - len(valid_inds))
+
+            valid_tets = tets[valid_inds]
+            self.tet_indices.extend(map(tuple, (valid_tets + start_vertex).tolist()))
+            self.tet_poses.extend(np.linalg.inv(Dm[valid_inds]).tolist())
+            self.tet_activations.extend([0.0] * len(valid_inds))
+            materials = np.stack((k_mu_arr, k_lambda_arr, k_damp_arr), axis=1)[valid_inds]
+            self.tet_materials.extend(map(tuple, materials.tolist()))
+
+            if tet_custom and len(valid_inds) > 0:
+                self._process_custom_attributes(
+                    entity_index=list(range(start_tet, start_tet + len(valid_inds))),
+                    custom_attrs={k: arr[valid_inds] for k, arr in tet_custom.items()},
+                    expected_frequency=Model.AttributeFrequency.TETRAHEDRON,
+                )
 
             # distribute volume fraction to particles
-            if volume > 0.0:
-                self.particle_mass[v0] += density * volume / 4.0
-                self.particle_mass[v1] += density * volume / 4.0
-                self.particle_mass[v2] += density * volume / 4.0
-                self.particle_mass[v3] += density * volume / 4.0
+            corner_masses = density * volumes[valid_inds] / 4.0
+            masses = np.zeros(len(self.particle_q) - start_vertex, dtype=corner_masses.dtype)
+            np.add.at(masses, valid_tets, corner_masses[:, None])
+            self.particle_mass[start_vertex:] = masses.tolist()
 
         # Compute surface triangles — reuse pre-computed result from TetMesh
         # only when the caller did not override the indices.

@@ -7,6 +7,7 @@ import warnings
 import numpy as np
 import warp as wp
 
+from newton import Model, TetMesh
 from newton._src.sim.builder import ModelBuilder
 from newton._src.solvers.vbd.particle_vbd_kernels import (
     evaluate_volumetric_neo_hookean_force_and_hessian,
@@ -323,7 +324,76 @@ def _assert_tet_graph_coloring(test, tet_indices: np.ndarray, colors: np.ndarray
 
 
 class TestSoftBody(unittest.TestCase):
-    pass
+    def test_add_soft_mesh_matches_add_tetrahedron(self):
+        """Batched tetrahedra equal per-element ones, including skipped inverted elements."""
+        rng = np.random.default_rng(42)
+        vertices = np.asarray(PYRAMID_PARTICLES, dtype=np.float32)
+        vertices = vertices + rng.uniform(-0.01, 0.01, vertices.shape).astype(np.float32)
+        tets = np.array(PYRAMID_TET_INDICES, dtype=np.int32).reshape(-1, 4)
+        edges = vertices[tets[:, 1:]] - vertices[tets[:, :1]]
+        negative = np.linalg.det(edges) < 0.0
+        tets[negative] = tets[negative][:, [0, 2, 1, 3]]
+        tets[::3] = tets[::3][:, [0, 2, 1, 3]]
+        num_tets = len(tets)
+        num_inverted = len(tets[::3])
+
+        density = 123.4
+        k_mu = rng.uniform(1.0e3, 2.0e3, num_tets).astype(np.float32)
+        k_lambda = rng.uniform(1.0e3, 2.0e3, num_tets).astype(np.float32)
+        k_damp = rng.uniform(0.0, 1.0, num_tets).astype(np.float32)
+        region = np.arange(num_tets, dtype=np.int32)
+        mesh = TetMesh(
+            vertices,
+            tets.flatten(),
+            k_mu=k_mu,
+            k_lambda=k_lambda,
+            k_damp=k_damp,
+            density=density,
+            custom_attributes={"region": (region, Model.AttributeFrequency.TETRAHEDRON)},
+        )
+
+        def make_builder():
+            builder = ModelBuilder()
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name="region", dtype=wp.int32, frequency=Model.AttributeFrequency.TETRAHEDRON
+                )
+            )
+            return builder
+
+        actual = make_builder()
+        expected = make_builder()
+        for offset in ((0.0, 0.0, 0.0), (1.0, 2.0, 3.0)):
+            with self.assertLogs("newton", level="WARNING") as logs:
+                actual.add_soft_mesh(pos=offset, rot=wp.quat_identity(), scale=1.0, vel=(0.0, 0.0, 0.0), mesh=mesh)
+            self.assertTrue(any(f"{num_inverted} inverted" in message for message in logs.output))
+
+            start = expected.particle_count
+            for vertex in vertices:
+                expected.add_particle(wp.vec3(*vertex) + wp.vec3(*offset), (0.0, 0.0, 0.0), 0.0)
+            for t, tet in enumerate(tets):
+                corners = [start + int(v) for v in tet]
+                volume = expected.add_tetrahedron(
+                    *corners,
+                    k_mu=float(k_mu[t]),
+                    k_lambda=float(k_lambda[t]),
+                    k_damp=float(k_damp[t]),
+                    custom_attributes={"region": region[t]},
+                )
+                if volume > 0.0:
+                    for v in corners:
+                        expected.particle_mass[v] += density * volume / 4.0
+
+        self.assertEqual(actual.tet_count, 2 * (num_tets - num_inverted))
+        self.assertEqual(actual.tet_indices, expected.tet_indices)
+        self.assertEqual(actual.tet_poses, expected.tet_poses)
+        self.assertEqual(actual.tet_activations, expected.tet_activations)
+        self.assertEqual(actual.tet_materials, expected.tet_materials)
+        self.assertEqual(actual.particle_mass, expected.particle_mass)
+        self.assertEqual(
+            actual.custom_attributes["region"].values,
+            expected.custom_attributes["region"].values,
+        )
 
 
 def test_tet_adjacency_single_tet(test, device):
