@@ -1729,7 +1729,9 @@ With ``use_mujoco_contacts=True``, a ``SLIDING`` shape with exactly zero
 Any positive ``mu`` restores ``condim`` 3. After editing
 :attr:`~newton.Model.shape_material_mu`, call
 :meth:`~newton.solvers.SolverMuJoCo.notify_model_changed` with
-:attr:`~newton.ModelFlags.SHAPE_PROPERTIES`. MuJoCo Warp shares geom
+:attr:`~newton.ModelFlags.SHAPE_PROPERTIES`. If the edit happens outside a
+captured ``step()`` graph and changes ``mu`` to or from zero, capture the
+stepping graph again afterwards. MuJoCo Warp shares geom
 dimensions across worlds, so the solver applies this rule to each world's
 contacts using the usual geom and flex priorities. Explicit MJCF and USD geom dimensions and
 :ref:`contact pairs <mujoco-contact-pairs>` keep their authored dimensions
