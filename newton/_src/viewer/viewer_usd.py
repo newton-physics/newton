@@ -375,17 +375,25 @@ class ViewerUSD(ViewerBase):
         # reference repeatedly and miss overrides below instance roots.
         paths = []
         layer.Traverse(Sdf.Path.absoluteRootPath, paths.append)
+        connection_key = Sdf.AttributeSpec.ConnectionPathsKey
+        target_key = Sdf.RelationshipSpec.TargetsKey
         for path in paths:
-            if path == Sdf.Path.absoluteRootPath:
-                continue
-            spec = layer.GetPrimAtPath(path)
-            if spec is None:
+            if path.IsPropertyPath():
                 attr = layer.GetAttributeAtPath(path)
-                rel = layer.GetRelationshipAtPath(path)
-                targets = attr.connectionPathList.GetAppliedItems() if attr else ()
-                if rel:
-                    targets = rel.targetPathList.GetAppliedItems()
-                targets = [target.MakeAbsolutePath(path.GetPrimPath()) for target in targets]
+                rel = None if attr else layer.GetRelationshipAtPath(path)
+                if attr and attr.HasInfo(connection_key):
+                    target_list = attr.GetInfo(connection_key)
+                elif rel and rel.HasInfo(target_key):
+                    target_list = rel.GetInfo(target_key)
+                else:
+                    continue
+                # Every authored list edit can depend on the original target path.
+                target_paths = (
+                    target_list.explicitItems
+                    if target_list.isExplicit
+                    else (*target_list.GetAddedOrExplicitItems(), *target_list.deletedItems, *target_list.orderedItems)
+                )
+                targets = [target.MakeAbsolutePath(path.GetPrimPath()) for target in target_paths]
                 geometry_targets.update(
                     target.GetPrimPath()
                     for target in targets
@@ -396,6 +404,9 @@ class ViewerUSD(ViewerBase):
                     geometry_targets.update(target for target in targets if target.IsPrimPath())
                 continue
 
+            if not path.IsPrimPath():
+                continue
+            spec = layer.GetPrimAtPath(path)
             unsafe_targets.update(spec.inheritPathList.GetAppliedItems())
             unsafe_targets.update(spec.specializesList.GetAppliedItems())
             unsafe_targets.update(
@@ -474,23 +485,27 @@ class ViewerUSD(ViewerBase):
                 if stage.GetPrimAtPath(child_path):
                     continue
                 properties = [prop for prop in spec.properties if not self._is_instance_root_property(prop.name)]
-                with Sdf.ChangeBlock():
+
+            # Update each source and its instances in one round of USD change processing.
+            with Sdf.ChangeBlock():
+                if not wrapped:
                     child = Sdf.CreatePrimInLayer(layer, child_path)
                     child.specifier = Sdf.SpecifierDef
                     child.typeName = spec.typeName
+                    # Move properties without remapping their targets to the new geometry child.
+                    edit = Sdf.BatchNamespaceEdit()
                     for prop in properties:
-                        if not Sdf.CopySpec(layer, prop.path, layer, child_path.AppendProperty(prop.name)):
-                            # Keep the source intact if copying its properties fails.
-                            edit = Sdf.BatchNamespaceEdit()
-                            edit.Add(Sdf.NamespaceEdit.Remove(child_path))
-                            layer.Apply(edit)
-                            raise RuntimeError(f"Failed to copy USD geometry property '{prop.path}'")
-                    for prop in properties:
-                        spec.RemoveProperty(prop)
+                        edit.Add(prop.path, child_path.AppendProperty(prop.name))
+                    if not layer.Apply(edit):
+                        # The property move is atomic; remove the unused child on failure.
+                        cleanup = Sdf.BatchNamespaceEdit()
+                        cleanup.Add(Sdf.NamespaceEdit.Remove(child_path))
+                        layer.Apply(cleanup)
+                        raise RuntimeError(f"Failed to move USD geometry properties from '{source}'")
                     spec.typeName = "Xform"
-            # Author in the saved layer regardless of the stage's current edit target.
-            for path in instances:
-                layer.GetPrimAtPath(path).instanceable = True
+                # Author in the saved layer regardless of the stage's current edit target.
+                for path in instances:
+                    layer.GetPrimAtPath(path).instanceable = True
 
     @override
     def close(self):

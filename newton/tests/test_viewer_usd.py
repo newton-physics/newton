@@ -396,6 +396,77 @@ class TestViewerUSD(unittest.TestCase):
                 self.assertEqual(stage.GetAttributeAtPath(target).Get(0), value)
                 self.assertEqual(stage.GetPrimAtPath("/root/copies/instance_0").IsInstance(), instanceable)
 
+    def test_preserve_relocated_geometry_dependencies(self):
+        """Preserve authored relationship and connection paths when moving geometry."""
+        from pxr import Sdf
+
+        xforms = wp.array([wp.transform_identity(), wp.transform((2, 0, 0), wp.quat_identity())], dtype=wp.transform)
+        for target_name, value_type, values, instanceable in (
+            ("visibility", Sdf.ValueTypeNames.Token, ("inherited", "invisible"), True),
+            ("radius", Sdf.ValueTypeNames.Double, (0.5, 0.25), False),
+        ):
+            for field in (
+                "explicitItems",
+                "prependedItems",
+                "appendedItems",
+                "addedItems",
+                "deletedItems",
+                "orderedItems",
+            ):
+                with self.subTest(target=target_name, field=field):
+                    viewer = self._make_viewer()
+                    for frame, radius in ((0, 0.5), (2, 0.25)):
+                        viewer.begin_frame(frame / viewer.fps)
+                        viewer.log_geo("/shape", newton.GeoType.SPHERE, (radius,), 0, True, hidden=True)
+                        viewer.log_instances("/copies", "/shape", xforms, None, None, None)
+                    live_stage = viewer.stage
+                    source = live_stage.GetPrimAtPath("/root/shape")
+                    live_stage.GetPrimAtPath("/root/copies/instance_1").GetAttribute("visibility").Set("invisible", 0)
+                    other = live_stage.DefinePrim("/root/other")
+                    other.CreateAttribute("value", value_type).Set(values[0])
+                    relationship = source.CreateRelationship("dependency")
+                    attribute = source.CreateAttribute("connection", value_type)
+                    attribute.SetCustomDataByKey("marker", "keep")
+                    for time, value in zip((0, 2), values, strict=True):
+                        attribute.Set(value, time)
+
+                    layer = live_stage.GetRootLayer()
+                    rel_spec = layer.GetRelationshipAtPath(relationship.GetPath())
+                    attr_spec = layer.GetAttributeAtPath(attribute.GetPath())
+                    targets = [Sdf.Path(f".{target_name}"), Sdf.Path("../other.value")]
+                    setattr(rel_spec.targetPathList, field, targets)
+                    setattr(attr_spec.connectionPathList, field, targets)
+                    original_rel_op = rel_spec.GetInfo(Sdf.RelationshipSpec.TargetsKey)
+                    original_attr_op = attr_spec.GetInfo(Sdf.AttributeSpec.ConnectionPathsKey)
+
+                    stage = self._save_stage(viewer)
+                    roots = [
+                        stage.GetPrimAtPath(path)
+                        for path in ("/root/shape", "/root/copies/instance_0", "/root/copies/instance_1")
+                    ]
+                    self.assertTrue(all(root.IsInstance() == instanceable for root in roots[1:]))
+                    if instanceable:
+                        self.assertEqual(roots[1].GetPrototype(), roots[2].GetPrototype())
+                    for root, visibility in zip(roots, ("invisible", "inherited", "invisible"), strict=True):
+                        geom = root.GetChild("geom") if instanceable else root
+                        expected = [root.GetPath().AppendProperty(target_name), Sdf.Path("/root/other.value")]
+                        if field in ("deletedItems", "orderedItems"):
+                            expected = []
+                        self.assertEqual(geom.GetRelationship("dependency").GetTargets(), expected)
+                        connection = geom.GetAttribute("connection")
+                        self.assertEqual(connection.GetConnections(), expected)
+                        self.assertEqual(connection.GetCustomDataByKey("marker"), "keep")
+                        self.assertEqual(connection.GetTimeSamples(), [0.0, 2.0])
+                        self.assertAlmostEqual(UsdGeom.Sphere(geom).GetRadiusAttr().Get(1), 0.375)
+                        self.assertEqual(root.GetAttribute("visibility").Get(0), visibility)
+
+                    geom = roots[0].GetChild("geom") if instanceable else roots[0]
+                    saved_layer = stage.GetRootLayer()
+                    saved_rel = saved_layer.GetRelationshipAtPath(geom.GetPath().AppendProperty("dependency"))
+                    saved_attr = saved_layer.GetAttributeAtPath(geom.GetPath().AppendProperty("connection"))
+                    self.assertEqual(saved_rel.GetInfo(Sdf.RelationshipSpec.TargetsKey), original_rel_op)
+                    self.assertEqual(saved_attr.GetInfo(Sdf.AttributeSpec.ConnectionPathsKey), original_attr_op)
+
     def test_preserve_nested_reference_override(self):
         """Preserve geometry overrides composed through a second reference."""
         viewer = self._make_viewer()
