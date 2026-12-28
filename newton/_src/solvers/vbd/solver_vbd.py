@@ -1111,7 +1111,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         self.particle_rest_shape_contact_exclusion_radius = particle_rest_shape_contact_exclusion_radius
 
         # Particle state storage
-        self._particle_steps: weakref.WeakValueDictionary[int, ParticleStep] | None = None
+        self._particle_adjoint: ParticleAdjoint | None = None
         self.particle_q_prev = wp.zeros_like(
             model.particle_q, device=self.device
         )  # per-substep previous q (for velocity)
@@ -2723,8 +2723,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         "without bodies, collisions or observables. "
                         "For forward simulation, call step() outside wp.Tape()."
                     )
-                # The tape owns the callbacks. Resetting it releases the tracked array ranges.
-                if self._particle_steps is None:
+                if self._particle_adjoint is None:
                     options = self._module_options[particle_vbd_kernels]
                     self._particle_adjoint = ParticleAdjoint(
                         self.model,
@@ -2733,7 +2732,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         fast_math=options["fast_math"],
                         deterministic=options["deterministic"],
                     )
-                    self._particle_steps = weakref.WeakValueDictionary()
                 particle_step = ParticleStep(
                     self.model,
                     state_in,
@@ -2743,8 +2741,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     self.iterations,
                     self._particle_adjoint,
                 )
-                state_in = particle_step.record(tape, state_in, self._particle_steps.get(id(tape)))
-                self._particle_steps[id(tape)] = particle_step
+                state_in = particle_step.record(tape, state_in)
 
         # The callback owns the entire particle step, including velocity reconstruction.
         record_launches = particle_step is None

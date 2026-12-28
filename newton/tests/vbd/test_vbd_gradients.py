@@ -82,20 +82,24 @@ def _squared_position(q: wp.array[wp.vec3], loss: wp.array[float]):
 
 
 def test_vbd_prediction_rollout(test, device):
-    """Preserve an earlier loss's inputs and accumulate a shared force across two steps."""
+    """Preserve an earlier loss's inputs and accumulate force gradients with two solvers on one tape."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     builder.add_particle(pos=(1.0, 0.0, 0.0), vel=(0.0, 0.0, 0.0), mass=2.0)
     builder.color()
     model = builder.finalize(device=device, requires_grad=True)
-    solver = newton.solvers.SolverVBD(model, iterations=0)
+    first = newton.solvers.SolverVBD(model, iterations=0)
+    second = newton.solvers.SolverVBD(model, iterations=0)
     a, b, c = model.state(), model.state(), model.state()
     a.particle_f.fill_(wp.vec3(4.0, 0.0, 0.0))
     b.particle_f = a.particle_f
     loss = wp.zeros(1, dtype=float, device=device, requires_grad=True)
     with wp.Tape() as tape:
         wp.launch(_squared_position, dim=1, inputs=[a.particle_q], outputs=[loss], device=device)
-        solver.step(a, b, None, None, 0.5)
-        solver.step(b, c, None, None, 0.5)
+        first.step(a, b, None, None, 0.5)
+        # Backward for _squared_position reads a.particle_q again.
+        with test.assertRaisesRegex(ValueError, "overlapping"):
+            second.step(b, a, None, None, 0.5)
+        second.step(b, c, None, None, 0.5)
 
     # The second position includes three copies of dt**2 * force / mass.
     seed = wp.array([[1.0, 0.0, 0.0]], dtype=wp.vec3, device=device)

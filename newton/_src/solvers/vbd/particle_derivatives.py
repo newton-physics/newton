@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import functools
+import weakref
 from bisect import bisect_left, bisect_right, insort
 
 import numpy as np
@@ -344,6 +345,10 @@ class ParticleAdjoint:
 class ParticleStep:
     """Keep one particle step's inputs alive until Warp releases its backward callback."""
 
+    # All VBD steps on a tape share the same array ranges. Weak references
+    # let Warp release the steps when the tape is reset or discarded.
+    _last_by_tape = weakref.WeakValueDictionary()
+
     def __init__(
         self,
         model: Model,
@@ -418,7 +423,7 @@ class ParticleStep:
             insort(self._starts, start)
             insort(self._ends, end)
 
-    def record(self, tape: wp.Tape, state_in: State, previous: ParticleStep | None) -> State:
+    def record(self, tape: wp.Tape, state_in: State) -> State:
         """Register the pullback and return a state with private working positions."""
         inputs = (self.start, self.velocity, self.force, self.gravity, self.inv_mass)
         if self.target is not None:
@@ -427,7 +432,8 @@ class ParticleStep:
             inputs += (self.mass, *self.spring_parameters)
             inputs += tuple(a for a in self.element_parameters if a is not None)
         outputs = (self.q, self.qd)
-        self._check_outputs(previous, inputs, outputs)
+        tape_ref = weakref.ref(tape)
+        self._check_outputs(self._last_by_tape.get(tape_ref), inputs, outputs)
 
         # The forward kernels overwrite particle_q. A private iterate keeps
         # earlier Warp launches and losses on state_in valid for backward.
@@ -456,6 +462,7 @@ class ParticleStep:
             for a in outputs:
                 a.mark_write()
         tape.record_func(self.backward, arrays)
+        self._last_by_tape[tape_ref] = self
         return work
 
     def save_sweep(self, sweep: int, pos: wp.array[wp.vec3]) -> None:
