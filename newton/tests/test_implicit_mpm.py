@@ -3097,6 +3097,46 @@ def test_proxy_particle_gravity_is_not_coupling_feedback(test, device):
         state_0, state_1 = state_1, state_0
 
 
+def test_proxy_mass_scale_with_kinematic_collider(test, device):
+    """A kinematic collider must not freeze the mass of another proxy at its pre-coupling value."""
+    builder = _make_mpm_particle_builder(dimensions=(1, 1, 1))
+    dynamic = builder.add_body()
+    kinematic = builder.add_body(is_kinematic=True)
+    bodies = [dynamic, kinematic]
+    for body in bodies:
+        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+    model = builder.finalize(device=device)
+    coupled = SolverCoupledProxy(
+        model=model,
+        entries=[
+            SolverCoupled.Entry(name="rigid", solver=SolverSemiImplicit, bodies=bodies),
+            SolverCoupled.Entry(
+                name="mpm",
+                solver=lambda view: SolverImplicitMPM(view, _make_mpm_config()),
+                particles=range(model.particle_count),
+            ),
+        ],
+        coupling=SolverCoupledProxy.Config(
+            proxies=[SolverCoupledProxy.Proxy(source="rigid", destination="mpm", bodies=bodies, mass_scale=10.0)]
+        ),
+    )
+    solver = coupled.solver("mpm")
+    expected = 10.0 * model.body_mass.numpy()[dynamic]
+    np.testing.assert_allclose(solver._mpm_model.collider_body_mass.numpy(), [expected, 0.0])
+
+    # An explicit override remains authoritative even on a subsequent proxy mass refresh.
+    override = wp.full_like(model.body_mass, value=3.0)
+    solver.setup_collider(body_mass=override)
+    coupled.notify_model_changed(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
+    np.testing.assert_array_equal(solver._mpm_model.collider_body_mass.numpy(), [3.0, 3.0])
+
+    # The parent model is external to the MPM view. Its massless kinematic body needs no masking.
+    model.body_mass.assign([1.0, 0.0])
+    solver.setup_collider(model=model)
+    model.body_mass.assign([2.0, 0.0])
+    np.testing.assert_array_equal(solver._mpm_model.collider_body_mass.numpy(), [2.0, 0.0])
+
+
 def test_proxy_rewind_leaves_rigid_colliders_alone(test, device):
     """Rewind lagged feedback and gravity only from proxy bodies the solve treats as compliant."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -10.0))
@@ -4205,6 +4245,14 @@ add_function_test(
 
 add_function_test(
     TestImplicitMPM,
+    "test_proxy_mass_scale_with_kinematic_collider",
+    test_proxy_mass_scale_with_kinematic_collider,
+    devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestImplicitMPM,
     "test_proxy_rewind_leaves_rigid_colliders_alone",
     test_proxy_rewind_leaves_rigid_colliders_alone,
     devices=devices,
@@ -4293,7 +4341,34 @@ add_function_test(
     TestImplicitMPM, "test_flow_rule_empty_node_viscosity", test_flow_rule_empty_node_viscosity, devices=devices
 )
 
+
+def test_ellipsoid_collider_impulse(test, device):
+    """Support ``GeoType.ELLIPSOID`` colliders and accumulate finite contact impulses."""
+    builder = _make_mpm_particle_builder(gravity=(0.0, -9.81, 0.0), velocity=(0.0, -1.0, 0.0))
+    body = builder.add_body(xform=wp.transform((0.05, -0.12, 0.05), wp.quat_identity()), mass=1.0)
+    builder.add_shape_ellipsoid(body, rx=0.35, ry=0.12, rz=0.25)
+    model = builder.finalize(device=device)
+
+    config = _make_mpm_config(grid_type="sparse")
+    solver, state = _step_mpm(model, config, step_count=8, dt=0.01)
+
+    end_pos = state.particle_q.numpy()
+    test.assertTrue(np.isfinite(end_pos).all())
+    test.assertGreater(float(np.min(end_pos[:, 1])), -0.05)
+
+    impulses, _positions, collider_ids = solver.collect_collider_impulses(state)
+    impulses_np = impulses.numpy()
+    collider_ids_np = collider_ids.numpy()
+    active = np.flatnonzero(collider_ids_np == body)
+    test.assertGreater(active.size, 0)
+    test.assertTrue(np.isfinite(impulses_np[active]).all())
+    test.assertLess(float(np.sum(impulses_np[active, 1])), 0.0)
+
+
 add_function_test(TestImplicitMPM, "test_inactive_viscous_particles", test_inactive_viscous_particles, devices=devices)
+add_function_test(
+    TestImplicitMPM, "test_ellipsoid_collider_impulse", test_ellipsoid_collider_impulse, devices=basic_devices
+)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2, failfast=True)
