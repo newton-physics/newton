@@ -263,11 +263,22 @@ def test_viewer_file_playback(test: TestRecorder, device):
     builder = newton.ModelBuilder()
     body = builder.add_body()
     builder.add_shape_capsule(body)
+    builder.add_tendon(
+        [
+            newton.TendonGuide(body=body, offset=(-0.4, 0.0, 0.1)),
+            newton.TendonGuide(body=body, guide_type=newton.TendonGuideType.ROLLER, axis=(0, 1, 0), radius=0.1, mu=0.2),
+            newton.TendonGuide(body=body, offset=(0.1, 0.0, -0.4)),
+        ],
+        compliance=0.01,
+    )
     model = builder.finalize(device=device)
 
     states = []
     for i in range(3):
         state = model.state()
+        history = state._tendon_wrap_material_prefix
+        pieces = int(state._tendon_wrap_split_count.numpy()[1])
+        history.assign((0.1 + 0.01 * i) * np.minimum(np.arange(len(history)) / pieces, 1))
         state.body_q.fill_(wp.transform([1.0 + i, 2.0 + i, 3.0 + i], wp.quat_identity()))
         state.body_qd.fill_(wp.spatial_vector([0.1 * i, 0.2 * i, 0.3 * i, 0.4 * i, 0.5 * i, 0.6 * i]))
         states.append(state)
@@ -306,6 +317,14 @@ def test_viewer_file_playback(test: TestRecorder, device):
         for frame_id in range(3):
             restored_state = restored_model.state()
             viewer_file_play.load_state(restored_state, frame_id)
+            copied = model.state()
+            copied.assign(restored_state)
+            np.testing.assert_array_equal(
+                copied._tendon_wrap_split_count.numpy(), states[frame_id]._tendon_wrap_split_count.numpy()
+            )
+            np.testing.assert_array_equal(
+                copied._tendon_wrap_material_prefix.numpy(), states[frame_id]._tendon_wrap_material_prefix.numpy()
+            )
             np.testing.assert_allclose(
                 restored_state.body_q.numpy(),
                 states[frame_id].body_q.numpy(),

@@ -837,9 +837,12 @@ class TestModelMesh(unittest.TestCase):
                 self.assertGreaterEqual(offsets[0], 0)
                 np.testing.assert_array_equal(offsets, offsets[0])
                 center = mesh.vertices.mean(axis=0)
+                # The cache stores unscaled mesh-space centroids; the collision
+                # pipeline applies the live shape scale when it prepares the
+                # narrow-phase geometry, so rescaling a hull keeps the seed inside.
                 np.testing.assert_allclose(
                     model._shape_interior_point.numpy()[len(scales) :],
-                    [center * scale for scale in scales],
+                    [center] * len(scales),
                     atol=1e-6,
                 )
 
@@ -3831,7 +3834,6 @@ class TestModelJoints(unittest.TestCase):
         self.assertEqual(builder.shape_count, 0)
         self.assertEqual(builder.joint_count, 5)
         self.assertEqual(builder.articulation_count, 3)
-        self.assertEqual(builder._equality_constraint_count, 0)
         self.assertEqual(builder.joint_dof_count, 10)
         self.assertEqual(builder.joint_coord_count, 11)
         self.assertEqual(builder.joint_constraint_count, 20)

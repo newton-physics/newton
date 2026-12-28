@@ -51,6 +51,24 @@ def quat_between_vectors_robust(from_vec: wp.vec3, to_vec: wp.vec3, eps: float =
 
 
 @wp.func
+def material_displacement_sq(start: wp.transform, end: wp.transform, com: wp.vec3, inertia: wp.mat33, inv_mass: float):
+    """Mass-weighted mean squared displacement of a rigid body's material points.
+
+    Both poses describe the body frame in world space. The center of mass
+    and inertia about that center are expressed in the body frame.
+    """
+    a = wp.transform_get_rotation(start)
+    b = wp.transform_get_rotation(end)
+    delta = wp.transform_get_translation(end) - wp.transform_get_translation(start)
+    delta += wp.quat_rotate(b, com) - wp.quat_rotate(a, com)
+    # A point a distance r from the rotation axis travels a chord of length
+    # 2r sin(angle/2). The local inertia integrates r squared about that axis.
+    q = wp.quat_inverse(a) * b
+    chord = 2.0 * wp.vec3(q[0], q[1], q[2])
+    return wp.length_sq(delta) + inv_mass * wp.dot(chord, inertia * chord)
+
+
+@wp.func
 def velocity_at_point(qd: wp.spatial_vector, r: wp.vec3) -> wp.vec3:
     """Evaluate the linear velocity of an offset point on a rigid body.
 

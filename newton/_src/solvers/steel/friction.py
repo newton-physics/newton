@@ -7,7 +7,7 @@
 CUDA snippet spliced into the native Gauss-Seidel kernels) implement the same solve. It
 minimizes the two-tangent quadratic of one contact on the Coulomb disk of the current
 normal impulse: sticking uses the block inverse, sliding solves ``(A + alpha I) x = b`` with
-``|x| = radius`` by safeguarded Newton with a bisection fallback, and feasible sliding
+``|x| = radius`` by safeguarded Newton (Halley for split CUDA patches) with a bisection fallback. Feasible sliding
 impulses that already satisfy the KKT conditions to a relative accuracy of 2e-7 are kept
 to avoid round-off cycles.
 """
@@ -155,15 +155,18 @@ FRICTION_PAIR_CUDA = """
     };
     const auto friction_pair_solve = [](
         float scale, float largest, float smallest, float vx, float vy,
-        float r0, float r1, float old0, float old1, float radius, float omega) {
+        float r0, float r1, float old0, float old1, float radius, float omega, bool split_patch = false) {
         if (radius <= 0.0f) return make_float2(0.0f, 0.0f);
-        float r0_rotated = (vx*r0 + vy*r1) / scale;
-        float r1_rotated = (-vy*r0 + vx*r1) / scale;
+        // Split patches use fast trial divisions. Keep the convergence
+        // test and the bisection fallback at full precision.
+        const auto divide = [=](float a, float b) { return split_patch ? __fdividef(a, b) : a / b; };
+        float r0_rotated = divide(vx*r0 + vy*r1, scale);
+        float r1_rotated = divide(-vy*r0 + vx*r1, scale);
         float result0 = old0, result1 = old1;
         bool sticking = false;
         if (largest > 0.0f && (smallest > 0.0f || r1_rotated == 0.0f)) {
-            float dx = r0_rotated / largest;
-            float dy = smallest > 0.0f ? r1_rotated / smallest : 0.0f;
+            float dx = divide(r0_rotated, largest);
+            float dy = smallest > 0.0f ? divide(r1_rotated, smallest) : 0.0f;
             result0 = old0 - (vx*dx - vy*dy);
             result1 = old1 - (vy*dx + vx*dy);
             sticking = sqrtf(result0*result0 + result1*result1) <= radius;
@@ -186,11 +189,13 @@ FRICTION_PAIR_CUDA = """
             float hi = sqrtf(b0*b0 + b1*b1) / radius;
             if (hi > 0.0f) {
                 lo = fmaxf(fmaxf(hi-largest, fabsf(b1)/radius-smallest), 0.0f);
+                // Subtract first to retain the residual near the friction boundary.
+                const float inv_radius = split_patch ? 1.0f / radius : 0.0f;
                 float alpha = lo;
                 bool converged = false;
                 for (int iteration = 0; iteration < 8; ++iteration) {
-                    float inv0 = 1.0f / (largest+alpha);
-                    float inv1 = smallest+alpha > 0.0f ? 1.0f / (smallest+alpha) : 0.0f;
+                    float inv0 = divide(1.0f, largest+alpha);
+                    float inv1 = smallest+alpha > 0.0f ? divide(1.0f, smallest+alpha) : 0.0f;
                     float tx = old_x - (r0_rotated + alpha*old_x)*inv0;
                     float ty = old_y - (r1_rotated + alpha*old_y)*inv1;
                     float norm = sqrtf(tx*tx + ty*ty);
@@ -203,7 +208,15 @@ FRICTION_PAIR_CUDA = """
                     else hi = alpha;
                     float slope = tx*tx*inv0 + ty*ty*inv1;
                     float candidate = alpha;
-                    if (slope > 0.0f) candidate = alpha + (norm/radius-1.0f)*norm*norm/slope;
+                    const float error = split_patch ? (norm-radius)*inv_radius : norm/radius-1.0f;
+                    if (split_patch) {
+                        // Halley step for 1/norm - 1/radius. Reject steps outside
+                        // the bracket using the same safeguard as Newton.
+                        // A vanishing denominator produces a nonfinite trial
+                        // that fails the strict bounds below.
+                        const float cross = tx*ty*(inv0-inv1);
+                        candidate = alpha + divide(error*norm*norm*slope, slope*slope - 1.5f*error*cross*cross);
+                    } else if (slope > 0.0f) candidate = alpha + divide(error*norm*norm, slope);
                     alpha = 0.5f * (lo+hi);
                     if (candidate > lo && candidate < hi) alpha = candidate;
                 }

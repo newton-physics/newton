@@ -901,17 +901,20 @@ then read or update finalized fields via
 
    mujoco.add_equality_connect(builder, body1, body2, anchor=(0.0, 0.0, 0.0))
 
-The helpers write rows in the MuJoCo
+The helpers register and write rows in the MuJoCo
 :ref:`custom-attribute namespace <mujoco-custom-attributes>`. The equivalent
 lower-level form uses :meth:`~newton.ModelBuilder.add_custom_values` with the
-``mujoco:equality_constraint_*`` keys; fields that do not apply to connect
-constraints retain their registered defaults.
+``mujoco:equality_constraint_*`` keys. A plain :class:`~newton.ModelBuilder`
+does not define these keys, so register them first with
+:meth:`~newton.solvers.SolverMuJoCo.register_custom_attributes`; fields that do
+not apply to connect constraints retain their registered defaults.
 
 .. code-block:: python
 
    import newton
    import warp as wp
 
+   newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
    builder.add_custom_values(
        **{
            "mujoco:equality_constraint_type": int(
@@ -1477,6 +1480,13 @@ importers store options in the global entry. :attr:`~newton.Model.gravity` follo
 a MuJoCo world has one gravity, so dynamic global bodies and flex particles that share it
 with world ``0`` bodies or flex particles must have the same gravity, or construction raises
 :class:`ValueError`.
+For global bodies that had ``s`` times world ``0``'s gravity, set both entries to
+world ``0``'s gravity and give those bodies a :attr:`~newton.Model.body_gravity_scale`
+of ``s``. A body with ``mujoco:gravcomp`` ``c`` then has the unclamped acceleration
+``s * (1 - c)`` times world ``0``'s gravity, as under its old gravity; that is ``s`` times
+world ``0``'s gravity only when ``c`` is ``0``. With ``use_mujoco_cpu=True``, a negative ``s * c`` needs a
+positive ``s * c`` on some body; otherwise construction and ``notify_model_changed`` raise
+:class:`NotImplementedError`.
 Later changes to either gravity entry or to a body's kinematic flag are not checked;
 such a MuJoCo world follows world ``0``.
 

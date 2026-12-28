@@ -40,10 +40,12 @@ def __dir__() -> list[str]:
     return sorted(set(globals()) | set(__all__))
 
 
-class _LazyCoupledModule(ModuleType):
+class _LazySolverModule(ModuleType):
     def _load(self) -> ModuleType:
-        module = importlib.import_module("._src.solvers.coupled", __package__)
-        experimental.coupled = module
+        name = self.__name__.rsplit(".", 1)[1]
+        path = "implicit_mpm.mpm_activity" if name == "mpm_activity" else name
+        module = importlib.import_module(f"._src.solvers.{path}", __package__)
+        setattr(experimental, name, module)
         sys.modules[self.__name__] = module
         return module
 
@@ -60,9 +62,11 @@ experimental.__doc__ = """Experimental solver namespaces.
 
 .. experimental::
 """
-experimental.__all__ = ["coupled"]
+experimental.__all__ = ["coupled", "mpm_activity", "slots"]
 experimental.__path__ = []
-experimental.coupled = _LazyCoupledModule(f"{__name__}.experimental.coupled")
 
 sys.modules[f"{__name__}.experimental"] = experimental
-sys.modules[f"{__name__}.experimental.coupled"] = experimental.coupled
+for _name in experimental.__all__:
+    _module = _LazySolverModule(f"{experimental.__name__}.{_name}")
+    setattr(experimental, _name, _module)
+    sys.modules[_module.__name__] = _module

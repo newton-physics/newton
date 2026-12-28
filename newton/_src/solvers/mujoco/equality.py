@@ -13,6 +13,7 @@ for custom schemas.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any
@@ -20,6 +21,15 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import warp as wp
 
+from ...core.host_transform import (
+    pack_transforms,
+    pack_warp_values,
+    quat_multiply_rows,
+    quat_rotate_rows,
+    store_transform_rows,
+    transform_inverse_rows,
+    transform_multiply_rows,
+)
 from ...core.types import Transform, Vec3, axis_to_vec3, vec5
 from ...sim.enums import ModelFlags
 from ...sim.model import Model
@@ -27,6 +37,10 @@ from .enums import EqType
 
 if TYPE_CHECKING:
     from ...sim.builder import ModelBuilder
+
+logger = logging.getLogger(__name__)
+
+_EQUALITY_FREQUENCY = "mujoco:equality_constraint"
 
 
 class MjcEqualityTargetKind(IntEnum):
@@ -71,10 +85,15 @@ def _register_equality_constraint_attributes(builder: ModelBuilder) -> None:
     frequency) that back :func:`_add_equality_constraint` and surface on :class:`~newton.Model`
     under the ``mujoco`` namespace after :meth:`~newton.ModelBuilder.finalize`.
 
-    Idempotent: re-registration with the same spec is a no-op. Called from
-    :meth:`ModelBuilder.__init__` so the namespaced equality fields exist independently of
-    :meth:`SolverMuJoCo.register_custom_attributes`, which also calls it when registering the
-    other MuJoCo custom attributes.
+    Idempotent: re-registration with the same spec is a no-op. The typed equality helpers, the
+    MJCF and USD importers, and :meth:`SolverMuJoCo.register_custom_attributes` call it, so
+    callers only register explicitly before writing raw rows with
+    :meth:`~newton.ModelBuilder.add_custom_values`.
+
+    The attributes declare how equality rows follow builder operations: body endpoints keep
+    their bodies out of the world in :meth:`~newton.ModelBuilder.collapse_fixed_joints`, loop
+    joint targets are remapped on merge and declared as loop closures, and the merge and
+    collapse handlers keep world-side and body-local frames in place.
     """
     ca = type(builder).CustomAttribute
     eq_freq = "mujoco:equality_constraint"
@@ -103,6 +122,8 @@ def _register_equality_constraint_attributes(builder: ModelBuilder) -> None:
             dtype=wp.int32,
             default=int(EqType.CONNECT),
             namespace="mujoco",
+            merge_handler=_place_world_equality_frames,
+            collapse_fixed_joints_handler=_collapse_equality_constraints,
         )
     )
     builder.add_custom_attribute(
@@ -114,6 +135,8 @@ def _register_equality_constraint_attributes(builder: ModelBuilder) -> None:
             default=-1,
             references="body",
             namespace="mujoco",
+            # Anchors and relative poses live in the endpoint bodies' frames.
+            preserve_referenced_bodies=True,
         )
     )
     builder.add_custom_attribute(
@@ -125,6 +148,8 @@ def _register_equality_constraint_attributes(builder: ModelBuilder) -> None:
             default=-1,
             references="body",
             namespace="mujoco",
+            # Anchors and relative poses live in the endpoint bodies' frames.
+            preserve_referenced_bodies=True,
         )
     )
     builder.add_custom_attribute(
@@ -275,6 +300,8 @@ def _register_equality_constraint_attributes(builder: ModelBuilder) -> None:
             dtype=wp.int32,
             default=-1,
             namespace="mujoco",
+            reference_value_transformer=_remap_equality_targets,
+            loop_joint_resolver=_equality_loop_joints,
         )
     )
     # MuJoCo solver reference parameters, parsed from USD/MJCF and read back by SolverMuJoCo.
@@ -304,6 +331,211 @@ def _register_equality_constraint_attributes(builder: ModelBuilder) -> None:
             mjcf_attribute_name="solimp",
         )
     )
+
+
+def _equality_values(builder: ModelBuilder, name: str) -> list[Any]:
+    """Dense, default-filled values of equality column ``name`` (without the ``mujoco:`` prefix)."""
+    attr = builder.custom_attributes[f"mujoco:{name}"]
+    count = builder._custom_frequency_counts.get(_EQUALITY_FREQUENCY, 0)
+    values = attr.values or []
+    return [values[i] if i < len(values) and values[i] is not None else attr.default for i in range(count)]
+
+
+def _writable_equality_values(builder: ModelBuilder, name: str) -> list[Any]:
+    """Backing values list of equality column ``name``, padded to the row count.
+
+    Padding with ``None`` keeps default-filled rows; the column is marked as filled so a row
+    added later without this value is not reported as missing.
+    """
+    attr = builder.custom_attributes[f"mujoco:{name}"]
+    if attr.values is None:
+        attr.values = []
+    count = builder._custom_frequency_counts.get(_EQUALITY_FREQUENCY, 0)
+    if len(attr.values) < count:
+        attr.values.extend([None] * (count - len(attr.values)))
+        builder._placement_filled_attribute_keys.add(attr.key)
+    return attr.values
+
+
+def _target_kind_values(builder: ModelBuilder, rows: Sequence[int]) -> list[int]:
+    """``equality_constraint_target_kind`` of ``rows``, with unset rows as :attr:`MjcEqualityTargetKind.NONE`."""
+    attr = builder.custom_attributes.get("mujoco:equality_constraint_target_kind")
+    values = (attr.values or []) if attr is not None else []
+    kinds = []
+    for row in rows:
+        value = values[row] if row < len(values) else None
+        try:
+            kinds.append(int(value) if value is not None else int(MjcEqualityTargetKind.NONE))
+        except (TypeError, ValueError):
+            kinds.append(int(MjcEqualityTargetKind.NONE))
+    return kinds
+
+
+def _remap_equality_targets(values: list[Any], context: dict[str, Any]) -> list[Any]:
+    """Offset ``equality_constraint_target`` values copied by :meth:`ModelBuilder.add_builder`.
+
+    The target is a joint only for rows whose ``equality_constraint_target_kind`` is
+    :attr:`MjcEqualityTargetKind.JOINT`, so a plain ``references`` offset cannot remap it.
+    """
+    joint_offset = context["entity_offsets"]["joint"]
+    kinds = _target_kind_values(context["builder"], context["row_indices"])
+    remapped = []
+    for kind, value in zip(kinds, values, strict=True):
+        try:
+            target = int(value) if value is not None else -1
+        except (TypeError, ValueError):
+            target = -1
+        remapped.append(target + joint_offset if target >= 0 and kind == MjcEqualityTargetKind.JOINT else value)
+    return remapped
+
+
+def _equality_loop_joints(builder: ModelBuilder) -> np.ndarray:
+    """Joints that converted CONNECT and WELD equalities target; they close loops and never place a body."""
+    attr = builder.custom_attributes["mujoco:equality_constraint_target"]
+    targets = attr.values or []
+    rows = [row for row, target in enumerate(targets) if target is not None]
+    if not rows:
+        return np.empty(0, dtype=np.int64)
+    mask = equality_loop_joint_mask(
+        _target_kind_values(builder, rows), [targets[row] for row in rows], builder.joint_count
+    )
+    return np.flatnonzero(mask)
+
+
+def _place_world_equality_frames(builder: ModelBuilder, context: dict[str, Any]) -> None:
+    """Place the world-side frames of equalities copied with a transform.
+
+    A ``CONNECT`` between a body and the world stores its world-side anchor in the world
+    frame, and a ``WELD`` to the world stores the world side of its relative pose there. Move
+    them with each copy's placement transform, so the copy keeps its constraints in place.
+    """
+    source_builder = context["builder"]
+    eq_count = context["custom_frequency_counts"].get(_EQUALITY_FREQUENCY, 0)
+    moved_copies = context["moved_copies"]
+    if not eq_count or not len(moved_copies):
+        return
+    starts = context["custom_frequency_starts"][_EQUALITY_FREQUENCY][moved_copies]
+    xforms = context["moved_xforms"]
+
+    # Rows are selected once in the source; arrays below are shaped (moved copy, row, ...).
+    kind, body1, body2 = (
+        np.asarray(_equality_values(source_builder, f"equality_constraint_{name}"))
+        for name in ("type", "body1", "body2")
+    )
+    on_bodies = np.isin(
+        _equality_values(source_builder, "equality_constraint_objtype"), (MJC_OBJ_UNKNOWN, MJC_OBJ_BODY)
+    )
+    weld = on_bodies & (kind == EqType.WELD)
+    world_first = np.flatnonzero(weld & (body1 < 0))
+    world_second = np.flatnonzero(weld & (body1 >= 0) & (body2 < 0))
+    anchored = np.concatenate((np.flatnonzero(on_bodies & (kind == EqType.CONNECT) & (body1 < 0)), world_second))
+
+    if len(anchored):
+        anchors = _equality_values(source_builder, "equality_constraint_anchor")
+        points = pack_warp_values([anchors[row] for row in anchored.tolist()], wp.vec3)
+        points = quat_rotate_rows(xforms[:, None, 3:], points[None]) + xforms[:, None, :3]
+        targets = starts[:, None] + anchored[None]
+        values = _writable_equality_values(builder, "equality_constraint_anchor")
+        for target, point in zip(targets.ravel().tolist(), points.reshape(-1, 3), strict=True):
+            values[target] = wp.vec3.from_buffer_copy(point)
+    welded = np.concatenate((world_first, world_second))
+    if len(welded):
+        relposes = _equality_values(source_builder, "equality_constraint_relpose")
+        poses = pack_transforms([relposes[row] for row in welded.tolist()])
+        first = transform_multiply_rows(xforms[:, None], poses[None, : len(world_first)])
+        # Match collapse_fixed_joints: body2's anchor moves, but relpose.p stays in body1.
+        second = np.tile(poses[len(world_first) :], (len(xforms), 1, 1))
+        second[..., 3:] = quat_multiply_rows(second[..., 3:], transform_inverse_rows(xforms)[:, None, 3:])
+        targets = starts[:, None] + welded[None]
+        placed = np.concatenate((first, second), axis=1)
+        store_transform_rows(
+            _writable_equality_values(builder, "equality_constraint_relpose"), targets.ravel(), placed.reshape(-1, 7)
+        )
+
+
+def _collapse_equality_constraints(builder: ModelBuilder, context: dict[str, Any]) -> None:
+    """Update equality rows for :meth:`ModelBuilder.collapse_fixed_joints`.
+
+    Re-expresses ``CONNECT`` anchors and ``WELD`` anchors and relative poses in the frame of
+    the body a referenced body was merged into, disables rows whose joints were removed, and
+    remaps or clears loop-joint targets. Body and joint references are remapped generically
+    afterwards.
+    """
+    count = builder._custom_frequency_counts.get(_EQUALITY_FREQUENCY, 0)
+    if count == 0:
+        return
+    joint_remap = context["joint_remap"]
+    body_merged_parent = context["body_merged_parent"]
+    body_merged_transform = context["body_merged_transform"]
+    verbose = context["verbose"]
+
+    body1_values = _equality_values(builder, "equality_constraint_body1")
+    body2_values = _equality_values(builder, "equality_constraint_body2")
+    type_values = _equality_values(builder, "equality_constraint_type")
+    joint1_values = _equality_values(builder, "equality_constraint_joint1")
+    joint2_values = _equality_values(builder, "equality_constraint_joint2")
+    anchor_default = builder.custom_attributes["mujoco:equality_constraint_anchor"].default
+    relpose_default = builder.custom_attributes["mujoco:equality_constraint_relpose"].default
+    anchor_values = relpose_values = enabled_values = None
+
+    def value_or_default(values: list[Any], row: int, default: Any) -> Any:
+        return default if values[row] is None else values[row]
+
+    for i in range(count):
+        old_body1, old_body2, constraint_type = body1_values[i], body2_values[i], type_values[i]
+
+        # Express anchor/relpose in the frame of the body a referenced body was merged into.
+        if old_body1 in body_merged_parent and constraint_type in (EqType.CONNECT, EqType.WELD):
+            merge_xform = body_merged_transform[old_body1]
+            if constraint_type == EqType.CONNECT:
+                anchor_values = anchor_values or _writable_equality_values(builder, "equality_constraint_anchor")
+                anchor = axis_to_vec3(value_or_default(anchor_values, i, anchor_default))
+                anchor_values[i] = wp.transform_point(merge_xform, anchor)
+            else:
+                relpose_values = relpose_values or _writable_equality_values(builder, "equality_constraint_relpose")
+                relpose_values[i] = merge_xform * value_or_default(relpose_values, i, relpose_default)
+
+        if old_body2 in body_merged_parent and constraint_type == EqType.WELD:
+            merge_xform = body_merged_transform[old_body2]
+            anchor_values = anchor_values or _writable_equality_values(builder, "equality_constraint_anchor")
+            relpose_values = relpose_values or _writable_equality_values(builder, "equality_constraint_relpose")
+            anchor = axis_to_vec3(value_or_default(anchor_values, i, anchor_default))
+            relpose = value_or_default(relpose_values, i, relpose_default)
+            anchor_values[i] = wp.transform_point(merge_xform, anchor)
+            # relpose.p is the anchor's held position in body1's frame, which body2's merge leaves in
+            # place; only body2's orientation relative to body1 picks up the merge.
+            relpose_values[i] = wp.transform(
+                wp.transform_get_translation(relpose),
+                wp.transform_get_rotation(relpose) * wp.quat_inverse(wp.transform_get_rotation(merge_xform)),
+            )
+
+        # Negative joints are "no joint" sentinels, as in the solver; only removed joints disable a row.
+        for old_joint in (joint1_values[i], joint2_values[i]):
+            if old_joint >= 0 and old_joint not in joint_remap:
+                if verbose:
+                    logger.warning("Equality constraint references removed joint %s, disabling constraint", old_joint)
+                enabled_values = enabled_values or _writable_equality_values(builder, "equality_constraint_enabled")
+                enabled_values[i] = False
+
+    target_attr = builder.custom_attributes["mujoco:equality_constraint_target"]
+    if not target_attr.values:
+        return
+    rows = range(len(target_attr.values))
+    kinds = _target_kind_values(builder, rows)
+    kind_values = None
+    for row, kind in zip(rows, kinds, strict=True):
+        target = target_attr.values[row]
+        if target is None or kind != MjcEqualityTargetKind.JOINT:
+            continue
+        old_target = int(target)
+        if old_target < 0:
+            continue
+        if old_target in joint_remap:
+            target_attr.values[row] = joint_remap[old_target]
+        else:
+            target_attr.values[row] = -1
+            kind_values = kind_values or _writable_equality_values(builder, "equality_constraint_target_kind")
+            kind_values[row] = int(MjcEqualityTargetKind.NONE)
 
 
 def _register_equality_tendon_attributes(builder: ModelBuilder) -> None:
@@ -369,6 +601,7 @@ def _add_equality_constraint(
     Returns:
         Index of the new constraint row.
     """
+    _ensure_equality_attributes(builder)
     anchor_vec = axis_to_vec3(anchor) if anchor is not None else wp.vec3()
     relpose_tf = wp.transform(*relpose) if relpose is not None else wp.transform_identity()
     if torquescale is None:

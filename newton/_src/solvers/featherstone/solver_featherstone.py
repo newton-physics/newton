@@ -185,6 +185,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
             raise ValueError("SolverFeatherstone does not support JointType.ROD joints.")
 
         super().__init__(model)
+        self._validate_body_gravity_scale(applies_scale=True)
         warn_unsupported_friction_modes(model, "SolverFeatherstone")
         self._has_joint_mimics = has_supported_joint_mimics(model, "SolverFeatherstone")
         if self._has_joint_mimics:
@@ -810,6 +811,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                         model.joint_X_p,
                         model.body_world,
                         model.gravity,
+                        model.body_gravity_scale,
                     ],
                     outputs=[
                         state_aug.body_qd_fk,
@@ -949,6 +951,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                                 model.articulation_start,
                                 model.articulation_end,
                                 self.articulation_M_start,
+                                model.joint_child,
                                 state_aug.body_I_s,
                             ],
                             outputs=[state_aug.M],
