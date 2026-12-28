@@ -927,6 +927,9 @@ the attribute has a different authored default, including one inherited
 through USD composition, contains a value block or retained local spline,
 has nonlinear interpolation between equal quaternion samples, or is not
 composed into the stage (for example, under an inactive ancestor).
+Source samples also remain when compacting them would change the default-time
+value of an independently animated reference or payload. A static override
+can still be compacted when its own default is safe to author.
 Changing geometry, transforms, and visibility retain their animation. This
 reduces the saved data without changing memory use during recording. Both export optimizations
 are skipped when the stage has a nonempty session layer, muted layers,

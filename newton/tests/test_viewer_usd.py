@@ -285,6 +285,75 @@ class TestViewerUSD(unittest.TestCase):
                 self.assertEqual(attr.Get(), value)
                 self.assertEqual(attr.GetTimeSamples(), [])
 
+    def test_close_preserves_animated_instance_default_visibility(self):
+        """Keep an animated instance's default visibility when its source is constant."""
+        viewer = self._make_viewer()
+        xforms = wp.array([wp.transform_identity()], dtype=wp.transform)
+        for frame in (0, 1):
+            viewer.begin_frame(frame / viewer.fps)
+            viewer.log_geo("/shape", newton.GeoType.SPHERE, (0.5,), 0, True, hidden=True)
+            viewer.log_instances("/animated", "/shape", xforms, None, None, None, hidden=frame == 1)
+            viewer.log_instances("/constant", "/shape", xforms, None, None, None)
+        stage = self._save_stage(viewer)
+        animated = UsdGeom.Imageable.Get(stage, "/root/animated/instance_0")
+        constant = UsdGeom.Imageable.Get(stage, "/root/constant/instance_0")
+        self.assertTrue(animated.GetPrim().IsInstance())
+        self.assertTrue(constant.GetPrim().IsInstance())
+        self.assertEqual(animated.ComputeVisibility(), "inherited")
+        self.assertEqual([animated.ComputeVisibility(t) for t in (0, 0.5, 1)], ["inherited", "inherited", "invisible"])
+        self.assertEqual(constant.GetVisibilityAttr().GetTimeSamples(), [])
+        self.assertEqual(UsdGeom.Imageable.Get(stage, "/root/shape").GetVisibilityAttr().GetTimeSamples(), [0.0, 1.0])
+
+    def test_close_preserves_animated_composition_defaults(self):
+        """Retain source samples when independent reference or payload animation needs its default."""
+        from pxr import Sdf, Ts
+
+        viewer = self._make_viewer()
+        for mode in ("reference", "payload", "inactive"):
+            source = viewer.stage.DefinePrim(f"/root/{mode}/source", "Xform")
+            sphere = UsdGeom.Sphere.Define(viewer.stage, source.GetPath().AppendChild("sphere"))
+            for t in (0, 2):
+                sphere.GetRadiusAttr().Set(0.5, t)
+            copy = viewer.stage.DefinePrim(f"/root/{mode}/copy")
+            if mode == "payload":
+                copy.GetPayloads().AddInternalPayload(source.GetPath())
+            else:
+                copy.GetReferences().AddInternalReference(source.GetPath())
+            radius = UsdGeom.Sphere.Get(viewer.stage, copy.GetPath().AppendChild("sphere")).GetRadiusAttr()
+            for t, value in ((0, 0.75), (2, 1.25)):
+                radius.Set(value, t)
+            # A spline is also independent animation even without local time samples.
+            scalar = sphere.GetPrim().CreateAttribute("customValue", Sdf.ValueTypeNames.Double)
+            for t in (0, 2):
+                scalar.Set(5.0, t)
+            spline = Ts.Spline("double")
+            for t, value in ((0, 2.0), (2, 4.0)):
+                knot = Ts.Knot("double")
+                knot.SetTime(t)
+                knot.SetValue(value)
+                knot.SetNextInterpolation(Ts.InterpLinear)
+                spline.SetKnot(knot)
+            copy.GetChild("sphere").GetAttribute("customValue").SetSpline(spline)
+            if mode == "inactive":
+                copy.SetActive(False)
+        stage = self._save_stage(viewer)
+        for mode in ("reference", "payload", "inactive"):
+            root = f"/root/{mode}/copy"
+            if mode == "inactive":
+                stage.GetPrimAtPath(root).SetActive(True)
+            sphere = UsdGeom.Sphere.Get(stage, f"{root}/sphere")
+            self.assertEqual(sphere.GetRadiusAttr().Get(), 1.0)
+            self.assertEqual([sphere.GetRadiusAttr().Get(t) for t in (0, 1, 2)], [0.75, 1.0, 1.25])
+            scalar = sphere.GetPrim().GetAttribute("customValue")
+            self.assertIsNone(scalar.Get())
+            self.assertEqual([scalar.Get(t) for t in (0, 1, 2)], [2.0, 3.0, 4.0])
+            if mode != "inactive":
+                builder = newton.ModelBuilder()
+                builder.add_usd(viewer.output_path, root_path=root)
+                self.assertEqual(builder.shape_count, 1)
+                self.assertEqual(builder.shape_type[0], newton.GeoType.SPHERE)
+                np.testing.assert_allclose(builder.shape_scale[0], (1.0, 0.0, 0.0))
+
     def test_close_preserves_defaults_hidden_by_composition(self):
         """Keep sampled overrides when live stage settings conceal saved defaults."""
         from pxr import Sdf
@@ -488,6 +557,32 @@ class TestViewerUSD(unittest.TestCase):
             self.assertEqual(builder.shape_type[shape], newton.GeoType.SPHERE)
             np.testing.assert_allclose(builder.shape_scale[shape], (0.75, 0.0, 0.0))
             np.testing.assert_allclose(builder.shape_transform[shape], expected_xform, atol=1.0e-6)
+
+    def test_import_saved_native_mesh(self):
+        """Import compacted mesh points, topology, transforms, and material colors."""
+        viewer = self._make_viewer()
+        points = wp.array([[0, 0, 0], [2, 0, 0], [0, 3, 0]], dtype=wp.vec3)
+        indices = wp.array([0, 1, 2], dtype=wp.int32)
+        xforms = wp.array([wp.transform_identity(), wp.transform((2, 3, 4), wp.quat_identity())], dtype=wp.transform)
+        colors = wp.array([[1, 0, 0], [0, 1, 0]], dtype=wp.vec3)
+        viewer.log_mesh("/mesh", points, indices, hidden=True)
+        viewer.log_instances("/copies", "/mesh", xforms, None, colors, None)
+        stage = self._save_stage(viewer)
+        builder = newton.ModelBuilder()
+        builder.add_usd(viewer.output_path, root_path="/root/copies")
+        self.assertEqual(builder.shape_count, 2)
+        for i in range(2):
+            root = stage.GetPrimAtPath(f"/root/copies/instance_{i}")
+            self.assertTrue(root.IsInstance())
+            mesh = UsdGeom.Mesh(root.GetChild("geom"))
+            np.testing.assert_array_equal(mesh.GetPointsAttr().Get(), points.numpy())
+            shape = builder.shape_label.index(str(mesh.GetPath()))
+            self.assertEqual(builder.shape_type[shape], newton.GeoType.MESH)
+            src = builder.shape_source[shape]
+            np.testing.assert_array_equal(src.vertices, points.numpy())
+            np.testing.assert_array_equal(src.indices, indices.numpy())
+            np.testing.assert_allclose(builder.shape_transform[shape], xforms.numpy()[i], atol=1.0e-6)
+            np.testing.assert_allclose(builder.shape_color[shape], colors.numpy()[i], atol=1.0e-6)
 
     def test_point_instancer_shares_wrapped_geometry(self):
         """Preserve native instances and point-instancer bounds with either edit target."""

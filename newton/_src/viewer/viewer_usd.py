@@ -487,7 +487,7 @@ class ViewerUSD(ViewerBase):
             return None
         return composition
 
-    def _collapse_constant_time_samples(self):
+    def _collapse_constant_time_samples(self, composition: _ExportComposition):
         """Replace constant time samples with default values in the export layer."""
         layer = self.stage.GetRootLayer()
         paths = []
@@ -495,13 +495,16 @@ class ViewerUSD(ViewerBase):
 
         # Decide from the original composed defaults before authoring any new
         # defaults that could affect other attributes through references.
-        candidates = []
+        candidates = {}
+        animated_overrides = []
         for path in paths:
             spec = layer.GetAttributeAtPath(path)
             if spec is None:
                 continue
 
             times = layer.ListTimeSamplesForPath(path)
+            if (times or spec.HasInfo("spline")) and not spec.HasInfo("default"):
+                animated_overrides.append(path)
             if not times:
                 continue
 
@@ -540,10 +543,30 @@ class ViewerUSD(ViewerBase):
                 if self.stage.GetInterpolationType() != Usd.InterpolationTypeLinear or attr.Get(midpoint) != value:
                     continue
 
-            candidates.append((spec, times, value))
+            candidates[path] = (spec, times, value)
+
+        # A source default also resolves at dependent sites that retain their
+        # own animation. Protect such defaults unless the site is itself
+        # being compacted or its resolved default would stay the same.
+        # Export composition permits only independent, single-hop arcs.
+        for path in animated_overrides:
+            if path in candidates:
+                continue
+            for prefix in path.GetPrimPath().GetPrefixes():
+                if prefix not in composition.arcs:
+                    continue
+                _, target = composition.arcs[prefix]
+                if target is not None:
+                    source_path = path.ReplacePrefix(prefix, target)
+                    candidate = candidates.get(source_path)
+                    if candidate is not None:
+                        attr = self.stage.GetAttributeAtPath(path)
+                        if not attr or attr.Get() != candidate[2]:
+                            del candidates[source_path]
+                break
 
         with Sdf.ChangeBlock():
-            for spec, times, value in candidates:
+            for spec, times, value in candidates.values():
                 spec.default = value
                 for time in times:
                     layer.EraseTimeSample(spec.path, time)
@@ -735,7 +758,7 @@ class ViewerUSD(ViewerBase):
                 composition = self._get_export_composition()
                 if composition is not None:
                     self._finalize_instances(composition)
-                    self._collapse_constant_time_samples()
+                    self._collapse_constant_time_samples(composition)
             layer.Save()
             del self._recording_owners[layer]
             self.stage = None
