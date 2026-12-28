@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import unittest
+import warnings
 from dataclasses import replace
 from unittest import mock
 
@@ -3058,6 +3059,163 @@ def test_affine_body_state_conversion(test, device):
                 np.testing.assert_allclose(actual[4 * i : 4 * i + 4], expected, atol=2e-6)
 
 
+def test_zero_edge_rest_area_rejected(test, device):
+    """Reject interior bending edges with non-positive or non-finite edge_rest_area."""
+    # Reproduces #6282: ModelBuilder.add_cloth_grid() leaves Style3D edge_rest_area at 0.0.
+    builder = newton.ModelBuilder()
+    newton.solvers.SolverStyle3D.register_custom_attributes(builder)
+    builder.add_cloth_grid(
+        pos=wp.vec3(0.0, 0.0, 1.0),
+        rot=wp.quat_identity(),
+        vel=wp.vec3(0.0, 0.0, 0.0),
+        dim_x=4,
+        dim_y=4,
+        cell_x=0.1,
+        cell_y=0.1,
+        mass=0.1,
+    )
+    model = builder.finalize(device=device)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        with test.assertRaisesRegex(ValueError, r"edge_rest_area.*newton\.solvers\.style3d\.add_cloth_grid"):
+            newton.solvers.SolverStyle3D(
+                model, config=newton.solvers.SolverStyle3D.Config(iterations=1, linear_iterations=1)
+            )
+    runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    test.assertEqual(runtime_warnings, [])
+
+    # Negative and non-finite interior edge_rest_area values must also be rejected cleanly.
+    for bad_area in (0.0, -1.0, float("nan"), float("inf")):
+        with test.subTest(bad_area=bad_area):
+            builder = newton.ModelBuilder()
+            newton.solvers.SolverStyle3D.register_custom_attributes(builder)
+            newton.solvers.style3d.add_cloth_grid(
+                builder,
+                pos=wp.vec3(0.0, 0.0, 1.0),
+                rot=wp.quat_identity(),
+                vel=wp.vec3(0.0, 0.0, 0.0),
+                dim_x=1,
+                dim_y=1,
+                cell_x=0.1,
+                cell_y=0.1,
+                mass=0.1,
+            )
+            model = builder.finalize(device=device)
+            edge_indices = model.edge_indices.numpy()
+            interior = np.flatnonzero((edge_indices[:, 0] >= 0) & (edge_indices[:, 1] >= 0))
+            test.assertGreater(len(interior), 0)
+            areas = model.style3d.edge_rest_area.numpy().copy()
+            areas[interior[0]] = bad_area
+            model.style3d.edge_rest_area.assign(areas)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", RuntimeWarning)
+                with test.assertRaisesRegex(ValueError, "edge_rest_area"):
+                    newton.solvers.SolverStyle3D(
+                        model, config=newton.solvers.SolverStyle3D.Config(iterations=1, linear_iterations=1)
+                    )
+            runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+            test.assertEqual(runtime_warnings, [])
+
+    # A single triangle has only boundary edges (no interior bending edges), so zero
+    # boundary edge_rest_area must not trigger an error or divide-by-zero warning.
+    builder = newton.ModelBuilder()
+    newton.solvers.SolverStyle3D.register_custom_attributes(builder)
+    newton.solvers.style3d.add_cloth_mesh(
+        builder,
+        pos=wp.vec3(0.0, 0.0, 1.0),
+        rot=wp.quat_identity(),
+        scale=1.0,
+        vel=wp.vec3(0.0, 0.0, 0.0),
+        vertices=[[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.1, 0.0]],
+        indices=[0, 1, 2],
+        density=0.1,
+    )
+    model = builder.finalize(device=device)
+    model.style3d.edge_rest_area.zero_()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        solver = newton.solvers.SolverStyle3D(
+            model, config=newton.solvers.SolverStyle3D.Config(iterations=1, linear_iterations=1)
+        )
+    runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    test.assertEqual(runtime_warnings, [])
+    state_in = model.state()
+    state_out = model.state()
+    solver.step(state_in, state_out, model.control(), None, dt=1.0 / 60.0)
+    test.assertTrue(np.all(np.isfinite(state_out.particle_q.numpy())))
+
+
+def test_bend_constraints_ignore_non_positive_edge_rest_area(test, device):
+    """Skip non-positive or non-finite edge_rest_area in PDMatrixBuilder and eval_bend_kernel."""
+    # 2 triangles sharing edge (2, 3) with opposite vertices 0 and 1, plus a boundary edge.
+    edge_indices = [
+        [0, 1, 2, 3],  # valid interior edge
+        [0, 1, 2, 3],  # zero area
+        [0, 1, 2, 3],  # negative area
+        [0, 1, 2, 3],  # NaN area
+        [-1, 0, 1, 2],  # boundary edge with zero area
+    ]
+    edge_bending_properties = [[1.5, 0.0]] * len(edge_indices)
+    edge_rest_area = [0.25, 0.0, -0.5, float("nan"), 0.0]
+    edge_bending_cot = [[0.5, 0.5, 0.5, 0.5]] * len(edge_indices)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        pd_full = PDMatrixBuilder(num_verts=4, max_neighbor=8)
+        pd_full.add_bend_constraints(edge_indices, edge_bending_properties, edge_rest_area, edge_bending_cot)
+
+        pd_ref = PDMatrixBuilder(num_verts=4, max_neighbor=8)
+        pd_ref.add_bend_constraints(
+            edge_indices[:1], edge_bending_properties[:1], edge_rest_area[:1], edge_bending_cot[:1]
+        )
+    runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    test.assertEqual(runtime_warnings, [])
+    test.assertTrue(np.all(np.isfinite(pd_full.diags.numpy())))
+    test.assertTrue(np.all(np.isfinite(pd_full.values.numpy())))
+    np.testing.assert_allclose(pd_full.diags.numpy(), pd_ref.diags.numpy(), rtol=1e-6, atol=1e-6)
+
+    # Also verify eval_bend_kernel skips non-positive and non-finite edge_rest_area without NaN.
+    positions = wp.array(
+        [[0.0, 0.0, 0.1], [0.1, 0.1, 0.1], [0.1, 0.0, 0.0], [0.0, 0.1, 0.0]],
+        dtype=wp.vec3,
+        device=device,
+    )
+    edges_wp = wp.array2d(edge_indices, dtype=wp.int32, device=device)
+    props_wp = wp.array2d(edge_bending_properties, dtype=float, device=device)
+    areas_wp = wp.array(edge_rest_area, dtype=float, device=device)
+    cots_wp = wp.array(edge_bending_cot, dtype=wp.vec4, device=device)
+
+    forces_full = wp.zeros(4, dtype=wp.vec3, device=device)
+    wp.launch(
+        style3d_kernels.eval_bend_kernel,
+        dim=len(edge_indices),
+        inputs=[positions, areas_wp, cots_wp, edges_wp, props_wp],
+        outputs=[forces_full],
+        device=device,
+    )
+
+    forces_ref = wp.zeros(4, dtype=wp.vec3, device=device)
+    wp.launch(
+        style3d_kernels.eval_bend_kernel,
+        dim=1,
+        inputs=[
+            positions,
+            wp.array(edge_rest_area[:1], dtype=float, device=device),
+            wp.array(edge_bending_cot[:1], dtype=wp.vec4, device=device),
+            wp.array2d(edge_indices[:1], dtype=wp.int32, device=device),
+            wp.array2d(edge_bending_properties[:1], dtype=float, device=device),
+        ],
+        outputs=[forces_ref],
+        device=device,
+    )
+
+    forces_full_np = forces_full.numpy()
+    forces_ref_np = forces_ref.numpy()
+    test.assertTrue(np.all(np.isfinite(forces_full_np)))
+    test.assertGreater(float(np.linalg.norm(forces_ref_np)), 0.0)
+    np.testing.assert_allclose(forces_full_np, forces_ref_np, rtol=1e-6, atol=1e-6)
+
+
 devices = get_test_devices()
 
 
@@ -3276,6 +3434,21 @@ add_function_test(
     "test_add_cloth_mesh_accepts_tuple_rotation",
     test_add_cloth_mesh_accepts_tuple_rotation,
     devices=None,
+    check_output=False,
+)
+
+add_function_test(
+    TestSolverStyle3D,
+    "test_zero_edge_rest_area_rejected",
+    test_zero_edge_rest_area_rejected,
+    devices=devices,
+    check_output=False,
+)
+add_function_test(
+    TestSolverStyle3D,
+    "test_bend_constraints_ignore_non_positive_edge_rest_area",
+    test_bend_constraints_ignore_non_positive_edge_rest_area,
+    devices=devices,
     check_output=False,
 )
 

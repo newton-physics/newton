@@ -129,8 +129,11 @@ def eval_bend_kernel(
     eid = wp.tid()
     if edges[eid][0] < 0 or edges[eid][1] < 0:
         return
+    area = edge_rest_area[eid]
+    if not wp.isfinite(area) or area <= 0.0:
+        return
     edge = edges[eid]
-    edge_stiff = edge_bending_properties[eid][0] * (3.0 / edge_rest_area[eid])
+    edge_stiff = edge_bending_properties[eid][0] * (3.0 / area)
     bend_weight = wp.vec4(0.0)
     bend_weight[2] = edge_bending_cot[eid][2] + edge_bending_cot[eid][3]
     bend_weight[3] = edge_bending_cot[eid][0] + edge_bending_cot[eid][1]

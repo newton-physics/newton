@@ -223,9 +223,12 @@ class PDMatrixBuilder:
 
         num_edge = len(edge_indices)
         edge_inds = np.array(edge_indices).reshape(-1, 4)
-        edge_area = np.array(edge_rest_area)
-        edge_prop = np.array(edge_bending_properties).reshape(-1, 2)
-        edge_stiff = edge_prop[:, 0] * (3.0 / edge_area)
+        edge_area = np.asarray(edge_rest_area, dtype=np.float64)
+        edge_prop = np.asarray(edge_bending_properties, dtype=np.float64).reshape(-1, 2)
+        valid = (edge_inds[:, 0] >= 0) & (edge_inds[:, 1] >= 0) & np.isfinite(edge_area) & (edge_area > 0.0)
+        inv_area = np.zeros(num_edge, dtype=np.float64)
+        np.divide(3.0, edge_area, out=inv_area, where=valid)
+        edge_stiff = np.where(valid, edge_prop[:, 0] * inv_area, 0.0)
 
         bend_cot = np.array(edge_bending_cot).reshape(-1, 4)
         bend_weight = np.zeros(shape=(num_edge, 4), dtype=np.float32)

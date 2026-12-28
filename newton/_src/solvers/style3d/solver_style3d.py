@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from enum import IntFlag
 from typing import Any
 
+import numpy as np
 import warp as wp
 
 from ...core.types import override
@@ -527,9 +528,11 @@ class SolverStyle3D(SolverBase):
                 particles and the model is missing Style3D custom attributes.
             NotImplementedError: If any active particle in the model has
                 :attr:`~newton.ParticleFlags.KINEMATIC`, even with :attr:`Dynamics.AFFINE_BODY`.
-            ValueError: If ``dynamics`` contains unsupported flags, or affine body dynamics
+            ValueError: If ``dynamics`` contains unsupported flags, affine body dynamics
                 are selected for a model with ROD joints or D6 joints with more than
-                three linear or three angular axes.
+                three linear or three angular axes, or deformable dynamics are selected
+                for a model whose interior bending edges do not have positive finite
+                ``model.style3d.edge_rest_area`` values.
         """
 
         legacy_options = {
@@ -1145,7 +1148,17 @@ class SolverStyle3D(SolverBase):
             edge_indices = model.edge_indices.numpy()
             edge_bending_properties = model.edge_bending_properties.numpy().tolist()
             tri_aniso_ke = model.style3d.tri_aniso_ke.numpy().tolist()
-            edge_rest_area = model.style3d.edge_rest_area.numpy().tolist()
+            edge_rest_area_np = model.style3d.edge_rest_area.numpy()
+            if len(edge_indices) > 0:
+                interior_mask = (edge_indices[:, 0] >= 0) & (edge_indices[:, 1] >= 0)
+                interior_areas = edge_rest_area_np[interior_mask]
+                if interior_areas.size > 0 and not np.all(np.isfinite(interior_areas) & (interior_areas > 0.0)):
+                    raise ValueError(
+                        "Style3D requires positive finite model.style3d.edge_rest_area for all interior bending "
+                        "edges. Use newton.solvers.style3d.add_cloth_grid() or "
+                        "newton.solvers.style3d.add_cloth_mesh() to build cloth for SolverStyle3D."
+                    )
+            edge_rest_area = edge_rest_area_np.tolist()
             edge_bending_cot = model.style3d.edge_bending_cot.numpy().tolist()
 
             def assemble(max_neighbors):
