@@ -17,7 +17,7 @@ from ..core._warnings import _external_warning_stacklevel
 from ..core.types import MAXVAL
 from ..exceptions import NewtonWarning
 from ..sim.builder import ModelBuilder
-from ..sim.enums import JointTargetMode, JointType
+from ..sim.enums import JointTargetMode
 from ..sim.model import Model
 from . import utils as usd
 from ._resolution_policy import (
@@ -637,7 +637,8 @@ def log_ignored_physx_joint_friction(
     ignored = []
     for path, attrs in R.schema_attrs.get("physx", {}).items():
         joint = path_joint_map.get(path)
-        if joint is None or builder.joint_type[joint] == JointType.FIXED or not attrs.get("physxJoint:jointFriction"):
+        # Friction has no effect on a joint without DOFs, which can be a D6 joint with all axes locked.
+        if joint is None or not any(builder.joint_dof_dim[joint]) or not attrs.get("physxJoint:jointFriction"):
             continue
         _, friction_resolver = R.get_value_with_resolver(stage.GetPrimAtPath(path), PrimType.JOINT, "friction")
         if friction_resolver is None:

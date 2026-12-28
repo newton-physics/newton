@@ -842,6 +842,7 @@ def Xform "World" (
             ("MergedSlide", UsdPhysics.PrismaticJoint, "E", {}),
             ("MergedHinge", UsdPhysics.RevoluteJoint, "E", {"physxJoint:jointFriction": 0.5}),
             ("Fixed", UsdPhysics.FixedJoint, "F", {"physxJoint:jointFriction": 0.5}),
+            ("Locked", UsdPhysics.Joint, "L", {"physxJoint:jointFriction": 0.5}),
             ("Zero", UsdPhysics.RevoluteJoint, "G", {"physxJoint:jointFriction": 0.0}),
             ("Newton", UsdPhysics.RevoluteJoint, "H", {"physxJoint:jointFriction": 0.5, "newton:friction": 0.25}),
         )
@@ -854,6 +855,10 @@ def Xform "World" (
                 joint.GetPrim().AddAppliedSchema("NewtonJointAPI")
             for attribute, value in attributes.items():
                 joint.GetPrim().CreateAttribute(attribute, Sdf.ValueTypeNames.Float).Set(value)
+        for axis in ("transX", "transY", "transZ", "rotX", "rotY", "rotZ"):
+            limit = UsdPhysics.LimitAPI.Apply(stage.GetPrimAtPath("/Locked"), axis)
+            limit.CreateLowAttr(1.0)
+            limit.CreateHighAttr(-1.0)
 
         def import_stage(resolvers):
             builder = newton.ModelBuilder()
