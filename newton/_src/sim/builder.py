@@ -14175,6 +14175,10 @@ class ModelBuilder:
             Their stiffness and damping values default to zero so they do not introduce additional
             elastic forces. Set the stiffness parameters above to non-zero values if you
             want the surface to behave like a thin skin.
+
+            Tetrahedra with zero, negative or NaN volume are skipped with a warning. The
+            remaining ones keep their order, so later builder indices shift down compared
+            to the input ``indices``.
         """
         from ..geometry.types import TetMesh  # noqa: PLC0415
 
@@ -14267,7 +14271,9 @@ class ModelBuilder:
 
             valid_inds = np.flatnonzero(volumes > 0.0)
             if len(valid_inds) < num_tets:
-                logger.warning("%d inverted tetrahedral elements", num_tets - len(valid_inds))
+                logger.warning(
+                    "skipped %d tetrahedral elements with zero, negative or NaN volume", num_tets - len(valid_inds)
+                )
 
             valid_tets = tets[valid_inds]
             self.tet_indices.extend(map(tuple, (valid_tets + start_vertex).tolist()))

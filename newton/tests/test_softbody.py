@@ -365,8 +365,18 @@ class TestSoftBody(unittest.TestCase):
         expected = make_builder()
         for offset in ((0.0, 0.0, 0.0), (1.0, 2.0, 3.0)):
             with self.assertLogs("newton", level="WARNING") as logs:
-                actual.add_soft_mesh(pos=offset, rot=wp.quat_identity(), scale=1.0, vel=(0.0, 0.0, 0.0), mesh=mesh)
-            self.assertTrue(any(f"{num_inverted} inverted" in message for message in logs.output))
+                actual.add_soft_mesh(
+                    pos=offset,
+                    rot=wp.quat_identity(),
+                    scale=1.0,
+                    vel=(0.0, 0.0, 0.0),
+                    mesh=mesh,
+                    add_surface_mesh_edges=False,
+                )
+            self.assertEqual(
+                [record.getMessage() for record in logs.records],
+                [f"skipped {num_inverted} tetrahedral elements with zero, negative or NaN volume"],
+            )
 
             start = expected.particle_count
             for vertex in vertices:
@@ -394,6 +404,28 @@ class TestSoftBody(unittest.TestCase):
             actual.custom_attributes["region"].values,
             expected.custom_attributes["region"].values,
         )
+
+    def test_add_soft_mesh_skips_nan_tetrahedra(self):
+        """Skip a tetrahedron with a NaN vertex and keep the masses of the others finite."""
+        vertices = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (np.nan, 0.0, 0.0)]
+        builder = ModelBuilder()
+        with self.assertLogs("newton", level="WARNING") as logs:
+            builder.add_soft_mesh(
+                pos=(0.0, 0.0, 0.0),
+                rot=wp.quat_identity(),
+                scale=1.0,
+                vel=(0.0, 0.0, 0.0),
+                vertices=vertices,
+                indices=[1, 2, 3, 4, 0, 1, 2, 3],
+                density=24.0,
+                add_surface_mesh_edges=False,
+            )
+        self.assertIn(
+            "skipped 1 tetrahedral elements with zero, negative or NaN volume",
+            [record.getMessage() for record in logs.records],
+        )
+        self.assertEqual(builder.tet_indices, [(0, 1, 2, 3)])
+        np.testing.assert_allclose(builder.particle_mass, [1.0, 1.0, 1.0, 1.0, 0.0], rtol=1.0e-6)
 
 
 def test_tet_adjacency_single_tet(test, device):
