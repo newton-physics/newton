@@ -931,8 +931,9 @@ Source samples also remain when compacting them would change the default-time
 value of an independently animated reference or payload. A static override
 can still be compacted when its own default is safe to author.
 Changing geometry, transforms, and visibility retain their animation. This
-reduces the saved data without changing memory use during recording. Both export optimizations
-are skipped when the stage has a nonempty session layer, muted layers,
+reduces the saved data without changing memory use during recording. Both export
+optimizations are skipped when the root layer is not editable or the stage has
+a nonempty session layer, muted layers,
 restricted load rules or population mask, a nondefault asset resolver context,
 or unresolved or aliased composition layers. Contributing layers other than
 the recording must match their saved contents. Variants, relocates, value clips,
@@ -945,8 +946,14 @@ recording from another layer retain the recorded data. These conditions can
 conceal geometry dependencies or weaker authored defaults that become relevant
 when the file is reopened or composed.
 
-Creating another USD viewer with the same output layer replaces the previous
-recording. Closing a superseded viewer leaves the replacement recording intact.
+Creating another USD viewer with the same output layer (including through a
+symlink to the output file) replaces the previous recording. The superseded
+viewer reports that it is no longer running, rejects
+further recording operations, and can be cleared or closed without modifying
+the replacement. Callers must also stop editing any USD stage or prim handles
+they retained from the superseded viewer. Once export finalization begins,
+recording is complete. If saving fails, calling ``close()`` again retries
+the save without discarding the finalized recording.
 
 The saved stage uses native USD instancing for simple references to shared
 geometry. Eligible shared sources (including visible ones) and their instances

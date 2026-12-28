@@ -1572,6 +1572,24 @@ class TestViewerUSD(unittest.TestCase):
         recorded = layer.ExportToString()
         with open(temp_file.name, "rb") as file:
             persisted = file.read()
+        # Superseded viewers may discard their model but cannot write to the replacement.
+        viewer1.clear_model()
+        self.assertFalse(viewer1.is_running())
+        self.assertEqual(layer.ExportToString(), recorded)
+        for operation in (
+            lambda: viewer1.begin_frame(1.0),
+            lambda: viewer1.log_state(None),
+            lambda: viewer1.log_points("/stale", points),
+            lambda: viewer1.log_lines("/stale", points, points, None),
+            lambda: viewer1.log_geo("/stale", newton.GeoType.SPHERE, (1.0,), 0, True),
+            lambda: viewer1.log_instances("/copies", "/shape", xforms, None, None, None),
+            lambda: viewer1.log_instances_point_instancer("/batch", "/shape", xforms, None, None, None),
+            lambda: viewer1.log_mesh("/stale", points, wp.array([0, 0, 0], dtype=wp.int32)),
+            lambda: viewer1.set_model(None),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "superseded"):
+                operation()
+        self.assertEqual(layer.ExportToString(), recorded)
         viewer1.close()
         self.assertIsNone(viewer1.stage)
         self.assertEqual(layer.ExportToString(), recorded)
@@ -1588,6 +1606,112 @@ class TestViewerUSD(unittest.TestCase):
         np.testing.assert_allclose(positions.Get(0), [[0, 0, 0]])
         np.testing.assert_allclose(positions.Get(1), [[1, 0, 0]])
         self.assertTrue(stage.GetPrimAtPath("/root/copies/instance_0").IsInstance())
+
+    def test_superseded_viewer_preserves_replacement_layers(self):
+        """Allow stale layer cleanup without clearing a replacement recording."""
+        viewer = self._make_viewer()
+        points = wp.array([[1, 2, 3]], dtype=wp.vec3)
+        viewer.activate("shared")
+        viewer.log_points("/points", points)
+        replacement = ViewerUSD(output_path=viewer.output_path, points_as_spheres=False)
+        self.addCleanup(lambda: replacement.close() if replacement.stage is not None else None)
+        replacement.activate("shared")
+        path = replacement.log_points("/points", points)
+        recorded = replacement.stage.GetRootLayer().ExportToString()
+        viewer.remove_layer("shared")
+        viewer.clear_all_layers()
+        self.assertEqual(replacement.stage.GetRootLayer().ExportToString(), recorded)
+        stage = self._save_stage(replacement)
+        viewer.clear_model()
+        viewer.close()
+        saved = Usd.Stage.Open(replacement.output_path)
+        self.assertEqual(saved.GetRootLayer().ExportToString(), stage.GetRootLayer().ExportToString())
+        np.testing.assert_array_equal(UsdGeom.Points.Get(saved, path).GetPointsAttr().Get(), points.numpy())
+
+    def test_output_symlink_shares_recording_owner(self):
+        """Keep a replacement opened through a symlink from being overwritten."""
+        viewer = self._make_viewer()
+        alias = os.path.join(viewer._test_work_dir, "alias.usda")
+        try:
+            os.symlink(viewer.output_path, alias)
+        except OSError as exc:
+            self.skipTest(f"Cannot create a symlink: {exc}")
+        points = wp.array([[1, 2, 3]], dtype=wp.vec3)
+        viewer.log_points("/old", points)
+        replacement = ViewerUSD(output_path=alias, points_as_spheres=False)
+        self.addCleanup(lambda: replacement.close() if replacement.stage is not None else None)
+        self.assertIs(viewer.stage.GetRootLayer(), replacement.stage.GetRootLayer())
+        path = replacement.log_points("/new", points)
+        self._save_stage(replacement)
+        viewer.close()
+        saved = Usd.Stage.Open(alias)
+        self.assertFalse(saved.GetPrimAtPath("/root/old"))
+        np.testing.assert_array_equal(UsdGeom.Points.Get(saved, path).GetPointsAttr().Get(), points.numpy())
+
+    def test_failed_recording_takeover_preserves_current_owner(self):
+        """Keep the existing recorder usable if a new viewer cannot clear its layer."""
+        from pxr import Tf
+
+        viewer = self._make_viewer()
+        layer = viewer.stage.GetRootLayer()
+        layer.SetPermissionToEdit(False)
+        try:
+            with self.assertRaises(Tf.ErrorException):
+                ViewerUSD(output_path=viewer.output_path)
+        finally:
+            layer.SetPermissionToEdit(True)
+        self.assertTrue(viewer.is_running())
+        points = wp.array([[1, 2, 3]], dtype=wp.vec3)
+        path = viewer.log_points("/points", points)
+        stage = self._save_stage(viewer)
+        np.testing.assert_array_equal(UsdGeom.Points.Get(stage, path).GetPointsAttr().Get(), points.numpy())
+
+    def test_failed_save_retains_finalized_recording(self):
+        """Retry a failed save without allowing logging to overwrite finalized geometry."""
+        from pxr import Tf
+
+        viewer = self._make_viewer()
+        xforms = wp.array([wp.transform_identity()], dtype=wp.transform)
+        viewer.log_geo("/shape", newton.GeoType.SPHERE, (0.5,), 0, True, hidden=True)
+        viewer.log_instances("/copies", "/shape", xforms, None, None, None)
+        layer = viewer.stage.GetRootLayer()
+        layer.SetPermissionToSave(False)
+        try:
+            with self.assertRaises(Tf.ErrorException):
+                viewer.close()
+        finally:
+            layer.SetPermissionToSave(True)
+        recorded = layer.ExportToString()
+        self.assertFalse(viewer.is_running())
+        with self.assertRaisesRegex(RuntimeError, "finalized"):
+            viewer.log_geo("/shape", newton.GeoType.SPHERE, (2.0,), 0, True, hidden=True)
+        viewer.clear_model()
+        self.assertEqual(layer.ExportToString(), recorded)
+        stage = self._save_stage(viewer)
+        self.assertEqual(stage.GetRootLayer().ExportToString(), recorded)
+        root = stage.GetPrimAtPath("/root/copies/instance_0")
+        self.assertTrue(root.IsInstance())
+        self.assertEqual(UsdGeom.Sphere(root.GetChild("geom")).GetRadiusAttr().Get(), 0.5)
+
+    def test_close_saves_edit_locked_layer(self):
+        """Save recorded data even when the root layer no longer permits optimization."""
+        viewer = self._make_viewer()
+        points = wp.array([[1, 2, 3]], dtype=wp.vec3)
+        xforms = wp.array([wp.transform_identity()], dtype=wp.transform)
+        path = viewer.log_points("/points", points)
+        viewer.log_geo("/shape", newton.GeoType.SPHERE, (0.5,), 0, True, hidden=True)
+        viewer.log_instances("/copies", "/shape", xforms, None, None, None)
+        layer = viewer.stage.GetRootLayer()
+        recorded = layer.ExportToString()
+        layer.SetPermissionToEdit(False)
+        try:
+            stage = self._save_stage(viewer)
+        finally:
+            if viewer.stage is not None:
+                viewer.stage.GetRootLayer().SetPermissionToEdit(True)
+        self.assertEqual(stage.GetRootLayer().ExportToString(), recorded)
+        self.assertFalse(stage.GetPrimAtPath("/root/copies/instance_0").IsInstance())
+        np.testing.assert_array_equal(UsdGeom.Points.Get(stage, path).GetPointsAttr().Get(0), points.numpy())
 
     def test_partial_texture_write_can_be_retried(self):
         """Keep failed exports unpublished so a retry writes a complete image."""

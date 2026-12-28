@@ -12,7 +12,9 @@ import threading
 import warnings
 import weakref
 from collections import defaultdict
+from contextlib import nullcontext
 from dataclasses import dataclass
+from functools import wraps
 from itertools import pairwise
 from typing import Any
 
@@ -34,6 +36,19 @@ from .utils import promote_to_clamped_float_array
 from .viewer import _DEFAULT_LAYER_ID, ViewerBase
 
 logger = logging.getLogger(__name__)
+
+
+def _recording_write(method):
+    """Serialize writes with ownership transfer of this viewer's recording."""
+
+    @wraps(method)
+    def write(self, *args, **kwargs):
+        with self._write_lock:
+            if self._recording_state != "recording":
+                raise RuntimeError(f"This USD viewer's recording is {self._recording_state}")
+            return method(self, *args, **kwargs)
+
+    return write
 
 
 # transforms a cylinder such that it connects the two points pos0, pos1
@@ -131,6 +146,8 @@ class ViewerUSD(ViewerBase):
         if Usd is None:
             raise ImportError("usd-core package is required for ViewerUSD. Install with: pip install usd-core")
 
+        self._write_lock = threading.RLock()
+        self._recording_state = "recording"
         super().__init__()
 
         self.output_path = os.path.abspath(output_path)
@@ -143,13 +160,21 @@ class ViewerUSD(ViewerBase):
         # Create USD stage. If this output path is already registered in the
         # current process, reuse and clear the existing layer instead of
         # calling CreateNew() again (which raises for duplicate identifiers).
+        # Resolve symlinks so aliases cannot acquire separate recording owners
+        # that would later save to the same file.
+        recording_path = os.path.realpath(self.output_path)
         with self._recording_lock:
-            existing_layer = Sdf.Layer.Find(self.output_path)
+            existing_layer = Sdf.Layer.Find(recording_path)
             if existing_layer is not None:
-                existing_layer.Clear()
-                self.stage = Usd.Stage.Open(existing_layer)
+                previous_owner = self._recording_owners.get(existing_layer)
+                with previous_owner._write_lock if previous_owner is not None else nullcontext():
+                    existing_layer.Clear()
+                    if previous_owner is not None:
+                        previous_owner._recording_state = "superseded"
+                        del self._recording_owners[existing_layer]
+                    self.stage = Usd.Stage.Open(existing_layer)
             else:
-                self.stage = Usd.Stage.CreateNew(self.output_path)
+                self.stage = Usd.Stage.CreateNew(recording_path)
             self._recording_owners[self.stage.GetRootLayer()] = self
             self.stage.SetTimeCodesPerSecond(fps)  # number of timeCodes per second for data storage
             self.stage.SetFramesPerSecond(fps)  # display frame rate (timeline FPS in DCC tools)
@@ -246,15 +271,37 @@ class ViewerUSD(ViewerBase):
         return any(layer_id != _DEFAULT_LAYER_ID for layer_id in self._layers)
 
     def clear_model(self):
-        if hasattr(self, "stage") and self.stage is not None:
-            if self._active_layer_id == _DEFAULT_LAYER_ID and not self._has_user_layers():
-                self._reset_stage()
-            else:
-                self._remove_active_layer_prims()
+        with self._write_lock:
+            if self._recording_state == "recording" and hasattr(self, "stage") and self.stage is not None:
+                if self._active_layer_id == _DEFAULT_LAYER_ID and not self._has_user_layers():
+                    self._reset_stage()
+                else:
+                    self._remove_active_layer_prims()
 
-        super().clear_model()
+            super().clear_model()
 
     @override
+    @_recording_write
+    def set_model(self, model: newton.Model | None):
+        """Set the model for the current recording.
+
+        Args:
+            model: The Newton model to visualize.
+        """
+        super().set_model(model)
+
+    @override
+    @_recording_write
+    def log_state(self, state: newton.State):
+        """Log simulation state to the current recording.
+
+        Args:
+            state: The current state of the simulation.
+        """
+        super().log_state(state)
+
+    @override
+    @_recording_write
     def begin_frame(self, time: float):
         """
         Begin a new frame at the given simulation time.
@@ -288,6 +335,8 @@ class ViewerUSD(ViewerBase):
         Returns:
             bool: False if the frame limit is exceeded, True otherwise.
         """
+        if self._recording_state != "recording" or self.stage is None:
+            return False
         if self.num_frames is not None:
             return self._frame_count < self.num_frames
         return True
@@ -737,7 +786,7 @@ class ViewerUSD(ViewerBase):
 
         This should be called when all logging is complete to ensure the USD file is written.
         """
-        with self._recording_lock:
+        with self._recording_lock, self._write_lock:
             if self.stage is None:
                 return
             layer = self.stage.GetRootLayer()
@@ -747,19 +796,25 @@ class ViewerUSD(ViewerBase):
                 self.stage = None
                 return
 
-            # The saved root layer will be reopened without these stage-specific
-            # composition settings, which can hide authored defaults or dependencies.
-            if (
-                self.stage.GetSessionLayer().empty
-                and not self.stage.GetMutedLayers()
-                and self.stage.GetLoadRules() == Usd.StageLoadRules.LoadAll()
-                and self.stage.GetPopulationMask() == Usd.StagePopulationMask.All()
-            ):
-                composition = self._get_export_composition()
-                if composition is not None:
-                    self._finalize_instances(composition)
-                    self._collapse_constant_time_samples(composition)
-            layer.Save()
+            if self._recording_state != "finalized":
+                self._recording_state = "finalizing"
+                # The saved root layer will be reopened without these stage-specific
+                # composition settings, which can hide authored defaults or dependencies.
+                if (
+                    layer.permissionToEdit
+                    and self.stage.GetSessionLayer().empty
+                    and not self.stage.GetMutedLayers()
+                    and self.stage.GetLoadRules() == Usd.StageLoadRules.LoadAll()
+                    and self.stage.GetPopulationMask() == Usd.StagePopulationMask.All()
+                ):
+                    composition = self._get_export_composition()
+                    if composition is not None:
+                        self._finalize_instances(composition)
+                        self._collapse_constant_time_samples(composition)
+                self._recording_state = "finalized"
+            # Retain the finalized layer for a save retry if writing fails.
+            if not layer.Save():
+                raise RuntimeError(f"Failed to save USD recording '{layer.identifier}'")
             del self._recording_owners[layer]
             self.stage = None
 
@@ -774,6 +829,7 @@ class ViewerUSD(ViewerBase):
             return f"{self._root_path}/{name}"
 
     @override
+    @_recording_write
     def _log_deformable_visual_mesh(self, name, points, indices, *, hidden=False, **kwargs):
         name = self._qualify(name)
         existing = self._meshes.get(name)
@@ -783,6 +839,7 @@ class ViewerUSD(ViewerBase):
         self.log_mesh(name, points, indices, hidden=hidden, **kwargs)
 
     @override
+    @_recording_write
     def log_mesh(
         self,
         name: str,
@@ -932,6 +989,7 @@ class ViewerUSD(ViewerBase):
             display_opacity.Set([float(np.clip(opacity, 0.0, 1.0))], self._frame_index)
 
     @override
+    @_recording_write
     def log_geo(
         self,
         name: str,
@@ -1178,6 +1236,7 @@ class ViewerUSD(ViewerBase):
         return f"{self._root_path}/Materials/mat_{safe}"
 
     @override
+    @_recording_write
     def notify_model_changed(self, flags: newton.ModelFlags | int) -> None:
         if flags & newton.ModelFlags.SHAPE_TYPE_AND_SOURCE and self._shape_geometry_changed():
             raise NotImplementedError(
@@ -1188,6 +1247,7 @@ class ViewerUSD(ViewerBase):
     # log a set of instances as individual mesh prims, slower but makes it easier
     # to do post-editing of instance materials etc. default for Newton shapes
     @override
+    @_recording_write
     def log_instances(
         self,
         name: str,
@@ -1381,6 +1441,7 @@ class ViewerUSD(ViewerBase):
         return updated
 
     # log a set of instances as a point instancer, faster but less flexible
+    @_recording_write
     def log_instances_point_instancer(
         self,
         name: str,
@@ -1496,6 +1557,7 @@ class ViewerUSD(ViewerBase):
 
     # Abstract methods that need basic implementations
     @override
+    @_recording_write
     def log_lines(
         self,
         name: str,
@@ -1581,6 +1643,7 @@ class ViewerUSD(ViewerBase):
         instancer.GetVisibilityAttr().Set("inherited" if not hidden else "invisible", self._frame_index)
 
     @override
+    @_recording_write
     def log_points(
         self,
         name: str,
