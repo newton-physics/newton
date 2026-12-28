@@ -782,12 +782,32 @@ class TestSolverCoupledContactsAndMPM(unittest.TestCase):
         self.assertTrue(np.any(history["particle_qd_grad"]))
         first_input = coupled.entry_state("mpm", "input").mpm
         np.testing.assert_array_equal(first_input.particle_Jp.numpy()[:2], state_in.mpm.particle_Jp.numpy()[:2])
+        self.assertEqual(state_out.mpm.particle_Jp.numpy()[2], np.float32(0.7))
+        state_in.mpm.particle_Jp.zero_()
         coupled.step(state_out, state_in, None, None, 0.01)
         next_input = coupled.entry_state("mpm", "input").mpm
-        for name, expected in history.items():
-            np.testing.assert_array_equal(getattr(next_input, name).numpy()[:2], expected, err_msg=name)
-            np.testing.assert_array_equal(getattr(state_out.mpm, name).numpy()[:2], expected, err_msg=name)
-        self.assertEqual(state_out.mpm.particle_Jp.numpy()[2], np.float32(0.7))
+        next_output = coupled.entry_state("mpm", "output").mpm
+
+        def check_owned_history():
+            for name, expected in history.items():
+                np.testing.assert_array_equal(getattr(next_input, name).numpy()[:2], expected, err_msg=name)
+                np.testing.assert_array_equal(getattr(state_out.mpm, name).numpy()[:2], expected, err_msg=name)
+                np.testing.assert_array_equal(
+                    getattr(state_in.mpm, name).numpy()[:2], getattr(next_output, name).numpy()[:2], err_msg=name
+                )
+
+        check_owned_history()
+        self.assertEqual(state_in.mpm.particle_Jp.numpy()[2], np.float32(0.7))
+
+        with wp.ScopedCapture(device="cpu", force_module_load=False) as capture:
+            coupled._distribute_state(state_out)
+            coupled._reconcile_state(state_in)
+        for name in history:
+            getattr(next_input, name).zero_()
+            getattr(state_in.mpm, name).zero_()
+        wp.capture_launch(capture.graph)
+        check_owned_history()
+        self.assertEqual(state_in.mpm.particle_Jp.numpy()[2], 0.0)
 
     def test_implicit_mpm_reset_syncs_namespaced_non_in_place_state(self):
         """Verify coupled reset mirrors MPM history into the non-in-place output state."""

@@ -3276,11 +3276,20 @@ class SolverCoupled(SolverBase, CouplingInterface):
 
     @staticmethod
     def _distribute_particle_history(state_in: State, entry: SolverEntry) -> None:
-        """Gather the particle state advanced by this entry from the start of the coupled step."""
+        """Gather the particle state advanced by this entry from the start of the coupled step.
+
+        Use distinct kernels for scalar and matrix rows in both directions. Warp 1.20 CPU
+        replay can dispatch the same overload for both when they share a generic kernel.
+        """
         for name in entry.particle_state_attributes:
             src = _nested_attribute_value(state_in, name)
             dst = _nested_attribute_value(entry.state_0, name)
-            wp.copy(dst, src[entry.particle_local_to_global])
+            wp.launch(
+                _copy_mapped_float if src.dtype == wp.float32 else _copy_mapped_rows_kernel,
+                dim=dst.shape[0],
+                inputs=[entry.particle_local_to_global, src, dst],
+                device=dst.device,
+            )
 
     def _distribute_state(
         self,
@@ -3333,12 +3342,20 @@ class SolverCoupled(SolverBase, CouplingInterface):
                     ],
                     device=self.model.device,
                 )
-                if entry.particle_state_attributes:
-                    local_ids, global_ids = entry.attribute_owned_rows[Model.AttributeFrequency.PARTICLE]
-                    for name in entry.particle_state_attributes:
-                        src = _nested_attribute_value(entry.state_1, name)
-                        dst = _nested_attribute_value(state_out, name)
-                        wp.copy(dst[global_ids], src[local_ids])
+                for name in entry.particle_state_attributes:
+                    src = _nested_attribute_value(entry.state_1, name)
+                    dst = _nested_attribute_value(state_out, name)
+                    if src.dtype == wp.float32:
+                        wp.launch(
+                            _scatter_scalar_state_mapped,
+                            dim=entry.particle_indices.shape[0],
+                            inputs=[entry.particle_indices, entry.particle_global_to_local, src, dst],
+                            device=self.model.device,
+                        )
+                    else:
+                        self._launch_reset_owned_scatter(
+                            entry, Model.AttributeFrequency.PARTICLE, self._full_reset_world_mask, src, dst
+                        )
             if (
                 entry.joint_q_indices.shape[0] > 0
                 and entry.state_1.joint_q is not None
