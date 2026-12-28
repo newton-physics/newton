@@ -83,6 +83,7 @@ def add_tet_constraints_kernel(
     num_tet: int,
     tet_indices: wp.array2d[int],
     tet_stiffness: wp.array3d[float],
+    slots: wp.array3d[int],
     # outputs
     neighbors: wp.array2d[int],
     neighbor_counts: wp.array[int],
@@ -91,19 +92,32 @@ def add_tet_constraints_kernel(
     overflow: wp.array[int],
 ):
     """Accumulate each tetrahedron's local stiffness into the sparse matrix."""
+    # Reserve the sparsity pattern before changing any values. Store the original
+    # row lengths on the diagonal of each local slot map for rollback.
+    for tet in range(num_tet):
+        for i in range(4):
+            row = tet_indices[tet, i]
+            slots[tet, i, i] = neighbor_counts[row]
+            for j in range(4):
+                if i != j:
+                    slots[tet, i, j] = add_connection(row, tet_indices[tet, j], neighbor_counts, neighbors, overflow)
+        if overflow[0] != 0:
+            for t in range(tet, -1, -1):
+                for k in range(3, -1, -1):
+                    row = tet_indices[t, k]
+                    start = slots[t, k, k]
+                    for slot in range(start, neighbor_counts[row]):
+                        neighbors[row, slot] = 0
+                    neighbor_counts[row] = start
+            return
+
     for tet in range(num_tet):
         for i in range(4):
             row = tet_indices[tet, i]
             diags[row] += tet_stiffness[tet, i, i]
-            for j in range(i + 1, 4):
-                col = tet_indices[tet, j]
-                weight = tet_stiffness[tet, i, j]
-                slot_ij = add_connection(row, col, neighbor_counts, neighbors, overflow)
-                slot_ji = add_connection(col, row, neighbor_counts, neighbors, overflow)
-                if slot_ij >= 0:
-                    nz_values[row, slot_ij] += weight
-                if slot_ji >= 0:
-                    nz_values[col, slot_ji] += weight
+            for j in range(4):
+                if i != j:
+                    nz_values[row, slots[tet, i, j]] += tet_stiffness[tet, i, j]
 
 
 @wp.kernel
@@ -171,6 +185,12 @@ def assemble_nz_ell_kernel(
 ########################################################################################################################
 
 
+def _stencil_connections(stencils, num_verts):
+    """Encode directed (row, column) pairs, excluding equal positions even if vertex IDs repeat."""
+    rows, cols = np.nonzero(~np.eye(stencils.shape[1], dtype=bool))
+    return (stencils[:, rows].astype(np.int64, copy=False) * num_verts + stencils[:, cols]).ravel()
+
+
 def _compute_max_neighbors(num_verts, tri_indices, edge_indices, tet_indices=None):
     """Count the unique target slots inserted by surface and tetrahedral stencils."""
     pairs = []
@@ -183,9 +203,7 @@ def _compute_max_neighbors(num_verts, tri_indices, edge_indices, tet_indices=Non
             stencils = stencils[(stencils[:, 0] >= 0) & (stencils[:, 1] >= 0)]
         if len(stencils) == 0:
             continue
-        # Kernels exclude equal stencil positions, not equal vertex IDs.
-        rows, cols = np.nonzero(~np.eye(width, dtype=bool))
-        pairs.append((stencils[:, rows] * num_verts + stencils[:, cols]).ravel())
+        pairs.append(_stencil_connections(stencils, num_verts))
     if not pairs:
         return 0
     connections = np.unique(np.concatenate(pairs))
@@ -337,10 +355,9 @@ class PDMatrixBuilder:
         weight = 2.0 * materials[:, 0] + 3.0 * materials[:, 1]
         stiffness = (volume * weight)[:, None, None] * (gradients @ gradients.transpose(0, 2, 1))
 
-        # Keep previously assembled constraints intact if the tet neighbors exceed capacity.
-        arrays = (self.neighbors, self.counts, self.values, self.diags)
-        updated = [wp.clone(array) for array in arrays]
-        overflow = wp.clone(self._overflow)
+        # The kernel rolls back its reservations on overflow. Keep the error
+        # local so previously assembled entries remain usable after a failure.
+        overflow = wp.zeros(1, dtype=wp.int32, device="cpu")
         wp.launch(
             add_tet_constraints_kernel,
             dim=1,
@@ -348,13 +365,12 @@ class PDMatrixBuilder:
                 num_tet,
                 wp.array2d(indices, dtype=int, device="cpu"),
                 wp.array3d(stiffness, dtype=float, device="cpu"),
+                wp.empty((num_tet, 4, 4), dtype=int, device="cpu"),
             ],
-            outputs=[*updated, overflow],
+            outputs=[self.neighbors, self.counts, self.values, self.diags, overflow],
             device="cpu",
         )
         self._check_overflow(overflow)
-        for destination, source in zip(arrays, updated, strict=True):
-            wp.copy(destination, source)
 
     def finalize(self, device):
         """Assembles final sparse matrix in ELL format.
