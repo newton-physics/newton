@@ -2847,7 +2847,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 residual_out = world_residual if iter_num == self.iterations - 1 else None
             self._solve_rigid_body_iteration(state_in, control, contacts, dt, residual_out)
             if particle_step is not None:
-                particle_step.save_sweep(iter_num, state_in.particle_q)
+                particle_step.save_iteration_start(iter_num, state_in.particle_q)
             self._solve_particle_iteration(state_in, state_out, contacts, dt, residual_out, record_tape=record_launches)
             if particle_step is not None and self.model.spring_count:
                 particle_step.save_spring_sums(iter_num, self.particle_forces, self.particle_hessians)

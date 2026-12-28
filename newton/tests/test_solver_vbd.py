@@ -10898,7 +10898,7 @@ def test_kinematic_particle_dat_large_jump(test, device):
 
 
 def test_particle_prediction(test, device):
-    """Check inactive, massless, driven and free particles before and after VBD iterations."""
+    """Check inactive, massless, kinematic and dynamic particles before and after VBD iterations."""
     dt = 0.25
     active = newton.ParticleFlags.ACTIVE
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -8.0))
@@ -10914,7 +10914,7 @@ def test_particle_prediction(test, device):
     target = (2.0, 0.25, 0.0)
     control.particle_target_q.fill_(wp.vec3(target))
 
-    # The free particle accelerates at (4, -2, -6) m/s². All increments are exact in float32.
+    # The dynamic particle accelerates at (4, -2, -6) m/s². All increments are exact in float32.
     force = wp.vec3(8.0, -4.0, 4.0)
     displacement = np.zeros((4, 3), dtype=np.float32)
     displacement[3] = (0.5, 0.125, -0.125)

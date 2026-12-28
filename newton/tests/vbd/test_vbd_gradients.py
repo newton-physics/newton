@@ -44,7 +44,7 @@ def test_vbd_prediction_gradients(test, device):
     with wp.Tape() as tape:
         solver.step(state_in, state_out, control, None, dt)
 
-    # A later step can release a driven particle or replace the applied load.
+    # A later step can release a kinematic particle or replace the applied load.
     model.particle_flags.fill_(int(active))
     state_in.clear_forces()
     q_seed = np.array([[1, 2, -1], [0, 1, 3], [1, -2, 0], [-2, 3, 1], [2, 1, 0]], dtype=np.float32)
@@ -56,7 +56,7 @@ def test_vbd_prediction_gradients(test, device):
         }
     )
 
-    # The prescribed velocity is (target - start) / dt. Free particles share gravity.
+    # The kinematic particle's velocity is (target - start) / dt. Dynamic particles share gravity.
     start_grad = q_seed.copy()
     start_grad[2] = -v_seed[2] / dt
     target_grad = np.zeros_like(q_seed)
@@ -254,7 +254,7 @@ def test_vbd_gradient_guard(test, device):
     test.assertAlmostEqual(state_out.particle_q.numpy()[3, 2], 1.0 + 120.0 * compliance, delta=2.0e-7)
     test.assertTrue(solver._update_rigid_history)
 
-    # The second sweep adds no displacement, but its inertial force still depends on the prediction.
+    # The second iteration adds no displacement, but its inertial force still depends on the prediction.
     state_in.particle_q.assign(model.particle_q)
     with wp.Tape() as tape:
         solver.step(state_in, state_out, None, None, 0.05)
@@ -291,7 +291,7 @@ def _damped_tet_pair():
     return builder
 
 
-def test_vbd_tet_sweep_gradients(test, device):
+def test_vbd_tet_iteration_gradients(test, device):
     """Differentiate two damped steps at the actual iteration count in both color orders."""
     builder = _damped_tet_pair()
     force = np.zeros((5, 3), dtype=np.float32)
@@ -501,7 +501,7 @@ def test_vbd_beam_stiffness(test, device):
         state.particle_f[-3:].fill_(wp.vec3(0.0, 0.0, -0.3))
 
     def tip_trajectory():
-        # Untaped steps overwrite their input positions.
+        # Without gradient recording, VBD overwrites the input positions.
         states[0].particle_q.assign(model.particle_q)
         for i in range(len(states) - 1):
             solver.step(states[i], states[i + 1], None, None, 1.0 / 120.0)
@@ -509,7 +509,7 @@ def test_vbd_beam_stiffness(test, device):
 
     # The builder's Lamé parameters correspond to E = 52 kPa at a Poisson ratio of 0.3.
     reference_modulus = 52000.0
-    # Save each observation before the next untaped step reuses its position buffer.
+    # Save each observation before the next step overwrites the positions.
     targets = [wp.clone(tip, requires_grad=False) for tip in tip_trajectory()]
     log_modulus = wp.empty(1, device=device, requires_grad=True)
     loss = wp.zeros(1, device=device, requires_grad=True)
@@ -706,7 +706,7 @@ def test_vbd_membrane_limits(test, device):
 
 
 def test_vbd_bending_gradients(test, device):
-    """Differentiate a moving hinge through two sweeps with a nonzero rest angle."""
+    """Differentiate a bending edge with a nonzero rest angle through two iterations."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     builder.add_particles(
         pos=[(0.0, 0.0, 0.0), (1.2, 0.0, 0.0), (0.25, 0.9, 0.15), (0.6, -0.7, 0.5)],
@@ -819,7 +819,7 @@ def test_vbd_particle_tile_reduction(test, device):
 
 
 def test_vbd_cloth_tile_gradients(test, device):
-    """Check both halves of a CUDA warp and a center with a second batch of faces and hinges."""
+    """Check both halves of a CUDA warp and a central vertex with 17 triangles and 17 bending edges."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     center = 17
     angles = np.arange(center) * (2.0 * np.pi / center)
@@ -967,7 +967,9 @@ add_function_test(
     TestVBDGradients, "test_vbd_particle_correction_gradients", test_vbd_particle_correction_gradients, devices=devices
 )
 add_function_test(TestVBDGradients, "test_vbd_tet_gradients", test_vbd_tet_gradients, devices=devices)
-add_function_test(TestVBDGradients, "test_vbd_tet_sweep_gradients", test_vbd_tet_sweep_gradients, devices=devices)
+add_function_test(
+    TestVBDGradients, "test_vbd_tet_iteration_gradients", test_vbd_tet_iteration_gradients, devices=devices
+)
 add_function_test(
     TestVBDGradients, "test_vbd_tet_tile_gradients", test_vbd_tet_tile_gradients, devices=get_cuda_test_devices()
 )

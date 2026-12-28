@@ -66,7 +66,7 @@ class VBDGradients:
                     wp.config.enable_backward = previous
                 self._case = case
             if phase == "forward":
-                # An untaped VBD step updates its input positions in place.
+                # Without gradient recording, VBD overwrites the input positions.
                 wp.copy(self.states[0].particle_q, self.model.particle_q)
             elif phase == "backward":
                 self.tape.zero()

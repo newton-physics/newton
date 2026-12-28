@@ -5,8 +5,8 @@
 
 Each of the nine tip vertices carries a downward load of 3 N. Orange
 markers show the tip positions of a reference beam with a modulus of 52 kPa.
-Starting at 26 kPa, the fit differentiates four VBD sweeps per step over
-twelve time steps. The Poisson ratio stays fixed at 0.3.
+Starting at 26 kPa, the fit differentiates through four VBD iterations
+per step over twelve time steps. The Poisson ratio stays fixed at 0.3.
 
 Success criteria:
 - The blue end stays fixed and the free end bends toward the orange markers.
@@ -94,7 +94,8 @@ class Example:
         for state in self.states[:-1]:
             state.particle_f[self.tips].fill_(wp.vec3(0.0, 0.0, -3.0))
 
-        # Untaped VBD steps reuse their input positions. Save each observation before the next step.
+        # Without gradient recording, VBD overwrites the input positions.
+        # Save each observation before the next step.
         self.targets = [wp.clone(q[self.tips], requires_grad=False) for q in self.rollout()]
         self.states[0].particle_q.assign(self.model.particle_q)
         self.modulus = 26000.0
