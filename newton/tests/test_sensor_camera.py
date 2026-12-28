@@ -2462,6 +2462,28 @@ class TestSensorCamera(unittest.TestCase):
         builder.add_shape_gaussian(body=-1, gaussian=self._gaussian(color_space, positions, opacities, sh_coeffs))
         return self._render_pixel(builder, **kwargs)
 
+    def test_shape_wins_over_particle_at_equal_depth(self):
+        """Report the rigid shape when a particle is hit at the same distance, with and without splats."""
+        for with_splat in (False, True):
+            with self.subTest(with_splat=with_splat):
+                builder = newton.ModelBuilder()
+                builder.add_particle(pos=wp.vec3(0.0, 0.0, -2.0), vel=wp.vec3(0.0), mass=1.0, radius=0.5)
+                shape = builder.add_shape_sphere(
+                    -1, xform=wp.transform((0.0, 0.0, -2.0), wp.quat_identity()), radius=0.5
+                )
+                if with_splat:
+                    gaussian = self._gaussian(
+                        newton.utils.ColorSpace.LINEAR, [[0.0, 0.0, -1.0]], [0.25], [[0.0, 0.0, 0.0]]
+                    )
+                    builder.add_shape_gaussian(body=-1, gaussian=gaussian)
+                model = builder.finalize(device="cpu")
+                camera = SensorCamera(model)
+                shape_index = camera.allocate_image_shape_index(1, 1, 1)
+                camera.update(
+                    model.state(), self._identity_transforms(1), self._rays(1, 1), shape_index_image=shape_index
+                )
+                self.assertEqual(int(shape_index.numpy().reshape(-1)[0]), shape)
+
     def test_gaussian_radiance_is_clamped_and_srgb_decoded(self):
         """Clamp negative Gaussian radiance in both color spaces and decode only sRGB radiance to linear light."""
         # Radiance (clamped to 0, 0.5, SH_C0 * 4 + 0.5) with the first two channels checked exactly.
