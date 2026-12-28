@@ -133,6 +133,144 @@ class TestViewerUSD(unittest.TestCase):
             self.assertEqual(attr.Get(1), sampled)
             self.assertEqual(attr.GetTimeSamples(), [0.0, 2.0])
 
+    def test_close_preserves_samples_overriding_spline(self):
+        """Keep samples that would re-expose a spline if collapsed."""
+        from pxr import Ts
+
+        viewer = self._make_viewer()
+        spline = Ts.Spline("double")
+        for time, value in ((0.0, 2.0), (2.0, 5.0)):
+            knot = Ts.Knot("double")
+            knot.SetTime(time)
+            knot.SetValue(value)
+            knot.SetNextInterpolation(Ts.InterpLinear)
+            spline.SetKnot(knot)
+
+        viewer.log_geo("/shape", newton.GeoType.SPHERE, (0.5,), 0, True, hidden=True)
+        radius = UsdGeom.Sphere.Get(viewer.stage, "/root/shape").GetRadiusAttr()
+        radius.SetSpline(spline)
+        for time in (0, 2):
+            radius.Set(3.0, time)
+        viewer.log_instances(
+            "/copies", "/shape", wp.array([wp.transform_identity()], dtype=wp.transform), None, None, None
+        )
+        self.assertEqual([radius.Get(time) for time in (-1, 0, 1, 2, 3)], [3.0] * 5)
+        default = radius.Get()
+
+        # A default on a stronger spec can still override a weaker spline.
+        weak = UsdGeom.Sphere.Define(viewer.stage, "/root/weak")
+        weak.GetRadiusAttr().SetSpline(spline)
+        copy = viewer.stage.DefinePrim("/root/copy")
+        copy.GetReferences().AddInternalReference(weak.GetPath())
+        for time in (0, 2):
+            UsdGeom.Sphere(copy).GetRadiusAttr().Set(3.0, time)
+
+        stage = self._save_stage(viewer)
+        self.assertTrue(stage.GetPrimAtPath("/root/copies/instance_0").IsInstance())
+        self.assertTrue(stage.GetRootLayer().GetAttributeAtPath("/root/shape/geom.radius").HasInfo("spline"))
+        for path in ("/root/shape/geom", "/root/copies/instance_0/geom"):
+            radius = UsdGeom.Sphere.Get(stage, path).GetRadiusAttr()
+            self.assertEqual(radius.GetTimeSamples(), [0.0, 2.0])
+            self.assertEqual(radius.Get(), default)
+            self.assertEqual([radius.Get(time) for time in (-1, 0, 1, 2, 3)], [3.0] * 5)
+        radius = UsdGeom.Sphere.Get(stage, "/root/copy").GetRadiusAttr()
+        self.assertEqual(radius.GetTimeSamples(), [])
+        self.assertEqual([radius.Get(time) for time in (-1, 0, 1, 2, 3)], [3.0] * 5)
+        radius = UsdGeom.Sphere.Get(stage, "/root/weak").GetRadiusAttr()
+        self.assertEqual([radius.Get(time) for time in (0, 1, 2)], [2.0, 3.5, 5.0])
+
+    def test_close_preserves_animation_blocks(self):
+        """Keep samples hidden by a stronger animation block through composition."""
+        from pxr import Sdf
+
+        for arc in ("reference", "payload"):
+            with self.subTest(arc=arc):
+                viewer = self._make_viewer()
+                source = UsdGeom.Sphere.Define(viewer.stage, "/root/source")
+                for time in (0, 2):
+                    source.GetRadiusAttr().Set(3.0, time)
+                copy = viewer.stage.DefinePrim("/root/copy")
+                if arc == "reference":
+                    copy.GetReferences().AddInternalReference(source.GetPath())
+                else:
+                    copy.GetPayloads().AddInternalPayload(source.GetPath())
+                radius = UsdGeom.Sphere(copy).GetRadiusAttr()
+                radius.Set(Sdf.AnimationBlock())
+                expected = [radius.Get(time) for time in (0, 1, 2)]
+                self.assertEqual(expected, [1.0] * 3)
+                stage = self._save_stage(viewer)
+                self.assertEqual(UsdGeom.Sphere.Get(stage, "/root/source").GetRadiusAttr().GetTimeSamples(), [0.0, 2.0])
+                radius = UsdGeom.Sphere.Get(stage, "/root/copy").GetRadiusAttr()
+                self.assertEqual([radius.Get(time) for time in (0, 1, 2)], expected)
+
+    def test_close_preserves_array_edit_animation(self):
+        """Keep sampled and default array edits and their weaker animation sources."""
+        from pxr import Sdf, Vt
+
+        if Usd.GetVersion() < (0, 26, 3):
+            self.skipTest("Sparse array edit composition requires USD 26.03")
+
+        def make_edit(values):
+            builder = Vt.FloatArrayEditBuilder()
+            for value in values:
+                builder.Append(value)
+            return builder.FinalizeAndReset()
+
+        for mode in ("animated_source", "varying_edits", "default_edit"):
+            with self.subTest(mode=mode):
+                viewer = self._make_viewer()
+                source = viewer.stage.DefinePrim("/root/source")
+                attr = source.CreateAttribute("value", Sdf.ValueTypeNames.FloatArray)
+                for time, value in ((0, 1.0), (1, 10.0), (2, 2.0)):
+                    attr.Set([value if mode == "animated_source" else 1.0], time)
+                copy = viewer.stage.DefinePrim("/root/copy")
+                copy.GetReferences().AddInternalReference(source.GetPath())
+                attr = copy.GetAttribute("value")
+                if mode == "default_edit":
+                    attr.Set(make_edit([3.0]))
+                else:
+                    attr.Set(make_edit([3.0]), 0)
+                    attr.Set(make_edit([3.0, 4.0] if mode == "varying_edits" else [3.0]), 2)
+                times = (-1, 0, 0.5, 1, 1.5, 2, 3)
+                expected = [np.asarray(attr.Get(time)).copy() for time in times]
+                stage = self._save_stage(viewer)
+                layer = stage.GetRootLayer()
+                self.assertEqual(layer.ListTimeSamplesForPath("/root/source.value"), [0.0, 1.0, 2.0])
+                self.assertEqual(
+                    layer.ListTimeSamplesForPath("/root/copy.value"),
+                    [] if mode == "default_edit" else [0.0, 2.0],
+                )
+                attr = stage.GetAttributeAtPath("/root/copy.value")
+                for time, value in zip(times, expected, strict=True):
+                    np.testing.assert_array_equal(np.asarray(attr.Get(time)), value)
+
+    def test_close_preserves_nonlinear_quaternion_samples(self):
+        """Keep identical quaternion samples when USD interpolates them nonlinearly."""
+        from pxr import Gf, Sdf
+
+        viewer = self._make_viewer()
+        prim = viewer.stage.DefinePrim("/root/source")
+        for dtype, array_dtype, quat, vec in (
+            (Sdf.ValueTypeNames.Quath, Sdf.ValueTypeNames.QuathArray, Gf.Quath, Gf.Vec3h),
+            (Sdf.ValueTypeNames.Quatf, Sdf.ValueTypeNames.QuatfArray, Gf.Quatf, Gf.Vec3f),
+            (Sdf.ValueTypeNames.Quatd, Sdf.ValueTypeNames.QuatdArray, Gf.Quatd, Gf.Vec3d),
+        ):
+            for value_type, value in ((dtype, quat(0.5, vec(0.5, 0, 0))), (array_dtype, [quat(0.5, vec(0.5, 0, 0))])):
+                attr = prim.CreateAttribute(f"nonlinear_{str(value_type).replace('[]', 'Array')}", value_type)
+                for time in (0, 2):
+                    attr.Set(value, time)
+            for value_type, value in ((dtype, quat(1.0)), (array_dtype, [quat(1.0)])):
+                attr = prim.CreateAttribute(f"linear_{str(value_type).replace('[]', 'Array')}", value_type)
+                for time in (0, 2):
+                    attr.Set(value, time)
+        times = (-1, 0, 0.5, 1, 1.5, 2, 3)
+        expected = {attr.GetName(): [attr.Get(time) for time in times] for attr in prim.GetAttributes()}
+        stage = self._save_stage(viewer)
+        for name, values in expected.items():
+            attr = stage.GetPrimAtPath("/root/source").GetAttribute(name)
+            self.assertEqual(attr.GetTimeSamples(), [0.0, 2.0] if name.startswith("nonlinear") else [])
+            self.assertEqual([attr.Get(time) for time in times], values)
+
     def test_close_collapses_referenced_visibility(self):
         """Collapse source and instance visibility without depending on traversal order."""
         viewer = self._make_viewer()
@@ -1123,19 +1261,23 @@ class TestViewerUSD(unittest.TestCase):
         np.testing.assert_allclose(display_color, colors.numpy(), atol=1e-6)
 
     def test_reuses_existing_layer_for_same_output_path(self):
+        """Keep a replacement recording intact when the previous viewer closes."""
         temp_file = tempfile.NamedTemporaryFile(suffix=".usda", delete=False)
         temp_file.close()
         self.addCleanup(lambda: os.path.exists(temp_file.name) and os.remove(temp_file.name))
 
         # Create first viewer and write some data into the stage.
         viewer1 = ViewerUSD(output_path=temp_file.name, num_frames=1, points_as_spheres=False)
-        self.addCleanup(viewer1.close)
+        self.addCleanup(lambda: viewer1.close() if viewer1.stage is not None else None)
         self.addCleanup(lambda: setattr(viewer1, "output_path", ""))
 
         viewer1.begin_frame(0.0)
         points = wp.array([[0.0, 0.0, 0.0]], dtype=wp.vec3)
         colors = wp.array([[1.0, 1.0, 1.0]], dtype=wp.vec3)
         path = viewer1.log_points("/points_from_viewer1", points, radii=0.01, colors=colors)
+        xforms = wp.array([wp.transform_identity()], dtype=wp.transform)
+        viewer1.log_geo("/shape", newton.GeoType.SPHERE, (0.5,), 0, True, hidden=True)
+        viewer1.log_instances("/copies", "/shape", xforms, None, None, None)
 
         # Ensure the prim written by viewer1 is present before creating viewer2.
         prim_before = UsdGeom.Points.Get(viewer1.stage, path).GetPrim()
@@ -1144,7 +1286,7 @@ class TestViewerUSD(unittest.TestCase):
         # Create second viewer for the same output path; this should reuse the same
         # underlying layer and clear any previous contents.
         viewer2 = ViewerUSD(output_path=temp_file.name, num_frames=1, points_as_spheres=False)
-        self.addCleanup(viewer2.close)
+        self.addCleanup(lambda: viewer2.close() if viewer2.stage is not None else None)
         self.addCleanup(lambda: setattr(viewer2, "output_path", ""))
 
         # Verify that the stage/layer reuse actually occurred.
@@ -1155,6 +1297,32 @@ class TestViewerUSD(unittest.TestCase):
         prim_after = UsdGeom.Points.Get(viewer2.stage, path).GetPrim()
         self.assertFalse(prim_after.IsValid())
         self.assertTrue(os.path.exists(temp_file.name))
+
+        # Both viewers still hold the layer, including paths tracked by viewer1.
+        viewer2.begin_frame(0.0)
+        points_path = viewer2.log_points("/points", points, radii=0.01, colors=colors)
+        viewer2.log_geo("/shape", newton.GeoType.SPHERE, (0.5,), 0, True, hidden=True)
+        viewer2.log_instances("/copies", "/shape", xforms, None, None, None)
+        layer = viewer2.stage.GetRootLayer()
+        recorded = layer.ExportToString()
+        with open(temp_file.name, "rb") as file:
+            persisted = file.read()
+        viewer1.close()
+        self.assertIsNone(viewer1.stage)
+        self.assertEqual(layer.ExportToString(), recorded)
+        with open(temp_file.name, "rb") as file:
+            self.assertEqual(file.read(), persisted)
+        self.assertTrue(UsdGeom.Sphere.Get(viewer2.stage, "/root/shape"))
+        self.assertFalse(viewer2.stage.GetPrimAtPath("/root/copies/instance_0").IsInstance())
+
+        viewer2.begin_frame(1.0 / viewer2.fps)
+        viewer2.log_points("/points", wp.array([[1.0, 0.0, 0.0]], dtype=wp.vec3), radii=0.01, colors=colors)
+        stage = self._save_stage(viewer2)
+        positions = UsdGeom.Points.Get(stage, points_path).GetPointsAttr()
+        self.assertEqual(positions.GetTimeSamples(), [0.0, 1.0])
+        np.testing.assert_allclose(positions.Get(0), [[0, 0, 0]])
+        np.testing.assert_allclose(positions.Get(1), [[1, 0, 0]])
+        self.assertTrue(stage.GetPrimAtPath("/root/copies/instance_0").IsInstance())
 
     def test_partial_texture_write_can_be_retried(self):
         """Keep failed exports unpublished so a retry writes a complete image."""

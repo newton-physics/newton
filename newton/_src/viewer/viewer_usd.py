@@ -8,9 +8,12 @@ import logging
 import math
 import os
 import tempfile
+import threading
 import warnings
+import weakref
 from collections import defaultdict
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Any
 
 import numpy as np
@@ -88,6 +91,8 @@ class ViewerUSD(ViewerBase):
     _root_path = "/root"
     _export_gprims = True
     _supports_deformable_visual_meshes = True
+    _recording_owners: weakref.WeakValueDictionary[Sdf.Layer, ViewerUSD] = weakref.WeakValueDictionary()
+    _recording_lock = threading.RLock()
 
     @dataclass
     class _ExportComposition:
@@ -138,33 +143,35 @@ class ViewerUSD(ViewerBase):
         # Create USD stage. If this output path is already registered in the
         # current process, reuse and clear the existing layer instead of
         # calling CreateNew() again (which raises for duplicate identifiers).
-        existing_layer = Sdf.Layer.Find(self.output_path)
-        if existing_layer is not None:
-            existing_layer.Clear()
-            self.stage = Usd.Stage.Open(existing_layer)
-        else:
-            self.stage = Usd.Stage.CreateNew(self.output_path)
-        self.stage.SetTimeCodesPerSecond(fps)  # number of timeCodes per second for data storage
-        self.stage.SetFramesPerSecond(fps)  # display frame rate (timeline FPS in DCC tools)
-        self.stage.SetStartTimeCode(0)
+        with self._recording_lock:
+            existing_layer = Sdf.Layer.Find(self.output_path)
+            if existing_layer is not None:
+                existing_layer.Clear()
+                self.stage = Usd.Stage.Open(existing_layer)
+            else:
+                self.stage = Usd.Stage.CreateNew(self.output_path)
+            self._recording_owners[self.stage.GetRootLayer()] = self
+            self.stage.SetTimeCodesPerSecond(fps)  # number of timeCodes per second for data storage
+            self.stage.SetFramesPerSecond(fps)  # display frame rate (timeline FPS in DCC tools)
+            self.stage.SetStartTimeCode(0)
 
-        axis_token = {
-            "X": UsdGeom.Tokens.x,
-            "Y": UsdGeom.Tokens.y,
-            "Z": UsdGeom.Tokens.z,
-        }.get(self.up_axis.strip().upper())
+            axis_token = {
+                "X": UsdGeom.Tokens.x,
+                "Y": UsdGeom.Tokens.y,
+                "Z": UsdGeom.Tokens.z,
+            }.get(self.up_axis.strip().upper())
 
-        UsdGeom.SetStageUpAxis(self.stage, axis_token)
-        UsdGeom.SetStageMetersPerUnit(self.stage, 1.0)
+            UsdGeom.SetStageUpAxis(self.stage, axis_token)
+            UsdGeom.SetStageMetersPerUnit(self.stage, 1.0)
 
-        self.root = UsdGeom.Xform.Define(self.stage, self._root_path)
+            self.root = UsdGeom.Xform.Define(self.stage, self._root_path)
 
-        # apply root scaling
-        self.root.ClearXformOpOrder()
-        s = self.root.AddScaleOp()
-        s.Set(Gf.Vec3d(float(scaling), float(scaling), float(scaling)), 0.0)
+            # apply root scaling
+            self.root.ClearXformOpOrder()
+            s = self.root.AddScaleOp()
+            s.Set(Gf.Vec3d(float(scaling), float(scaling), float(scaling)), 0.0)
 
-        self.stage.SetDefaultPrim(self.root.GetPrim())
+            self.stage.SetDefaultPrim(self.root.GetPrim())
 
         # Track current frame
         self._frame_index = 0
@@ -349,6 +356,7 @@ class ViewerUSD(ViewerBase):
         path_expression_types = (Sdf.ValueTypeNames.PathExpression, Sdf.ValueTypeNames.PathExpressionArray)
         connection_key = Sdf.AttributeSpec.ConnectionPathsKey
         target_key = Sdf.RelationshipSpec.TargetsKey
+        check_array_edits = Usd.GetVersion() >= (0, 26, 3)
 
         def resolve_layer(anchor, asset_path):
             if not asset_path:
@@ -397,6 +405,26 @@ class ViewerUSD(ViewerBase):
                         prop = layer.GetPropertyAtPath(path)
                         if isinstance(prop, Sdf.AttributeSpec):
                             if prop.typeName in path_expression_types:
+                                return None
+                            default = prop.default if prop.HasInfo("default") else None
+                            # Animation blocks hide samples but still allow
+                            # weaker defaults to resolve.
+                            if isinstance(default, Sdf.AnimationBlock):
+                                return None
+                            # Array edits compose with weaker values, so even
+                            # compacting samples on a separate weaker spec can
+                            # change their animation.
+                            if (
+                                check_array_edits
+                                and prop.typeName.isArray
+                                and (
+                                    hasattr(default, "ComposeOver")
+                                    or any(
+                                        hasattr(layer.QueryTimeSample(path, time), "ComposeOver")
+                                        for time in layer.ListTimeSamplesForPath(path)
+                                    )
+                                )
+                            ):
                                 return None
                             if layer == root and prop.HasInfo(connection_key):
                                 composition.target_specs.append(prop)
@@ -477,8 +505,12 @@ class ViewerUSD(ViewerBase):
             if not times:
                 continue
 
+            # Erasing samples can reactivate a spline retained on the same spec.
+            if spec.HasInfo("spline"):
+                continue
+
             value = layer.QueryTimeSample(path, times[0])
-            if isinstance(value, Sdf.ValueBlock):
+            if isinstance(value, (Sdf.ValueBlock, Sdf.AnimationBlock)):
                 continue
 
             if any(layer.QueryTimeSample(path, time) != value for time in times[1:]):
@@ -494,6 +526,19 @@ class ViewerUSD(ViewerBase):
             info = attr.GetResolveInfo(Usd.TimeCode.Default())
             if info.ValueIsBlocked() or (info.GetSource() == Usd.ResolveInfoSourceDefault and attr.Get() != value):
                 continue
+
+            if len(times) > 1 and spec.typeName.scalarType in (
+                Sdf.ValueTypeNames.Quath,
+                Sdf.ValueTypeNames.Quatf,
+                Sdf.ValueTypeNames.Quatd,
+            ):
+                # Identical non-unit quaternions can interpolate nonlinearly,
+                # with the largest deviation at the midpoint. Use USD's own
+                # interpolation, including for quaternion arrays.
+                start, end = max(pairwise(times), key=lambda interval: interval[1] - interval[0])
+                midpoint = 0.5 * start + 0.5 * end
+                if self.stage.GetInterpolationType() != Usd.InterpolationTypeLinear or attr.Get(midpoint) != value:
+                    continue
 
             candidates.append((spec, times, value))
 
@@ -663,20 +708,31 @@ class ViewerUSD(ViewerBase):
 
         This should be called when all logging is complete to ensure the USD file is written.
         """
-        # The saved root layer will be reopened without these stage-specific
-        # composition settings, which can hide authored defaults or dependencies.
-        if (
-            self.stage.GetSessionLayer().empty
-            and not self.stage.GetMutedLayers()
-            and self.stage.GetLoadRules() == Usd.StageLoadRules.LoadAll()
-            and self.stage.GetPopulationMask() == Usd.StagePopulationMask.All()
-        ):
-            composition = self._get_export_composition()
-            if composition is not None:
-                self._finalize_instances(composition)
-                self._collapse_constant_time_samples()
-        self.stage.GetRootLayer().Save()
-        self.stage = None
+        with self._recording_lock:
+            if self.stage is None:
+                return
+            layer = self.stage.GetRootLayer()
+            # Reopening an output path transfers ownership of the shared layer.
+            # A superseded viewer must not finalize or save its successor.
+            if self._recording_owners.get(layer) is not self:
+                self.stage = None
+                return
+
+            # The saved root layer will be reopened without these stage-specific
+            # composition settings, which can hide authored defaults or dependencies.
+            if (
+                self.stage.GetSessionLayer().empty
+                and not self.stage.GetMutedLayers()
+                and self.stage.GetLoadRules() == Usd.StageLoadRules.LoadAll()
+                and self.stage.GetPopulationMask() == Usd.StagePopulationMask.All()
+            ):
+                composition = self._get_export_composition()
+                if composition is not None:
+                    self._finalize_instances(composition)
+                    self._collapse_constant_time_samples()
+            layer.Save()
+            del self._recording_owners[layer]
+            self.stage = None
 
         if self.output_path:
             logger.info("USD output saved in: %s", os.path.abspath(self.output_path))

@@ -924,21 +924,26 @@ Instead of rendering in real-time, you can also render the simulation as a time-
 
 When the viewer closes, constant time samples become default values unless
 the attribute has a different authored default, including one inherited
-through USD composition, contains a value block, or is not composed into the
-stage (for example, under an inactive ancestor). Changing geometry, transforms,
-and visibility retain their animation. This reduces the saved
-data without changing memory use during recording. Both export optimizations
+through USD composition, contains a value block or retained local spline,
+has nonlinear interpolation between equal quaternion samples, or is not
+composed into the stage (for example, under an inactive ancestor).
+Changing geometry, transforms, and visibility retain their animation. This
+reduces the saved data without changing memory use during recording. Both export optimizations
 are skipped when the stage has a nonempty session layer, muted layers,
 restricted load rules or population mask, a nondefault asset resolver context,
 or unresolved or aliased composition layers. Contributing layers other than
-the recording must match their saved contents. Variants, relocates, value clips, path expressions,
-inherits, and specializes also prevent optimization. Only local layer opinions
+the recording must match their saved contents. Variants, relocates, value clips,
+animation blocks, sparse array edits, path expressions, inherits, and specializes
+also prevent optimization. Only local layer opinions
 and independent, single-hop reference and payload arcs are eligible.
 Nested or multiple arcs, composition list deletions or reordering, sublayer
 stacks containing reference or payload arcs, and composition back into the
 recording from another layer retain the recorded data. These conditions can
 conceal geometry dependencies or weaker authored defaults that become relevant
 when the file is reopened or composed.
+
+Creating another USD viewer with the same output layer replaces the previous
+recording. Closing a superseded viewer leaves the replacement recording intact.
 
 The saved stage uses native USD instancing for simple references to shared
 geometry. Eligible shared sources (including visible ones) and their instances
