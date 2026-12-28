@@ -17,7 +17,7 @@ from ..core._warnings import _external_warning_stacklevel
 from ..core.types import MAXVAL
 from ..exceptions import NewtonWarning
 from ..sim.builder import ModelBuilder
-from ..sim.enums import JointTargetMode
+from ..sim.enums import JointTargetMode, JointType
 from ..sim.model import Model
 from . import utils as usd
 from ._resolution_policy import (
@@ -624,6 +624,32 @@ def parse_joint(
                     )
 
     return joint_index
+
+
+def log_ignored_physx_joint_friction(
+    builder: ModelBuilder, stage: Usd.Stage, R: SchemaResolverManager, path_joint_map: dict[str, int]
+) -> None:
+    """Log one warning naming the joints whose authored ``physxJoint:jointFriction`` has no effect.
+
+    PhysX multiplies this unitless coefficient by the force and torque that the joint transmits at each step, so no
+    constant :attr:`~newton.Model.joint_friction` is equivalent to it.
+    """
+    ignored = []
+    for path, attrs in R.schema_attrs.get("physx", {}).items():
+        joint = path_joint_map.get(path)
+        if joint is None or builder.joint_type[joint] == JointType.FIXED or not attrs.get("physxJoint:jointFriction"):
+            continue
+        _, friction_resolver = R.get_value_with_resolver(stage.GetPrimAtPath(path), PrimType.JOINT, "friction")
+        if friction_resolver is None:
+            ignored.append(path)
+    if ignored:
+        logger.warning(
+            "Ignoring physxJoint:jointFriction on %d joint(s), which keep the default joint friction: %s. PhysX "
+            "scales this unitless coefficient by the load on the joint, so Newton cannot convert it to a friction "
+            "force or torque. Author newton:friction with NewtonJointAPI, and pass SchemaResolverNewton to read it.",
+            len(ignored),
+            ", ".join(ignored if len(ignored) <= 5 else [*ignored[:5], "..."]),
+        )
 
 
 def parse_merged_joints(

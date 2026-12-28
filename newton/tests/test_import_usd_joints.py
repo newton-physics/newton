@@ -827,6 +827,65 @@ def Xform "World" (
         self.assertAlmostEqual(builder.joint_qd[angular_dof], math.pi / 3)
 
     @requires("pxr.Usd")
+    def test_physx_joint_friction_logs_one_warning(self):
+        """Log one warning per import that names the joints whose PhysX friction coefficient is ignored (#3231)."""
+        from pxr import Sdf, Usd, UsdGeom, UsdPhysics
+
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        # The two Merged prims share a body, so they import as one D6 joint.
+        joints = (
+            ("Revolute", UsdPhysics.RevoluteJoint, "A", {"physxJoint:jointFriction": 0.5}),
+            ("Prismatic", UsdPhysics.PrismaticJoint, "B", {"physxJoint:jointFriction": 0.5}),
+            ("Spherical", UsdPhysics.SphericalJoint, "C", {"physxJoint:jointFriction": 0.5}),
+            ("D6", UsdPhysics.Joint, "D", {"physxJoint:jointFriction": 0.5}),
+            ("MergedSlide", UsdPhysics.PrismaticJoint, "E", {}),
+            ("MergedHinge", UsdPhysics.RevoluteJoint, "E", {"physxJoint:jointFriction": 0.5}),
+            ("Fixed", UsdPhysics.FixedJoint, "F", {"physxJoint:jointFriction": 0.5}),
+            ("Zero", UsdPhysics.RevoluteJoint, "G", {"physxJoint:jointFriction": 0.0}),
+            ("Newton", UsdPhysics.RevoluteJoint, "H", {"physxJoint:jointFriction": 0.5, "newton:friction": 0.25}),
+        )
+        for name, schema, body_name, attributes in joints:
+            body = UsdGeom.Xform.Define(stage, f"/{body_name}")
+            UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+            joint = schema.Define(stage, f"/{name}")
+            joint.CreateBody1Rel().SetTargets([body.GetPath()])
+            if "newton:friction" in attributes:
+                joint.GetPrim().AddAppliedSchema("NewtonJointAPI")
+            for attribute, value in attributes.items():
+                joint.GetPrim().CreateAttribute(attribute, Sdf.ValueTypeNames.Float).Set(value)
+
+        def import_stage(resolvers):
+            builder = newton.ModelBuilder()
+            builder.default_joint_cfg.friction = 0.125
+            result = builder.add_usd(stage, schema_resolvers=resolvers)
+            self.assertEqual(result["path_joint_map"]["/MergedSlide"], result["path_joint_map"]["/MergedHinge"])
+            return builder, builder.joint_qd_start[result["path_joint_map"]["/Newton"]]
+
+        with self.assertLogs("newton", "WARNING") as logs:
+            builder, newton_dof = import_stage([SchemaResolverPhysx(), SchemaResolverNewton()])
+        self.assertEqual(len(logs.records), 1)
+        message = logs.records[0].getMessage()
+        self.assertIn("physxJoint:jointFriction on 5 joint(s)", message)
+        for name, *_ in joints:
+            ignored = name in ("Revolute", "Prismatic", "Spherical", "D6", "MergedHinge")
+            self.assertEqual(f"/{name}" in message, ignored, name)
+        # The coefficient never reaches joint_friction, and an authored Newton friction still does.
+        expected = np.full(builder.joint_dof_count, 0.125)
+        expected[newton_dof] = 0.25
+        np.testing.assert_array_equal(builder.joint_friction, expected)
+
+        # Without SchemaResolverNewton the coefficient on /Newton is ignored too, and the list is shortened.
+        with self.assertLogs("newton", "WARNING") as logs:
+            import_stage([SchemaResolverPhysx()])
+        self.assertEqual(len(logs.records), 1)
+        self.assertRegex(logs.records[0].getMessage(), r"on 6 joint\(s\).*, \.\.\.\. PhysX")
+
+        # Imports that do not opt in to PhysX attributes stay silent.
+        with self.assertNoLogs("newton", "WARNING"):
+            import_stage([SchemaResolverNewton()])
+
+    @requires("pxr.Usd")
     def test_newton_joint_api_d6(self):
         """Broadcast joint properties, including registered MuJoCo stiffness, across D6 DOFs."""
         from pxr import Usd

@@ -1002,6 +1002,12 @@ The table below shows PhysX attribute remapping examples:
      - ``body_gravity_scale`` (per body)
      - Negated; ``true`` imports as ``0.0``, otherwise ``1.0``
 
+``physxJoint:jointFriction`` is not imported. PhysX multiplies this unitless
+coefficient by the force and torque that the joint transmits, so it has no equivalent
+:attr:`newton.Model.joint_friction`, which is a constant force or torque. The importer
+logs a warning that names the affected joints; apply ``NewtonJointAPI`` and author
+``newton:friction`` on them instead.
+
 For mesh colliders with ``physics:approximation = "convexDecomposition"`` and
 ``PhysxConvexDecompositionCollisionAPI`` applied, enabling
 :class:`newton.usd.SchemaResolverPhysx` imports
