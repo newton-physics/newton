@@ -95,7 +95,10 @@ class Example:
                 self.model,
                 config=newton.solvers.SolverStyle3D.Config(iterations=self.iterations, linear_iterations=15),
             )
-            self.solver.collision = None
+            # Match VBD by disabling self-contact while keeping ground contact enabled.
+            self.solver.collision.stiff_vf = 0.0
+            self.solver.collision.stiff_ee = 0.0
+            self.solver.collision.stiff_ef = 0.0
         else:
             self.solver = newton.solvers.SolverVBD(
                 model=self.model,

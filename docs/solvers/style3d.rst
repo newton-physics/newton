@@ -450,6 +450,12 @@ triangles and edges for collision handling and call
 :meth:`~newton.solvers.SolverStyle3D.register_custom_attributes` before building
 the model. Models without surface topology are unsupported.
 
+Keep the defaults ``tri_ke=0.0`` and ``tri_ka=0.0`` on soft grids and meshes.
+Style3D raises ``ValueError`` at construction for nonzero stretch or area
+stiffness on their generated surfaces. This restriction does not affect
+Style3D cloth in the same model, which uses ``style3d.tri_aniso_ke`` for
+directional stretch and shear.
+
 Keep the default ``edge_ke=0.0`` on soft grids and meshes. These builders
 generate surface edges without the rest areas and cotangents required by
 Style3D bending. The solver raises ``ValueError`` at construction if an
@@ -485,6 +491,10 @@ coefficient is currently unused.
 
 USD-authored volumes use the existing deformable-volume importer and its
 standard tetrahedral model arrays; no additional material schema is introduced.
-Contact handling continues
-to use surface triangles, edges, and particle contacts; tetrahedra do not
-implicitly generate a collision surface.
+
+Supply surface triangles and edges for self-contact. Interior tetrahedral
+vertices do not participate in vertex-face queries. Within each connected
+tetrahedral solid, the solver limits vertex-face and edge-edge contact
+thickness to the gap between the features in :attr:`~newton.Model.particle_q`.
+Disconnected solids retain the configured contact thickness even when
+imported from one mesh.

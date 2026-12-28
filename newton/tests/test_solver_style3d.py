@@ -219,7 +219,7 @@ def test_tet_constraint_assembles_float_psd_matrix(test, device):
     # buffers that may already be referenced by a captured graph.
     velocity = state_out.particle_qd.numpy().copy()
     history = solver._tet_volume_targets.numpy().copy()
-    test.assertGreater(np.linalg.norm(history[0] - np.eye(3)), 1.0e-4)
+    test.assertGreater(np.linalg.norm(history[0] - 1.0), 1.0e-4)
     target_ptr = solver._tet_volume_targets.ptr
 
     unsupported_contacts = newton.CollisionPipeline(model, enable_rigid_soft_full_surface_contact=True).contacts()
@@ -234,7 +234,7 @@ def test_tet_constraint_assembles_float_psd_matrix(test, device):
     np.testing.assert_allclose(state_out.particle_q.numpy(), result_after_rejection, atol=2.0e-6)
     np.testing.assert_allclose(state_out.particle_qd.numpy(), velocity_after_rejection, atol=2.0e-6)
 
-    history = np.diag([1.5, 1.0, 2.0 / 3.0]).astype(np.float32)[None]
+    history = np.array([[1.5, 1.0, 2.0 / 3.0]], dtype=np.float32)
     solver._tet_volume_targets.assign(history)
     solver.reset(state_in, flags=newton.StateFlags.BODY_Q)
     np.testing.assert_array_equal(solver._tet_volume_targets.numpy(), history)
@@ -246,12 +246,12 @@ def test_tet_constraint_assembles_float_psd_matrix(test, device):
     model.particle_world.assign(np.array([-1, 0, 0, 0], dtype=np.int32))
     mask.assign(np.array([True, False], dtype=np.bool_))
     solver.reset(state_in, world_mask=mask)
-    np.testing.assert_array_equal(solver._tet_volume_targets.numpy(), np.eye(3)[None])
+    np.testing.assert_array_equal(solver._tet_volume_targets.numpy(), np.ones((1, 3)))
     model.particle_world.assign(original_worlds)
     mask.fill_(True)
     solver._tet_volume_targets.assign(history)
     solver.reset(state_in, world_mask=mask, flags=newton.StateFlags.PARTICLE_Q)
-    np.testing.assert_array_equal(solver._tet_volume_targets.numpy(), np.eye(3)[None])
+    np.testing.assert_array_equal(solver._tet_volume_targets.numpy(), np.ones((1, 3)))
     test.assertEqual(solver._tet_volume_targets.ptr, target_ptr)
     np.testing.assert_array_equal(state_in.particle_q.numpy(), stretched)
     solver.step(state_in, state_out, model.control(), contacts, 0.01)
@@ -259,7 +259,7 @@ def test_tet_constraint_assembles_float_psd_matrix(test, device):
     np.testing.assert_allclose(state_out.particle_qd.numpy(), velocity, atol=2.0e-6)
 
     solver.reset(state_in)
-    np.testing.assert_array_equal(solver._tet_volume_targets.numpy(), np.eye(3)[None])
+    np.testing.assert_array_equal(solver._tet_volume_targets.numpy(), np.ones((1, 3)))
     fresh_solver = newton.solvers.SolverStyle3D(model, config=solver.config)
     fresh_out = model.state()
     fresh_solver.step(state_in, fresh_out, model.control(), contacts, 0.01)
@@ -273,7 +273,7 @@ def test_tet_constraint_assembles_float_psd_matrix(test, device):
         for _ in range(2):
             solver._tet_volume_targets.assign(history)
             wp.capture_launch(capture.graph)
-            np.testing.assert_array_equal(solver._tet_volume_targets.numpy(), np.eye(3)[None])
+            np.testing.assert_array_equal(solver._tet_volume_targets.numpy(), np.ones((1, 3)))
             test.assertEqual(solver._tet_volume_targets.ptr, target_ptr)
 
 
@@ -281,7 +281,7 @@ def _check_tet_volume_projection(test, device, deformation, previous, feasible, 
     """Evaluate the volume force on a unit rest tet with mu=0 and lambda=1."""
     positions = np.vstack((np.zeros(3), deformation.T))
     with wp.ScopedDevice(device):
-        target = wp.array([previous], dtype=wp.mat33)
+        target = wp.ones(1, dtype=wp.vec3)
         forces = wp.empty(4, dtype=wp.vec3)
         inputs = [
             wp.array(positions, dtype=wp.vec3),
@@ -290,12 +290,19 @@ def _check_tet_volume_projection(test, device, deformation, previous, feasible, 
             wp.array([[0, 1, 0]], dtype=float),
             target,
         ]
+        if not np.array_equal(previous, np.eye(3)):
+            # Produce the history through the same kernel used during time stepping.
+            previous_positions = wp.array(np.vstack((np.zeros(3), previous.T)), dtype=wp.vec3)
+            forces.zero_()
+            wp.launch(eval_tet_constraint_kernel, dim=1, inputs=[previous_positions, *inputs[1:]], outputs=[forces])
         for _ in range(iterations):
             forces.zero_()
             wp.launch(eval_tet_constraint_kernel, dim=1, inputs=inputs, outputs=[forces])
-    projected = target.numpy()[0]
-    test.assertAlmostEqual(np.linalg.det(projected), 1.0, delta=2e-5)
+    test.assertAlmostEqual(np.prod(target.numpy()[0]), 1.0, delta=2e-5)
     force = forces.numpy()
+    # For the unit rest tet, columns of (Q - F) are twice the three tip forces.
+    projected = positions[1:].astype(np.float32).astype(np.float64).T + 2.0 * force[1:].T
+    test.assertAlmostEqual(np.linalg.det(projected), 1.0, delta=2e-5)
     torque = np.cross(positions, force).sum(axis=0)
     np.testing.assert_allclose(torque, 0.0, atol=1e-5)
     bound = np.sum((deformation - feasible) ** 2)
@@ -321,10 +328,153 @@ def test_tet_volume_projection_shear(test, device):
     _check_tet_volume_projection(test, device, deformation, np.eye(3), feasible)
 
 
-def test_tet_surface_bending_without_rest_data(test, device):
-    """Reject nonzero surface bending when a soft mesh lacks Style3D bending data."""
-    builder = newton.ModelBuilder()
+def _build_contact_tets(device, vertices_mm, indices):
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     newton.solvers.SolverStyle3D.register_custom_attributes(builder)
+    builder.add_soft_mesh(
+        pos=wp.vec3(0.0),
+        rot=wp.quat_identity(),
+        scale=0.001,
+        vel=wp.vec3(0.0),
+        vertices=vertices_mm,
+        indices=indices,
+        density=1000.0,
+        k_mu=1.0e5,
+        k_lambda=1.0e5,
+        k_damp=0.0,
+        particle_radius=0.0005,
+    )
+    return builder.finalize(device=device)
+
+
+def _step_resting_tets(device, vertices_mm, indices):
+    """Advance one default step from rest with no gravity or external contacts."""
+    model = _build_contact_tets(device, vertices_mm, indices)
+    solver = newton.solvers.SolverStyle3D(model)
+    state_in, state_out = model.state(), model.state()
+    solver.step(state_in, state_out, model.control(), None, 1.0 / 120.0)
+    return state_out.particle_q.numpy() - state_in.particle_q.numpy()
+
+
+def _tet_contact_forces(collision, positions):
+    """Isolate the initial contact response with unit particle stiffness."""
+    state = collision.model.state()
+    state.particle_q.assign(positions)
+    dt = 1.0 / 120.0
+    collision.frame_begin(state.particle_q, state.particle_qd, dt)
+    forces = wp.zeros_like(state.particle_q)
+    stiffness = wp.ones(len(positions), dtype=float, device=collision.model.device)
+    collision.accumulate_contact_force(
+        dt, 0, None, None, None, None, state.particle_q, forces, state.particle_q, stiffness
+    )
+    return forces.numpy()
+
+
+def test_tet_contact_shared_edge(test, device):
+    """Count a contact on a triangulated square exactly once, including on the diagonal."""
+    model = _build_contact_tets(
+        device,
+        [
+            (0, 0, 0),
+            (31.25, 0, 0),
+            (0, 31.25, 0),
+            (0, 0, 31.25),
+            (31.25, 31.25, 0),
+            (15.625, 15.625, -3.90625),
+            (15.625, 46.875, -35.15625),
+            (46.875, 15.625, -35.15625),
+            (15.625, 15.625, -35.15625),
+        ],
+        [0, 1, 2, 3, 1, 4, 2, 3, 5, 6, 7, 8],
+    )
+    collision = newton.solvers.SolverStyle3D(model).collision
+    collision.stiff_ee = collision.stiff_ef = 0.0
+    expected = -0.5 * collision.stiff_vf * (2.0 * collision.radius - 0.00390625)
+    for offset in (0.0, -1.0e-6, 1.0e-6):
+        positions = model.particle_q.numpy().copy()
+        positions[5:, 0] += offset
+        forces = _tet_contact_forces(collision, positions)
+        np.testing.assert_allclose(forces[5], [0.0, 0.0, expected], atol=1.0e-9)
+        np.testing.assert_allclose(forces.sum(axis=0), 0.0, atol=1.0e-9)
+
+
+def test_tet_short_edge_rest_gap(test, device):
+    """Changing the lengths of opposite edges must not change their 0.4 mm rest gap."""
+    model = _build_contact_tets(
+        device,
+        [(-1.58, 0, 0), (1.58, 0, 0), (0, 1.58, 0.4), (0, -1.58, 0.4)],
+        [0, 1, 2, 3],
+    )
+    collision = newton.solvers.SolverStyle3D(model).collision
+    collision.stiff_vf = collision.stiff_ef = 0.0
+    for length in (0.00318, 0.00315):
+        positions = model.particle_q.numpy().copy()
+        positions[:, :2] *= length / 0.00316
+        np.testing.assert_allclose(_tet_contact_forces(collision, positions), 0.0, atol=1.0e-10)
+        positions[2:, 2] *= 0.5
+        forces = _tet_contact_forces(collision, positions)
+        expected = 0.25 * collision.stiff_ee * 0.0002
+        np.testing.assert_allclose(forces[:, 2], [-expected, -expected, expected, expected], atol=1.0e-10)
+
+
+def test_tet_rest_self_contact(test, device):
+    """Keep an interior node and close surface features at rest with default contacts."""
+    # Separate components isolate the interior vertex, thin solids and small-face cases.
+    displacement = _step_resting_tets(
+        device,
+        [
+            # The interior node is 4 mm above the base.
+            (0, 0, 0),
+            (40, 0, 0),
+            (0, 40, 0),
+            (0, 0, 40),
+            (10, 10, 4),
+            # Vertex-face and opposite-edge gaps below the 6 mm thickness.
+            (60, 0, 0),
+            (100, 0, 0),
+            (60, 40, 0),
+            (70, 10, 4),
+            (120, 0, 0),
+            (160, 0, 0),
+            (140, 20, 4),
+            (140, -20, 4),
+            # The last tip projects outside the tiny base, over 6 mm from the triangle.
+            (0, -60, 0),
+            (0.5, -60, 0),
+            (0, -59.5, 0),
+            (0, -60, 10),
+            (5, -55, -3),
+            (5, -15, -43),
+            (45, -55, -43),
+            (5, -55, -43),
+        ],
+        [4, 1, 2, 3, 0, 4, 2, 3, 0, 1, 4, 3, 0, 1, 2, 4, *range(5, 21)],
+    )
+    np.testing.assert_allclose(displacement, 0.0, atol=1.0e-7)
+
+
+def test_tet_contact_between_solids(test, device):
+    """Separate disconnected solids starting inside the contact thickness of one another."""
+    displacement = _step_resting_tets(
+        device,
+        [
+            (0, 0, 0),
+            (40, 0, 0),
+            (0, 40, 0),
+            (0, 0, 40),
+            (10, 10, -3),
+            (10, 50, -43),
+            (50, 10, -43),
+            (10, 10, -43),
+        ],
+        [0, 1, 2, 3, 4, 5, 6, 7],
+    )
+    # The lower tip projects onto the upper base at barycentric coordinates (1/2, 1/4, 1/4).
+    base_dz = np.dot([0.5, 0.25, 0.25], displacement[:3, 2])
+    test.assertGreater(base_dz - displacement[4, 2], 1.0e-5)
+
+
+def _add_unit_soft_tet(builder, **kwargs):
     builder.add_soft_mesh(
         pos=wp.vec3(0.0),
         rot=wp.quat_identity(),
@@ -333,8 +483,15 @@ def test_tet_surface_bending_without_rest_data(test, device):
         vertices=[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)],
         indices=[0, 1, 2, 3],
         density=1.0,
-        edge_ke=1.0,
+        **kwargs,
     )
+
+
+def test_tet_surface_bending_without_rest_data(test, device):
+    """Reject nonzero surface bending when a soft mesh lacks Style3D bending data."""
+    builder = newton.ModelBuilder()
+    newton.solvers.SolverStyle3D.register_custom_attributes(builder)
+    _add_unit_soft_tet(builder, edge_ke=1.0)
     model = builder.finalize(device=device)
     with test.assertRaisesRegex(ValueError, "edge_rest_area.*edge_ke"):
         newton.solvers.SolverStyle3D(model)
@@ -353,15 +510,19 @@ def test_tet_volume_projection_rotated_history(test, device):
 
 def test_tet_volume_projection_anisotropic(test, device):
     """Match the residual of restoring unit volume along the shortest axis."""
-    _check_tet_volume_projection(test, device, np.diag([30, 30, 0.001]), np.eye(3), np.diag([30, 30, 1 / 900]))
+    for angle, smallest in ((0.0, 0.001), (np.pi / 6, 0.001), (np.pi / 4, 0.001), (np.pi / 6, 0.01)):
+        c, s = np.cos(angle), np.sin(angle)
+        rotation = np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
+        # Compare against the actual float32 input, including rounding of the shortest stretch.
+        deformation = (rotation @ np.diag([30, 30, smallest]) @ rotation.T).astype(np.float32).astype(np.float64)
+        u, stretches, vt = np.linalg.svd(deformation)
+        stretches[2] = 1.0 / (stretches[0] * stretches[1])
+        _check_tet_volume_projection(test, device, deformation, np.eye(3), u @ np.diag(stretches) @ vt)
 
 
 def test_usd_tet_matches_builder(test, device):
     """A USD volume and its builder equivalent produce the same Style3D step."""
-    try:
-        from pxr import Usd
-    except ImportError:
-        test.skipTest("USD is not installed")
+    from pxr import Usd
 
     usd_builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0), up_axis=newton.Axis.Y)
     direct_builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0), up_axis=newton.Axis.Y)
@@ -730,14 +891,78 @@ class TestSolverStyle3D(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "PD matrix capacity"):
                     builder.finalize("cpu")
 
+    def test_tet_surface_stiffness_excludes_cloth(self):
+        """Reject unsupported volume surface materials while keeping Style3D cloth active."""
+        builder = newton.ModelBuilder()
+        solver = newton.solvers.SolverStyle3D
+        solver.register_custom_attributes(builder)
+        newton.solvers.style3d.add_cloth_grid(
+            builder,
+            pos=wp.vec3(0.0, 0.0, 2.0),
+            rot=wp.quat_identity(),
+            vel=wp.vec3(0.0),
+            dim_x=1,
+            dim_y=1,
+            cell_x=0.1,
+            cell_y=0.1,
+            mass=0.1,
+        )
+        cloth_faces = builder.tri_count
+        _add_unit_soft_tet(builder, tri_ke=1.0)
+        grid_start = builder.tri_count
+        builder.add_soft_grid(
+            pos=wp.vec3(2.0, 0.0, 0.0),
+            rot=wp.quat_identity(),
+            vel=wp.vec3(0.0),
+            dim_x=1,
+            dim_y=1,
+            dim_z=1,
+            cell_x=0.1,
+            cell_y=0.1,
+            cell_z=0.1,
+            density=1.0,
+            k_mu=1.0,
+            k_lambda=1.0,
+            k_damp=0.0,
+            tri_ka=1.0,
+        )
+        model = builder.finalize(device="cpu")
+        materials = model.tri_materials.numpy()
+        original = materials.copy()
+        for name, faces in (("tri_ke", slice(cloth_faces, grid_start)), ("tri_ka", slice(grid_start, None))):
+            with self.subTest(name=name):
+                materials[cloth_faces:, :2] = 0.0
+                materials[faces] = original[faces]
+                with self.assertRaisesRegex(ValueError, name):
+                    solver(model)
+        materials[cloth_faces:, :2] = 0.0
+        self.assertTrue(np.all(solver(model)._pd_diag.numpy()[:4] > 0.0))
+
+    def test_tet_indices_exclude_affine_rows(self):
+        """Reject a tet vertex past the last particle even if the matrix includes affine rows."""
+        builder = newton.ModelBuilder()
+        solver = newton.solvers.SolverStyle3D
+        solver.register_custom_attributes(builder)
+        _add_unit_soft_tet(builder)
+        builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        model = builder.finalize(device="cpu")
+        model.tet_indices.assign(np.array([[0, 1, 2, model.particle_count]], dtype=np.int32))
+        for mode in (solver.Dynamics.DEFORMABLE, solver.Dynamics.ALL):
+            with (
+                self.subTest(mode=mode),
+                self.assertRaisesRegex(ValueError, "indices must reference existing particles"),
+            ):
+                solver(model, dynamics=mode)
+
     def test_tet_overflow_does_not_modify_existing_diagonal(self):
         """A rejected tetrahedron leaves previously assembled matrix data intact."""
         builder = PDMatrixBuilder(7, max_neighbor=3)
-        builder.add_tet_constraints(
-            [[0, 1, 2, 3]],
-            [[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]],
-            [[1.0, 1.0, 0.0]],
-        )
+        tet, pose, material = [0, 1, 2, 3], np.eye(3), [1.0, 1.0, 0.0]
+        builder.add_tet_constraints([tet], [pose], [material])
+        # Repeated connections, both within a batch and with existing slots, still fit.
+        first = builder.diags.numpy().copy()
+        builder.add_tet_constraints([tet, tet], [pose, pose], [material, material])
+        np.testing.assert_allclose(builder.diags.numpy(), 3.0 * first)
         before_diags = builder.diags.numpy().copy()
         before_counts = builder.counts.numpy().copy()
         before_neighbors = builder.neighbors.numpy().copy()
@@ -745,15 +970,16 @@ class TestSolverStyle3D(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "PD matrix capacity 3 exceeded at vertex"):
             builder.add_tet_constraints(
-                [[0, 4, 5, 6]],
-                [[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]],
-                [[2.0, 3.0, 0.0]],
+                [tet, [4, 5, 6, 0]],
+                [pose, pose],
+                [material, [2.0, 3.0, 0.0]],
             )
 
         np.testing.assert_array_equal(builder.diags.numpy(), before_diags)
         np.testing.assert_array_equal(builder.counts.numpy(), before_counts)
         np.testing.assert_array_equal(builder.neighbors.numpy(), before_neighbors)
         np.testing.assert_array_equal(builder.values.numpy(), before_values)
+        builder.finalize("cpu")
 
 
 def test_invalid_topology_is_rejected_before_precompute(test, device):
@@ -3371,6 +3597,28 @@ add_function_test(
 )
 add_function_test(
     TestSolverStyle3D,
+    "test_tet_rest_self_contact",
+    test_tet_rest_self_contact,
+    devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestSolverStyle3D,
+    "test_tet_contact_between_solids",
+    test_tet_contact_between_solids,
+    devices=devices,
+    check_output=False,
+)
+add_function_test(
+    TestSolverStyle3D, "test_tet_contact_shared_edge", test_tet_contact_shared_edge, devices=devices, check_output=False
+)
+add_function_test(
+    TestSolverStyle3D, "test_tet_short_edge_rest_gap", test_tet_short_edge_rest_gap, devices=devices, check_output=False
+)
+
+add_function_test(
+    TestSolverStyle3D,
     "test_tet_surface_bending_without_rest_data",
     test_tet_surface_bending_without_rest_data,
     devices=devices,
@@ -3602,6 +3850,7 @@ add_function_test(
     "test_usd_tet_matches_builder",
     test_usd_tet_matches_builder,
     devices=devices,
+    requires=("pxr.Usd", "newton_usd_schemas"),
     check_output=False,
 )
 
