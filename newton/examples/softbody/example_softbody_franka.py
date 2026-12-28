@@ -165,11 +165,6 @@ class Example:
                 self.model,
                 config=SolverStyle3D.Config(iterations=self.iterations, linear_iterations=10),
             )
-            # The duck uses external particle-shape contacts; its surface
-            # self-collision constraints are not needed in this example.
-            self.soft_solver.collision.stiff_vf = 0.0
-            self.soft_solver.collision.stiff_ee = 0.0
-            self.soft_solver.collision.stiff_ef = 0.0
         else:
             self.soft_solver = SolverVBD(
                 self.model,

@@ -323,6 +323,8 @@ class BvhEdge(BvhAabb):
         ignore_self_hits: bool,
         max_dist: float,
         query_radius: float = 0.0,
+        *,
+        tet_component: wp.array[int] | None = None,
     ):
         """Queries the BVH to find edges that are within a maximum distance from a set of points.
 
@@ -344,6 +346,7 @@ class BvhEdge(BvhAabb):
             ignore_self_hits: If True, skips hits between a point and its associated triangle (e.g. for self-collision).
             max_dist: Maximum allowed distance between point and triangle for a match to be considered.
             query_radius: Optional padding to enlarge triangle AABBs during the query (default: 0.0).
+            tet_component: Solid component per particle, or -1 for particles outside tetrahedra.
         """
         wp.launch(
             edge_vs_edge_kernel,
@@ -358,6 +361,7 @@ class BvhEdge(BvhAabb):
                 test_edge_indices,
                 edge_pos,
                 edge_indices,
+                tet_component,
             ],
             outputs=[query_results],
             device=self.device,
@@ -469,6 +473,8 @@ class BvhTri(BvhAabb):
         ignore_self_hits: bool,
         max_dist: float,
         query_radius: float = 0.0,
+        *,
+        excluded: wp.array[wp.bool] | None = None,
     ):
         """Queries the BVH to find triangles that are within a maximum distance from a set of points.
 
@@ -489,6 +495,7 @@ class BvhTri(BvhAabb):
             ignore_self_hits: If True, skips hits between a point and its associated triangle (e.g. for self-collision).
             max_dist: Maximum allowed distance between point and triangle for a match to be considered.
             query_radius: Optional padding to enlarge triangle AABBs during the query (default: 0.0).
+            excluded: Optional mask of points to skip, indexed like `pos`.
         """
         # ================================    Runtime checks    ================================
         assert tri_indices.shape[1] == 3, f"tri_indices must be of shape (M, 3), got {tri_indices.shape}"
@@ -506,6 +513,7 @@ class BvhTri(BvhAabb):
                 pos,
                 tri_pos,
                 tri_indices,
+                excluded,
             ],
             outputs=[query_results],
             device=self.device,

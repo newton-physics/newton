@@ -1,9 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import numpy as np
 import warp as wp
 
 from newton import Contacts, Model
+from newton._src.solvers.islands import constraint_islands
 from newton._src.solvers.style3d.collision.bvh import BvhEdge, BvhTri
 from newton._src.solvers.style3d.collision.kernels import (
     eval_body_contact_kernel,
@@ -19,9 +21,7 @@ from newton._src.solvers.style3d.collision.kernels import (
 
 
 class Collision:
-    """
-    Collision handler for cloth simulation.
-    """
+    """Collision handler for cloth and tetrahedral solids."""
 
     _BROAD_PHASE_BUFFER_ROWS = 32
     """Number of rows per candidate buffer, including the count in row zero."""
@@ -34,6 +34,8 @@ class Collision:
             model: The simulation model containing particle and geometry data.
         """
         self.model = model
+        self._tet_component = None
+        self._interior = None
         self.radius = 3e-3  # Contact radius
         self.stiff_vf = 0.5  # Stiffness coefficient for vertex-face (VF) collision constraints
         self.stiff_ee = 0.1  # Stiffness coefficient for edge-edge (EE) collision constraints
@@ -57,6 +59,16 @@ class Collision:
 
         self.edge_bvh.build(model.particle_q, self.model.edge_indices, self.radius)
         self.tri_bvh.build(model.particle_q, self.model.tri_indices, self.radius)
+
+    def set_tet_topology(self, tet_indices: np.ndarray, tri_indices: np.ndarray) -> None:
+        """Identify connected solids, including separate components of a single mesh."""
+        components = np.full(self.model.particle_count, -1, dtype=np.int32)
+        for vertex, root in constraint_islands(tet_indices.tolist()).items():
+            components[vertex] = root
+        interior = components >= 0
+        interior[tri_indices] = False
+        self._tet_component = wp.array(components, dtype=int, device=self.model.device)
+        self._interior = wp.array(interior, dtype=wp.bool, device=self.model.device)
 
     def rebuild_bvh(self, pos: wp.array[wp.vec3]):
         """
@@ -102,6 +114,7 @@ class Collision:
                 True,
                 max_dist,
                 query_radius,
+                excluded=self._interior,
             )
 
         # Edge-edge collision candidates
@@ -115,6 +128,7 @@ class Collision:
                 True,
                 max_dist,
                 query_radius,
+                tet_component=self._tet_component,
             )
 
         # Face-edge collision candidates
@@ -172,6 +186,8 @@ class Collision:
                     thickness,
                     self.stiff_vf,
                     particle_q,
+                    self.model.particle_q,
+                    self._tet_component,
                     self.model.tri_indices,
                     self.broad_phase_vf,
                     particle_stiff,
@@ -188,6 +204,8 @@ class Collision:
                     thickness,
                     self.stiff_ee,
                     particle_q,
+                    self.model.particle_q,
+                    self._tet_component,
                     self.model.edge_indices,
                     self.broad_phase_ee,
                     particle_stiff,
