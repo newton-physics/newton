@@ -171,8 +171,34 @@ AttributeAssignment = Model.AttributeAssignment
 AttributeFrequency = Model.AttributeFrequency
 
 
+def _register_condim_authored(builder: ModelBuilder) -> None:
+    """Track authored dimensions even when only the Mjc USD resolver is active."""
+
+    def has_condim(_value: Any, _context: dict[str, Any] | None = None) -> bool:
+        return True
+
+    # An authored condim of 3 otherwise looks identical to the builder's default sliding mode.
+    builder.add_custom_attribute(
+        ModelBuilder.CustomAttribute(
+            name="_condim_authored",
+            frequency=AttributeFrequency.SHAPE,
+            assignment=AttributeAssignment.MODEL,
+            dtype=wp.bool,
+            default=False,
+            namespace="mujoco",
+            mjcf_attribute_name="condim",
+            mjcf_value_transformer=has_condim,
+            usd_attribute_name="mjc:condim",
+            usd_value_transformer=has_condim,
+        )
+    )
+    builder._add_custom_attribute_model_finalizer("mujoco:_condim_authored", _finalize_condim_authored)
+
+
 def _finalize_condim_authored(_builder: ModelBuilder, model: Model, attr: ModelBuilder.CustomAttribute) -> None:
     """Keep import provenance private instead of publishing a model attribute."""
+    if not hasattr(model, "mujoco"):
+        model.mujoco = Model.AttributeNamespace("mujoco")
     model.mujoco._condim_authored = attr.build_array(model.shape_count, device=model.device)
 
 
@@ -1895,25 +1921,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         )
         builder._add_custom_attribute_model_finalizer("mujoco:condim", finalize_condim)
 
-        def has_condim(_value: Any, _context: dict[str, Any] | None = None) -> bool:
-            return True
-
-        # An authored condim of 3 otherwise looks identical to the builder's default sliding mode.
-        builder.add_custom_attribute(
-            ModelBuilder.CustomAttribute(
-                name="_condim_authored",
-                frequency=AttributeFrequency.SHAPE,
-                assignment=AttributeAssignment.MODEL,
-                dtype=wp.bool,
-                default=False,
-                namespace="mujoco",
-                mjcf_attribute_name="condim",
-                mjcf_value_transformer=has_condim,
-                usd_attribute_name="mjc:condim",
-                usd_value_transformer=has_condim,
-            )
-        )
-        builder._add_custom_attribute_model_finalizer("mujoco:_condim_authored", _finalize_condim_authored)
+        _register_condim_authored(builder)
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="geom_group",
@@ -10918,6 +10926,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             self.mjc_geom_to_newton_shape = wp.array(geom_shape_mapping, dtype=wp.int32)
             self._auto_sliding = wp.array(auto_sliding, dtype=wp.bool) if auto_sliding.any() else None
             self._geom_condim = None
+            self._resolve_contact_dim = None
             if self._auto_sliding is not None:
                 if nworld == 1:
                     self._geom_condim = self.mjw_model.geom_condim.reshape((1, self.mj_model.ngeom))
@@ -10934,6 +10943,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                                 d.nacon,
                                 d.contact.worldid,
                                 d.contact.geom,
+                                d.contact.flex,
+                                m.flex_priority,
+                                m.flex_condim,
                                 dims,
                                 m.geom_priority,
                                 m.nxn_pairid if m.npair else None,
@@ -10941,7 +10953,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                             outputs=[d.contact.dim],
                         )
 
-                    self.mjw_model.callback.contactfilter = resolve_contact_dim
+                    self._resolve_contact_dim = resolve_contact_dim
             self.mjc_site_to_newton_shape = wp.array(
                 entity_shape_mapping(site_to_shape_idx, self.mj_model.nsite), dtype=wp.int32
             )
@@ -12631,6 +12643,15 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             ],
             device=self.model.device,
         )
+
+        if self._resolve_contact_dim is not None:
+            callback = self.mjw_model.callback
+            if callback.contactfilter is None or callback.contactfilter is self._resolve_contact_dim:
+                # Captured updates can replay with different friction values.
+                needed = self.model.device.is_capturing or np.any(
+                    self._geom_condim.numpy() != self.mjw_model.geom_condim.numpy()
+                )
+                callback.contactfilter = self._resolve_contact_dim if needed else None
 
         if self.use_mujoco_cpu:
             self.mj_model.geom_condim[:] = self.mjw_model.geom_condim.numpy()

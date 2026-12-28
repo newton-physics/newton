@@ -4338,7 +4338,11 @@ class TestMuJoCoSolverGeomProperties(unittest.TestCase):
                 builder = newton.ModelBuilder()
                 builder.replicate(self._sliding_box(0.049), worlds)
                 model = builder.finalize(device="cpu")
+                if worlds > 1:
+                    model.shape_material_mu.fill_(0.5)
                 solver = SolverMuJoCo(model, use_mujoco_cpu=native)
+                if worlds > 1:
+                    self.assertIsNone(solver.mjw_model.callback.contactfilter)
                 state, out = model.state(), model.state()
                 velocity = state.joint_qd.numpy()
                 velocity[::6] = 1.0
@@ -4347,6 +4351,8 @@ class TestMuJoCoSolverGeomProperties(unittest.TestCase):
                     friction = np.array([mu, 0.5 - mu][:worlds], dtype=np.float32)
                     model.shape_material_mu.assign(friction[model.shape_world.numpy()])
                     solver.notify_model_changed(ModelFlags.SHAPE_PROPERTIES)
+                    if worlds > 1:
+                        self.assertEqual(solver.mjw_model.callback.contactfilter is not None, 0.0 in friction)
                     if native:
                         np.testing.assert_allclose(solver.mj_model.geom_friction[:, 0], mu)
                     solver.step(state, out, None, None, 1.0 / 480)
@@ -9143,7 +9149,10 @@ class TestMuJoCoAttributes(unittest.TestCase):
 
     @requires("pxr.Usd", *MUJOCO_MODULES)
     def test_custom_attributes_from_usd(self):
+        """Preserve explicit contact dimensions with registered attributes or the Mjc resolver alone."""
         from pxr import Sdf, Usd, UsdGeom, UsdPhysics
+
+        from newton.usd import SchemaResolverMjc  # noqa: PLC0415
 
         stage = Usd.Stage.CreateInMemory()
         UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
@@ -9172,6 +9181,13 @@ class TestMuJoCoAttributes(unittest.TestCase):
             model.shape_material_friction_mode.numpy(), [newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING]
         )
         np.testing.assert_array_equal(solver.mjw_model.geom_condim.numpy(), [6])
+
+        prim.GetAttribute("mjc:condim").Set(3)
+        builder = newton.ModelBuilder()
+        builder.add_usd(stage, schema_resolvers=[SchemaResolverMjc()])
+        model = builder.finalize()
+        model.shape_material_mu.zero_()
+        np.testing.assert_array_equal(SolverMuJoCo(model).mjw_model.geom_condim.numpy(), [3])
 
     @requires("pxr.Usd")
     def test_collision_masks_ignore_mjc_usd_attributes(self):

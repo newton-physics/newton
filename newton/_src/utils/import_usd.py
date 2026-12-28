@@ -1790,6 +1790,10 @@ def parse_usd(
     # Process custom attributes defined for different kinds of prim.
     # Note that at this time we may have more custom attributes than before since they may have been
     # declared on the PhysicsScene prim.
+    if mjc_resolver is not None:
+        from ..solvers.mujoco.solver_mujoco import _register_condim_authored  # noqa: PLC0415
+
+        _register_condim_authored(builder)
     builder_custom_attr_shape: list[ModelBuilder.CustomAttribute] = builder.get_custom_attributes_by_frequency(
         [AttributeFrequency.SHAPE]
     )

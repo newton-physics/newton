@@ -3450,6 +3450,9 @@ def resolve_world_contact_dim(
     nacon: wp.array[int],
     worldid: wp.array[int],
     geom: wp.array[wp.vec2i],
+    flex: wp.array[wp.vec2i],
+    flex_priority: wp.array[int],
+    flex_condim: wp.array[int],
     geom_condim: wp.array2d[int],
     priority: wp.array[int],
     nxn_pairid: wp.array[wp.vec2i],
@@ -3460,11 +3463,18 @@ def resolve_world_contact_dim(
     if cid >= nacon[0] or dim[cid] != 3:
         return
     a, b = geom[cid][0], geom[cid][1]
-    if a < 0 or b < 0 or a == b:
+    world = worldid[cid]
+    if a == b:
+        return
+    if a < 0 or b < 0:
+        g = wp.max(a, b)
+        f = wp.max(flex[cid][0], flex[cid][1])
+        if f >= 0 and geom_condim[world, g] == 1:
+            if priority[g] > flex_priority[f] or (priority[g] == flex_priority[f] and flex_condim[f] == 1):
+                dim[cid] = 1
         return
     if nxn_pairid and nxn_pairid[upper_tri_index(priority.shape[0], wp.min(a, b), wp.max(a, b))][0] >= 0:
         return
-    world = worldid[cid]
     if priority[a] >= priority[b] and geom_condim[world, a] != 1:
         return
     if priority[b] >= priority[a] and geom_condim[world, b] != 1:

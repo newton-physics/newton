@@ -1731,7 +1731,7 @@ Any positive ``mu`` restores ``condim`` 3. After editing
 :meth:`~newton.solvers.SolverMuJoCo.notify_model_changed` with
 :attr:`~newton.ModelFlags.SHAPE_PROPERTIES`. MuJoCo Warp shares geom
 dimensions across worlds, so the solver applies this rule to each world's
-contacts using the usual geom priorities. Explicit MJCF geom dimensions and
+contacts using the usual geom and flex priorities. Explicit MJCF and USD geom dimensions and
 :ref:`contact pairs <mujoco-contact-pairs>` keep their authored dimensions
 even at zero friction.
 
