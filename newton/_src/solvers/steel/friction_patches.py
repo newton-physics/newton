@@ -981,7 +981,8 @@ def _build(
             rounding = _FLOAT32_EPS * reach
             spread_error = 2.0 * rounding * wp.sqrt(float(members) * (xx + yy))
             # An isotropic footprint has no distinguished axis; retain its
-            # canonical farthest pair instead of amplifying roundoff.
+            # canonical farthest pair instead of amplifying roundoff. An elongation
+            # within the rounding allowance also counts as isotropic.
             if spread > 1.0e-6 * (xx + yy) + spread_error:
                 largest = 0.5 * (xx + yy + spread)
                 axis2 = wp.vec2(xy, largest - xx)
