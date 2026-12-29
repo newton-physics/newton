@@ -11424,6 +11424,28 @@ class TestMuJoCoBallPositionDrive(unittest.TestCase):
                 self.assertLess(worst, 0.02)
 
     @requires(*MUJOCO_MODULES)
+    def test_rk4_follows_rotation_within_step(self):
+        """RK4 evaluates the drive at the pose of each stage, also where the axis-angle of the joint wraps at pi."""
+        dt = 0.01
+        for use_mujoco_cpu in (False, True):
+            for degrees in (0.0, 120.0, 180.0):
+                with self.subTest(use_mujoco_cpu=use_mujoco_cpu, degrees=degrees):
+                    model, solver = self._build(kd=0.0, integrator="rk4", use_mujoco_cpu=use_mujoco_cpu)
+                    target = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), math.radians(degrees))
+                    state_0 = self._state(model, target * wp.quat_rpy(0.02, 0.01, -0.015))
+                    state_1 = model.state()
+                    control = self._target(model, target)
+                    speed, amplitude = [], []
+                    for _ in range(300):
+                        solver.step(state_0, state_1, control, None, dt)
+                        state_0, state_1 = state_1, state_0
+                        speed.append(np.linalg.norm(state_0.joint_qd.numpy()[1:]))
+                        amplitude.append(np.linalg.norm(self._error(state_0.joint_q.numpy()[1:], target)))
+                    # The oscillation neither jumps nor grows.
+                    self.assertLess(max(amplitude), 0.028)
+                    self.assertLess(max(speed[150:]), 1.02 * max(speed[:150]))
+
+    @requires(*MUJOCO_MODULES)
     def test_target_is_held_without_control(self):
         """Without a control the drive keeps following its last target; a reset returns it to the reference pose."""
         for use_mujoco_cpu in (False, True):
@@ -11439,6 +11461,19 @@ class TestMuJoCoBallPositionDrive(unittest.TestCase):
                 solver.reset(state)
                 torque = self._torque(solver, self._state(model, q), None)[0]
                 np.testing.assert_allclose(torque, self.KP * self._error(q, wp.quat_identity()), atol=5.0e-3)
+
+    @requires(*MUJOCO_MODULES)
+    def test_unsynchronized_steps_use_live_pose(self):
+        """Without a state sync, the drive acts on the pose that MuJoCo steps from, not on ``state_in``."""
+        for use_mujoco_cpu in (False, True):
+            with self.subTest(use_mujoco_cpu=use_mujoco_cpu):
+                with self.assertWarnsRegex(DeprecationWarning, "update_data_interval"):
+                    model, solver = self._build(kd=0.0, use_mujoco_cpu=use_mujoco_cpu, update_data_interval=2)
+                live, target = wp.quat_rpy(0.3, -0.8, 1.5), wp.quat_rpy(1.0, -0.6, 2.0)
+                control = self._target(model, target)
+                self._torque(solver, self._state(model, live), control)  # Synchronizes the state.
+                torque = self._torque(solver, self._state(model, wp.quat_identity()), control)[0]
+                np.testing.assert_allclose(torque, self.KP * self._error(live, target), atol=5.0e-3)
 
     @requires(*MUJOCO_MODULES)
     def test_export_keeps_position_drive(self):

@@ -1137,6 +1137,11 @@ class TestMuJoCoActuators(unittest.TestCase):
                 ctrl = position_ctrl(solver, model, use_mujoco_cpu, -1.5, 2.5)
                 self.assertAlmostEqual(ctrl, 3.5 - 2.0 * math.pi, places=4)
                 self.assertAlmostEqual(position_ctrl(solver, model, use_mujoco_cpu, -1.5, 1.5), 3.0, places=4)
+                options = solver.mj_model.opt if use_mujoco_cpu else solver.mjw_model.opt
+                options.disableflags |= int(solver._mujoco.mjtDisableBit.mjDSBL_CLAMPCTRL)
+                ctrl = position_ctrl(solver, model, use_mujoco_cpu, -1.5, 2.5)
+                self.assertAlmostEqual(ctrl, 4.0 - 2.0 * math.pi, places=4)
+                options.disableflags &= ~int(solver._mujoco.mjtDisableBit.mjDSBL_CLAMPCTRL)
 
                 model.mujoco.actuator_ctrlrange.assign([[-4.0, 4.0], [-6.0, 6.0]])
                 model.mujoco.actuator_forcerange.assign([[-1.0, 2.0], [-3.0, 4.0]])
