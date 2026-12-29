@@ -9281,7 +9281,9 @@ class ModelBuilder:
             elif parent == -1:
                 defer = standalone and child in articulated_children
             else:
-                defer = standalone and child in articulated_bodies and self.joint_type[i] != JointType.FIXED
+                # Only a weld that can merge its bodies needs to participate in traversal.
+                can_merge = self.joint_type[i] == JointType.FIXED and i not in kept_fixed
+                defer = standalone and child in articulated_bodies and not can_merge
 
             if i in kept_fixed or (defer and self.joint_type[i] != JointType.FIXED):
                 bodies_requiring_body_frame.add(child)
@@ -9293,6 +9295,11 @@ class ModelBuilder:
             else:
                 body_children[parent].append(child)
                 joint_data.setdefault((parent, child), []).append(data)
+
+        # Use the articulated joint as the tree edge even if a parallel weld was added first.
+        for pair_joints in joint_data.values():
+            if len(pair_joints) > 1:
+                pair_joints.sort(key=lambda joint: self.joint_articulation[joint["original_id"]] < 0)
 
         # sort body children so we traverse the tree in the same order as the bodies are listed
         for children in body_children.values():

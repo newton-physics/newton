@@ -4055,6 +4055,56 @@ class TestModelJoints(unittest.TestCase):
                 self.assertFalse(model.joint_enabled.numpy()[grip])
                 np.testing.assert_allclose(model.joint_X_p.numpy()[grip], np.asarray(offset), atol=1e-6)
 
+    def test_collapse_kept_weld_preserves_world_mount(self):
+        """Keep the support's world mount even when a retained weld reaches it first."""
+        for labels in (["hand", "support"], ["support", "hand"]):
+            with self.subTest(labels=labels):
+                builder = ModelBuilder()
+                inertia = wp.mat33(np.eye(3))
+                bodies = {label: builder.add_link(label=label, mass=1.0, inertia=inertia) for label in labels}
+                hand, support = bodies["hand"], bodies["support"]
+                builder.add_articulation([builder.add_joint_free(hand, label="free")])
+                builder.add_articulation([builder.add_joint_fixed(-1, support, label="mount")])
+                builder.add_joint_fixed(hand, support, label="weld")
+
+                builder.collapse_fixed_joints(joints_to_keep=["weld"])
+                model = builder.finalize(device="cpu")
+
+                self.assertEqual(model.body_label, labels)
+                self.assertEqual(model.joint_label, ["free", "mount", "weld"])
+                np.testing.assert_array_equal(model.joint_parent.numpy(), [-1, -1, hand])
+                np.testing.assert_array_equal(model.joint_child.numpy(), [hand, support, support])
+
+    def test_collapse_prefers_articulated_joint_over_earlier_weld(self):
+        """Keep the articulated hinge in either creation order with a parallel loop weld."""
+        for weld_first in (True, False):
+            with self.subTest(weld_first=weld_first):
+                builder = ModelBuilder()
+                inertia = wp.mat33(np.eye(3))
+                hand, base, link = (
+                    builder.add_link(label=label, mass=1.0, inertia=inertia) for label in ("hand", "base", "link")
+                )
+                builder.add_articulation([builder.add_joint_free(hand, label="hand_free")])
+                builder.add_joint_ball(hand, link, enabled=False, label="grip")
+                with self.assertWarnsRegex(UserWarning, "undefined semantics"):
+                    if weld_first:
+                        builder.add_joint_fixed(base, link, label="weld")
+                    free = builder.add_joint_free(base, label="free")
+                    hinge = builder.add_joint_revolute(base, link, label="hinge")
+                    if not weld_first:
+                        builder.add_joint_fixed(base, link, label="weld")
+                builder.add_articulation([free, hinge])
+
+                with self.assertWarnsRegex(newton.NewtonWarning, r"FIXED loop-closing joints \('weld'\)"):
+                    builder.collapse_fixed_joints()
+                model = builder.finalize(device="cpu")
+
+                self.assertEqual(model.body_label, ["hand", "base", "link"])
+                self.assertEqual(model.joint_label, ["hand_free", "grip", "free", "hinge"])
+                np.testing.assert_array_equal(model.joint_parent.numpy(), [-1, hand, -1, base])
+                np.testing.assert_array_equal(model.joint_child.numpy(), [hand, link, base, link])
+                self.assertFalse(model.joint_enabled.numpy()[1])
+
     def test_collapse_preserves_standalone_world_joint(self):
         """Enter the hinge chain through its standalone free joint before either closing weld."""
         for weld_to_world, keep in ((False, False), (True, False), (True, True)):
