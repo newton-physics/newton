@@ -2653,7 +2653,8 @@ add_example_test(
     TestControllersExamples,
     name="controllers.example_controller_admittance_surface_following",
     devices=cuda_test_devices,
-    test_options={"num-frames": 800},
+    # One pass over both bumps takes about 560 frames.
+    test_options={"requires": ("git", "trimesh", "collada", *MUJOCO_MODULES), "num-frames": 600},
     use_viewer=True,
 )
 add_example_test(
