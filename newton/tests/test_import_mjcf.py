@@ -7915,6 +7915,31 @@ class TestImportMjcfActuatorsFrames(unittest.TestCase):
         ]
         np.testing.assert_allclose(np.array(points[0]), np.array(points[1]), atol=1e-6)
 
+    def test_far_import_keeps_separate_connect_sites_separate(self):
+        """Treat separated connect sites as separate however far from the origin the model is placed."""
+        mjcf = """<?xml version="1.0" ?>
+<mujoco>
+    <worldbody>
+        <site name="target" pos="0.25 0 0"/>
+        <body name="hand">
+            <freejoint/>
+            <geom type="sphere" size="0.05"/>
+            <site name="grip"/>
+        </body>
+    </worldbody>
+    <equality><connect site1="grip" site2="target"/></equality>
+</mujoco>
+"""
+        for distance in (0.0, 1.0e6):
+            with self.subTest(distance=distance):
+                builder = newton.ModelBuilder()
+                xform = wp.transform(wp.vec3(distance, 0.0, 0.0), wp.quat_identity())
+                builder.add_mjcf(mjcf, xform=xform, convert_mjc_equality_constraints=False)
+                self.assertEqual(
+                    builder.custom_attributes["mujoco:equality_constraint_type"].values,
+                    [int(SolverMuJoCo.EqType.WELD)],
+                )
+
     @requires(*MUJOCO_MODULES)
     def test_converted_weld_torquescale_selects_the_loop_joint(self):
         """Convert a weld to a BALL loop joint on its anchor for torquescale 0 and to FIXED otherwise, logging unless 1."""

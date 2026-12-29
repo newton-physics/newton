@@ -3872,8 +3872,10 @@ def parse_mjcf(
                 np.array(wp.transform_get_translation(builder.body_q[body] * site if body >= 0 else site))
                 for body, site in ((body1, site1_xform), (body2, site2_xform))
             ]
-            # Allow for single-precision body poses, whose error grows with the distance from the origin.
-            return bool(np.linalg.norm(points[0] - points[1]) <= 1e-6 * (1.0 + np.abs(points).max()))
+            # The tolerance [m] covers rounding of single-precision poses near the origin. Far from it, sites that
+            # meet can look separate, which is safe: the WELD row holds them together too. A tolerance that grew with
+            # the distance would instead let a CONNECT row preserve a real gap.
+            return bool(np.linalg.norm(points[0] - points[1]) <= 1e-5)
 
         def add_converted_loop_joint(
             eq_type: EqType,
