@@ -156,8 +156,10 @@ def _sweep_reference_kernel(
 @wp.kernel
 def _measure_wrench_kernel(
     contact_force_on_tool: wp.array[wp.vec3],  # (robot_count,) environment on tool, world frame
+    substep: int,
     # outputs
     measured_wrench_world: wp.array[wp.spatial_vector],  # (robot_count,) tool on environment
+    press_force: wp.array2d[wp.float32],  # (robot_count, sim_substeps) at each substep of the frame [N]
 ):
     # ControllerAdmittance, like ControllerOperationalSpace, takes the
     # wrench the tool exerts on its environment: the sensor's reaction
@@ -166,6 +168,7 @@ def _measure_wrench_kernel(
     # through it, so the moment about it is left at zero.
     robot = wp.tid()
     measured_wrench_world[robot] = wp.spatial_vector(-contact_force_on_tool[robot], wp.vec3(0.0))
+    press_force[robot, substep] = contact_force_on_tool[robot][2]
 
 
 @wp.kernel
@@ -321,9 +324,11 @@ class Example:
         self._frame_time_buf = wp.zeros(1, dtype=wp.float32)
         self._free_damping_buf = wp.array([self.free_damping], dtype=wp.float32)
         self._contact_damping_buf = wp.array([self.contact_damping], dtype=wp.float32)
+        self._press_force_buf = wp.zeros((1, self.sim_substeps), dtype=wp.float32)
         self.measured_press_force = 0.0
-        # (time, measured press force, reference press force, tool x, tool z) per frame.
-        self._log = []
+        # Per frame, filled by test_post_step(): (time, reference press force,
+        # tool x, tool z, then the measured press force at each substep).
+        self._test_log = []
 
         self._line_starts = wp.zeros(2, dtype=wp.vec3)
         self._line_ends = wp.zeros(2, dtype=wp.vec3)
@@ -379,8 +384,8 @@ class Example:
             wp.launch(
                 _measure_wrench_kernel,
                 dim=1,
-                inputs=[self.force_sensor.total_force],
-                outputs=[self._admittance_input.measured_wrench_world],
+                inputs=[self.force_sensor.total_force, substep],
+                outputs=[self._admittance_input.measured_wrench_world, self._press_force_buf],
             )
             wp.launch(
                 _schedule_press_damping_kernel,
@@ -428,10 +433,7 @@ class Example:
             self._gpu_step()
 
         self.sim_time += self.frame_dt
-        self.measured_press_force = float(-self._admittance_input.measured_wrench_world.numpy()[0, 2])
-        tool_pose = wp.transform(*self.state_0.body_q.numpy()[self._tool_body].tolist()) * self._tool_site_transform
-        tool_x, _, tool_z = wp.transform_get_translation(tool_pose)
-        self._log.append((self.sim_time, self.measured_press_force, self.press_force, tool_x, tool_z))
+        self.measured_press_force = float(self._press_force_buf.numpy()[0, -1])
 
     def gui(self, ui):
         _, self.press_force = ui.slider_float("press force [N]", self.press_force, 0.0, PRESS_FORCE_MAX)
@@ -454,22 +456,30 @@ class Example:
         self.viewer.log_lines("/admittance_displacement", self._line_starts, self._line_ends, (1.0, 0.6, 0.0))
         self.viewer.end_frame()
 
+    def test_post_step(self):
+        """Log the press force at every physics step of the frame, and the tool's position after it."""
+        tool_pose = wp.transform(*self.state_0.body_q.numpy()[self._tool_body].tolist()) * self._tool_site_transform
+        tool_x, _, tool_z = wp.transform_get_translation(tool_pose)
+        self._test_log.append((self.sim_time, self.press_force, tool_x, tool_z, *self._press_force_buf.numpy()[0]))
+
     def test_final(self):
         """Verify the tool touched down softly, then held the press force over the table and both bumps."""
         joint_q = self.state_0.joint_q.numpy()
         assert np.all(np.isfinite(joint_q)), f"joint_q has NaN/Inf: {joint_q}"
 
-        # The logged force is unfiltered, so a tool that hops across the
-        # surface fails these checks even if its mean force is right.
-        log = np.array(self._log)
-        peak_force = np.max(log[:, 1])
+        # The logged force is unfiltered and covers every physics step, so a
+        # tool that hops across the surface fails these checks even if its
+        # mean force is right.
+        log = np.array(self._test_log)
+        peak_force = np.max(log[:, 4:])
         assert peak_force < 3.0 * self.press_force, f"press force peaked at {peak_force:.1f} N"
 
         # Skip the approach; check the sweep that follows.
         log = log[log[:, 0] > 2.5]
         assert log.shape[0] > 0, "the example must run for more than 2.5 s of simulated time to be tested"
-        _, force, reference_force, tool_x, tool_z = log.T
-        rms_force_error = np.sqrt(np.mean((force - reference_force) ** 2))
+        reference_force, tool_x, tool_z = log[:, 1:4].T
+        force = log[:, 4:]
+        rms_force_error = np.sqrt(np.mean((force - reference_force[:, None]) ** 2))
         assert rms_force_error < 2.5, f"RMS press force error is {rms_force_error:.2f} N"
         in_contact = np.mean(force > 0.0)
         assert in_contact > 0.99, f"the tool was in contact for only {100.0 * in_contact:.1f}% of the sweep"
