@@ -1,0 +1,1 @@
+Fix damped body-particle contacts in `SolverVBD` that could eject fast particles or let them sink. Normal damping now acts only on penetration gained after touching. This also affects cloth-shape contacts in the default `SolverStyle3D.Dynamics.DEFORMABLE` mode. The affine-body contact law is unchanged.

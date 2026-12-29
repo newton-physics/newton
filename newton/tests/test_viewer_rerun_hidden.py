@@ -1,15 +1,19 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
 import inspect
+import os
+import tempfile
 import unittest
 import warnings
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import numpy as np
 import warp as wp
 
 import newton
+from newton.tests.unittest_utils import requires
 
 # ruff: noqa: PLC0415
 
@@ -348,12 +352,14 @@ class TestViewerRerunHidden(unittest.TestCase):
         self.mock_rr.Clear.assert_called_once_with(recursive=False)
         self.mock_rr.log.assert_called_once_with("/layers/solverA/my_instance", self.mock_rr.Clear.return_value)
 
-    def test_remove_layer_clears_rerun_layer_subtree(self):
-        """Removing a layer should clear its entity subtree from the Rerun stream."""
+    def test_remove_layer_clears_rerun_layer_entities(self):
+        """Removing a layer should clear each of its entities from the Rerun stream."""
         viewer = self._create_viewer()
         viewer.activate("solverA")
         viewer._meshes["/layers/solverA/my_mesh"] = Mock()
         viewer._instances["/layers/solverA/my_instance"] = Mock()
+        with patch("newton._src.viewer.viewer_rerun.rr", self.mock_rr):
+            viewer.log_points("my_points", np.zeros((2, 3), dtype=np.float32))
         viewer.activate("solverB")
         viewer._meshes["/layers/solverB/my_mesh"] = Mock()
 
@@ -363,11 +369,116 @@ class TestViewerRerunHidden(unittest.TestCase):
 
             viewer.remove_layer("solverA")
 
-        self.mock_rr.Clear.assert_called_once_with(recursive=True)
-        self.mock_rr.log.assert_called_once_with("/layers/solverA", self.mock_rr.Clear.return_value)
+        self.assertEqual(self.mock_rr.Clear.call_args_list, [call(recursive=False)] * 3)
+        self.assertEqual(
+            [log_call.args[0] for log_call in self.mock_rr.log.call_args_list],
+            ["/layers/solverA/my_instance", "/layers/solverA/my_mesh", "/layers/solverA/my_points"],
+        )
         self.assertNotIn("/layers/solverA/my_mesh", viewer._meshes)
         self.assertNotIn("/layers/solverA/my_instance", viewer._instances)
         self.assertIn("/layers/solverB/my_mesh", viewer._meshes)
+
+    @staticmethod
+    def _is_visible(chunks, entity_path: str, component: str, time: float) -> bool:
+        """Return whether a latest-at query at ``time`` [s] finds ``component`` data that no clear hides.
+
+        Read the raw chunks, because the dataframe queries of Rerun need
+        ``datafusion``, which Newton does not install.
+        """
+        events = []  # (time [ns], row ID, is data instead of a clear)
+        for chunk in chunks:
+            if chunk.entity_path != entity_path or "time" not in chunk.timeline_names:
+                continue
+            batch = chunk.to_record_batch()
+            times = batch["time"].cast("int64").to_pylist()
+            row_ids = batch["rerun.controls.RowId"].to_pylist()
+            for column, is_data in ((component, True), ("Clear:is_recursive", False)):
+                if column in batch.schema.names:
+                    is_logged = batch[column].is_valid().to_pylist()
+                    events += [
+                        (event_time, row_id, is_data)
+                        for event_time, row_id, logged in zip(times, row_ids, is_logged, strict=True)
+                        if logged and event_time <= time * 1e9
+                    ]
+        return max(events, default=(0, b"", False))[2]
+
+    @requires("rerun.chunk")
+    def test_remove_layer_clears_entities_dropped_from_caches(self):
+        """Clear entities that were hidden or cleared at a later time when removing their layer.
+
+        Record with the real Rerun SDK. Hiding and ``clear_model()`` log their
+        clears at time 2 and drop the entities from the viewer's caches, so
+        only the clears that the layer removals log at time 1 hide the entities
+        from a query at time 1.5. A layer removed at time 2 stays visible at
+        time 1.5, even after the default layer is cleared at time 1. Points that
+        solverC logs into solverD's namespace belong to solverD: removing solverC
+        at time 2 leaves them, and removing solverD at time 3 clears them.
+        """
+        import rerun as rr
+
+        from newton._src.viewer.viewer_rerun import ViewerRerun
+
+        points = wp.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=wp.vec3, device="cpu")
+        indices = wp.array([0, 1, 2], dtype=wp.int32, device="cpu")
+        normals = wp.array([[0, 0, 1]] * 3, dtype=wp.vec3, device="cpu")
+        xforms = wp.array([wp.transform_identity()], dtype=wp.transform, device="cpu")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            rrd_path = os.path.join(tmp_dir, "recording.rrd")
+            # In a notebook, the viewer starts no server and spawns no viewer process.
+            with patch("newton._src.viewer.viewer_rerun.is_jupyter_notebook", return_value=True):
+                viewer = ViewerRerun(record_to_rrd=rrd_path, keep_historical_data=True)
+            with contextlib.closing(viewer):
+                viewer.begin_frame(0.0)
+                viewer.activate("solverA")
+                viewer.log_mesh("my_mesh", points, indices, normals=normals, hidden=True)
+                viewer.log_instances("my_instance", "my_mesh", xforms, scales=None, colors=None, materials=None)
+                viewer.activate("solverB")
+                viewer.log_points("my_points", points)
+                viewer.activate("solverC")
+                viewer.log_points("my_points", points)
+                viewer.activate("solverD")
+                viewer.activate("solverC")
+                viewer.log_points("/layers/solverD/my_points", points)
+
+                viewer.begin_frame(2.0)
+                viewer.activate("solverA")
+                viewer.log_instances(
+                    "my_instance", "my_mesh", xforms, scales=None, colors=None, materials=None, hidden=True
+                )
+                viewer.activate("solverB")
+                viewer.clear_model()
+                viewer.remove_layer("solverC")
+
+                viewer.begin_frame(1.0)
+                viewer.remove_layer("solverA")
+                viewer.remove_layer("solverB")
+                # The default layer must not clear the entities of the removed layer solverC.
+                viewer.clear_model()
+
+                viewer.begin_frame(3.0)
+                viewer.remove_layer("solverD")
+
+            chunks = rr.chunk.RrdReader(rrd_path).stream().to_chunks()
+            is_visible = {
+                entity_path: [self._is_visible(chunks, entity_path, component, time) for time in times]
+                for entity_path, component, times in (
+                    ("/layers/solverA/my_instance", "Mesh3D:vertex_positions", (0.5, 1.5)),
+                    ("/layers/solverB/my_points", "Points3D:positions", (0.5, 1.5)),
+                    ("/layers/solverC/my_points", "Points3D:positions", (0.5, 1.5)),
+                    ("/layers/solverD/my_points", "Points3D:positions", (2.5, 3.5)),
+                )
+            }
+
+        self.assertEqual(
+            is_visible,
+            {
+                "/layers/solverA/my_instance": [True, False],
+                "/layers/solverB/my_points": [True, False],
+                "/layers/solverC/my_points": [True, True],
+                "/layers/solverD/my_points": [True, False],
+            },
+        )
 
     def test_log_instances_hidden_noop_when_not_created(self):
         """log_instances(hidden=True) for a never-visible entity should not crash or log."""

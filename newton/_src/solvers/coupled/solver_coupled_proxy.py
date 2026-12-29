@@ -14,7 +14,7 @@ import numpy as np
 import warp as wp
 
 from ...core.reset import reset_world_selected
-from ...sim import JointType, StateFlags
+from ...sim import JointType, ModelFlags, StateFlags
 from .interface import (
     CouplingEndpointKind,
 )
@@ -137,6 +137,11 @@ def _reset_proxy_values_masked_kernel(
             coupling_forces_previous[index] = zero
         if has_residual != 0:
             aitken_residual_previous[index] = zero
+
+
+@wp.kernel(enable_backward=False)
+def _set_unit_body_gravity_scale_kernel(body_indices: wp.array[int], body_gravity_scale: wp.array[wp.float32]):
+    body_gravity_scale[body_indices[wp.tid()]] = 1.0
 
 
 @wp.kernel(enable_backward=False)
@@ -1268,6 +1273,20 @@ class SolverCoupledProxy(SolverCoupled):
                 return True
         return False
 
+    def _mark_view_proxy_bodies(self, view: ModelView, body_indices: wp.array[int]) -> None:
+        """Mark proxy bodies and give them a gravity scale of 1 in the destination view.
+
+        Proxy coupling removes the gravity the destination reports for a proxy, whatever the owner's scale.
+        """
+        super()._mark_view_proxy_bodies(view, body_indices)
+        if body_indices.shape[0] > 0:
+            wp.launch(
+                _set_unit_body_gravity_scale_kernel,
+                dim=body_indices.shape[0],
+                inputs=[body_indices, view._cow_array("body_gravity_scale")],
+                device=self.model.device,
+            )
+
     def _refresh_body_inertial_view_overrides(self, entry) -> None:
         if not self._entry_has_body_proxy_overrides(entry.name):
             super()._refresh_body_inertial_view_overrides(entry)
@@ -1333,10 +1352,13 @@ class SolverCoupledProxy(SolverCoupled):
             self._apply_particle_mass_override(dst, proxy.proxy_ids_local, proxy_masses)
 
     def notify_model_changed(self, flags: int) -> None:
-        """Refresh proxy inertia after source solvers consume model updates."""
+        """Refresh proxy masses after source solvers consume model updates."""
         super().notify_model_changed(flags)
         if int(flags) & self._effective_mass_refresh_flags():
             self._apply_proxy_body_effective_masses()
+        if int(flags) & int(ModelFlags.PARTICLE_PROPERTIES):
+            # The refresh above copied parent masses over the proxy particle masses.
+            self._apply_proxy_particle_effective_masses()
 
     def _step_coupled(
         self,

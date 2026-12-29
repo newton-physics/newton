@@ -20,14 +20,14 @@ from newton._src.utils.heightfield import (
 from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
 
 
-def _create_heightfield_midphase(*, upstream_default):
-    """Exercise the upstream call contract or an unculled reference at the launch boundary."""
+def _create_heightfield_midphase(*, reject_cells):
+    """Exercise cell rejection or an unculled reference at the launch boundary."""
 
     @wp.kernel(enable_backward=False, module="unique")
     def midphase(
         shape_types: wp.array[int],
         shape_transform: wp.array[wp.transform],
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         shape_gap: wp.array[float],
         shape_data: wp.array[wp.vec4],
         shape_collision_radius: wp.array[float],
@@ -40,8 +40,11 @@ def _create_heightfield_midphase(*, upstream_default):
         shape_pairs_mesh: wp.array[wp.vec2i],
         shape_pairs_mesh_count: wp.array[int],
         total_num_threads: int,
+        deferred_pairs: wp.array[int],
+        deferred_pairs_count: wp.array[int],
         triangle_pairs: wp.array[wp.vec3i],
         triangle_pairs_count: wp.array[int],
+        triangle_pair_indices: wp.array[int],
     ):
         tid, lane = wp.tid()
         if lane != 0:
@@ -49,7 +52,7 @@ def _create_heightfield_midphase(*, upstream_default):
         for i in range(tid, shape_pairs_mesh_count[0], total_num_threads):
             pair = shape_pairs_mesh[i]
             hfd = heightfield_data[shape_heightfield_index[pair[0]]]
-            if wp.static(upstream_default):
+            if wp.static(reject_cells):
                 heightfield_vs_convex_midphase(
                     pair[0],
                     pair[1],
@@ -62,6 +65,9 @@ def _create_heightfield_midphase(*, upstream_default):
                     shape_gap,
                     triangle_pairs,
                     triangle_pairs_count,
+                    True,
+                    i,
+                    triangle_pair_indices,
                 )
             else:
                 heightfield_vs_convex_midphase(
@@ -77,13 +83,15 @@ def _create_heightfield_midphase(*, upstream_default):
                     triangle_pairs,
                     triangle_pairs_count,
                     False,
+                    i,
+                    triangle_pair_indices,
                 )
 
     return midphase
 
 
-_unculled_heightfield_midphase = _create_heightfield_midphase(upstream_default=False)
-_default_heightfield_midphase = _create_heightfield_midphase(upstream_default=True)
+_unculled_heightfield_midphase = _create_heightfield_midphase(reject_cells=False)
+_default_heightfield_midphase = _create_heightfield_midphase(reject_cells=True)
 
 
 @wp.kernel
@@ -222,8 +230,8 @@ def test_remove_separated_triangle_work(test, device):
     test.assertEqual(len(b[0]), 0)
 
 
-def test_upstream_default_call_contract(test, device):
-    """Compile the upstream eleven-argument call and retain default cell rejection."""
+def test_cell_rejection_with_pair_indices(test, device):
+    """Reject cells while retaining the source shape-pair output in the call contract."""
     model = _model(device=device)
     reference, _ = _collide(model, legacy=True)
     default, geometry = _collide(model, midphase=_default_heightfield_midphase)
@@ -643,7 +651,7 @@ devices = get_test_devices()
 for _test in (
     test_capability_selection,
     test_remove_separated_triangle_work,
-    test_upstream_default_call_contract,
+    test_cell_rejection_with_pair_indices,
     test_packed_and_tiled_rejection,
     test_mixed_mesh_route,
     test_explicit_mesh_pair_route,

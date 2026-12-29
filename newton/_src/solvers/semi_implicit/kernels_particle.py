@@ -214,8 +214,9 @@ def eval_bending(
     n2_length = wp.length(n2)
     e_length = wp.length(e)
 
-    # Check for degenerate cases
-    if n1_length < eps or n2_length < eps or e_length < eps:
+    # Compare triangle heights to the shared edge, independently of mesh scale.
+    area_eps = eps * e_length * e_length
+    if n1_length < area_eps or n2_length < area_eps or e_length < eps:
         return
 
     n1_hat = n1 / n1_length
@@ -226,10 +227,13 @@ def eval_bending(
     sin_theta = wp.dot(wp.cross(n1_hat, n2_hat), e_hat)
     theta = wp.atan2(sin_theta, cos_theta)
 
-    d1 = -n1_hat * e_length
-    d2 = -n2_hat * e_length
-    d3 = -n1_hat * wp.dot(x1 - x4, e_hat) - n2_hat * wp.dot(x2 - x4, e_hat)
-    d4 = -n1_hat * wp.dot(x3 - x1, e_hat) - n2_hat * wp.dot(x3 - x2, e_hat)
+    # Angle derivatives use inverse-area normals.
+    n1_grad = n1_hat / n1_length
+    n2_grad = n2_hat / n2_length
+    d1 = -n1_grad * e_length
+    d2 = -n2_grad * e_length
+    d3 = -n1_grad * wp.dot(x1 - x4, e_hat) - n2_grad * wp.dot(x2 - x4, e_hat)
+    d4 = -n1_grad * wp.dot(x3 - x1, e_hat) - n2_grad * wp.dot(x3 - x2, e_hat)
 
     # elastic
     f_elastic = ke * (theta - rest_angle)
@@ -293,11 +297,9 @@ def eval_tetrahedra(
     inv_rest_volume = wp.determinant(Dm) * 6.0
     rest_volume = 1.0 / inv_rest_volume
 
-    alpha = 1.0 + k_mu / k_lambda - k_mu / (4.0 * k_lambda)
-
-    # scale stiffness coefficients to account for area
-    k_mu = k_mu * rest_volume
-    k_lambda = k_lambda * rest_volume
+    # Map the Lamé parameters to the coefficients of Smith et al. (2018), Eq. 14.
+    mu_nh = (4.0 / 3.0) * k_mu * rest_volume
+    lambda_nh = (k_lambda + (5.0 / 6.0) * k_mu) * rest_volume
     k_damp = k_damp * rest_volume
 
     # F = Xs*Xm^-1
@@ -314,90 +316,12 @@ def eval_tetrahedra(
     Ic = wp.dot(col1, col1) + wp.dot(col2, col2) + wp.dot(col3, col3)
 
     # deviatoric part
-    P = F * k_mu * (1.0 - 1.0 / (Ic + 1.0)) + dFdt * k_damp
+    P = F * mu_nh * (1.0 - 1.0 / (Ic + 1.0)) + dFdt * k_damp
     H = P * wp.transpose(Dm)
 
     f1 = wp.vec3(H[0, 0], H[1, 0], H[2, 0])
     f2 = wp.vec3(H[0, 1], H[1, 1], H[2, 1])
     f3 = wp.vec3(H[0, 2], H[1, 2], H[2, 2])
-
-    # -----------------------------
-    # C_sqrt
-
-    # alpha = 1.0
-
-    # r_s = wp.sqrt(wp.abs(dot(col1, col1) + dot(col2, col2) + dot(col3, col3) - 3.0))
-
-    # f1 = wp.vec3()
-    # f2 = wp.vec3()
-    # f3 = wp.vec3()
-
-    # if (r_s > 0.0):
-    #     r_s_inv = 1.0/r_s
-
-    #     C = r_s
-    #     dCdx = F*wp.transpose(Dm)*r_s_inv*wp.sign(r_s)
-
-    #     grad1 = vec3(dCdx[0,0], dCdx[1,0], dCdx[2,0])
-    #     grad2 = vec3(dCdx[0,1], dCdx[1,1], dCdx[2,1])
-    #     grad3 = vec3(dCdx[0,2], dCdx[1,2], dCdx[2,2])
-
-    #     f1 = grad1*C*k_mu
-    #     f2 = grad2*C*k_mu
-    #     f3 = grad3*C*k_mu
-
-    # -----------------------------
-    # C_spherical
-
-    # alpha = 1.0
-
-    # r_s = wp.sqrt(dot(col1, col1) + dot(col2, col2) + dot(col3, col3))
-    # r_s_inv = 1.0/r_s
-
-    # C = r_s - wp.sqrt(3.0)
-    # dCdx = F*wp.transpose(Dm)*r_s_inv
-
-    # grad1 = vec3(dCdx[0,0], dCdx[1,0], dCdx[2,0])
-    # grad2 = vec3(dCdx[0,1], dCdx[1,1], dCdx[2,1])
-    # grad3 = vec3(dCdx[0,2], dCdx[1,2], dCdx[2,2])
-
-    # f1 = grad1*C*k_mu
-    # f2 = grad2*C*k_mu
-    # f3 = grad3*C*k_mu
-
-    # ----------------------------
-    # C_D
-
-    # alpha = 1.0
-
-    # r_s = wp.sqrt(dot(col1, col1) + dot(col2, col2) + dot(col3, col3))
-
-    # C = r_s*r_s - 3.0
-    # dCdx = F*wp.transpose(Dm)*2.0
-
-    # grad1 = vec3(dCdx[0,0], dCdx[1,0], dCdx[2,0])
-    # grad2 = vec3(dCdx[0,1], dCdx[1,1], dCdx[2,1])
-    # grad3 = vec3(dCdx[0,2], dCdx[1,2], dCdx[2,2])
-
-    # f1 = grad1*C*k_mu
-    # f2 = grad2*C*k_mu
-    # f3 = grad3*C*k_mu
-
-    # ----------------------------
-    # Hookean
-
-    # alpha = 1.0
-
-    # I = wp.matrix_from_cols(wp.vec3(1.0, 0.0, 0.0),
-    #                         wp.vec3(0.0, 1.0, 0.0),
-    #                         wp.vec3(0.0, 0.0, 1.0))
-
-    # P = (F + wp.transpose(F) + I*(0.0-2.0))*k_mu
-    # H = P * wp.transpose(Dm)
-
-    # f1 = wp.vec3(H[0, 0], H[1, 0], H[2, 0])
-    # f2 = wp.vec3(H[0, 1], H[1, 1], H[2, 1])
-    # f3 = wp.vec3(H[0, 2], H[1, 2], H[2, 2])
 
     # hydrostatic part
     J = wp.determinant(F)
@@ -408,7 +332,8 @@ def eval_tetrahedra(
     dJdx2 = wp.cross(x30, x10) * s
     dJdx3 = wp.cross(x10, x20) * s
 
-    f_volume = (J - alpha + act) * k_lambda
+    # Expand lambda_nh * (J - alpha + act) to avoid division at zero stiffness.
+    f_volume = (J - 1.0 + act) * lambda_nh - 0.75 * mu_nh
     f_damp = (wp.dot(dJdx1, v1) + wp.dot(dJdx2, v2) + wp.dot(dJdx3, v3)) * k_damp
 
     f_total = f_volume + f_damp

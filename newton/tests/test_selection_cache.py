@@ -9,7 +9,7 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton.actuators import Actuator, DrivePD
+from newton.actuators import Actuator, ActuatorControlPD
 from newton.selection import ArticulationView
 from newton.tests.unittest_utils import add_function_test, assert_np_equal, get_test_devices
 
@@ -49,12 +49,12 @@ class TestSelectionCacheLifetime(unittest.TestCase):
             with self.subTest(layout=layout):
                 live_model, live_view = self.make_view(layout, device=device)
                 live_actuator = self.make_actuator(live_model, 17.0)
-                live_buffer = live_view.get_actuator_parameter(live_actuator, live_actuator.drive, "kp")
+                live_buffer = live_view.get_actuator_parameter(live_actuator, live_actuator.control, "kp")
                 live_values = live_buffer.numpy().copy()
 
                 model, view = self.make_view(layout, device=device)
                 actuator = self.make_actuator(model, 3.0)
-                values = view.get_actuator_parameter(actuator, actuator.drive, "kp").numpy()
+                values = view.get_actuator_parameter(actuator, actuator.control, "kp").numpy()
                 assert_np_equal(values, np.full(values.shape, 3.0))
                 refs = {
                     name: weakref.ref(obj) for name, obj in (("view", view), ("model", model), ("actuator", actuator))
@@ -64,7 +64,7 @@ class TestSelectionCacheLifetime(unittest.TestCase):
 
                 assert_np_equal(live_buffer.numpy(), live_values)
                 assert_np_equal(
-                    live_view.get_actuator_parameter(live_actuator, live_actuator.drive, "kp").numpy(), live_values
+                    live_view.get_actuator_parameter(live_actuator, live_actuator.control, "kp").numpy(), live_values
                 )
                 for name, ref in refs.items():
                     with self.subTest(source=name):
@@ -133,7 +133,7 @@ class TestSelectionCacheLifetime(unittest.TestCase):
         actuator = self.make_actuator(model, 3.0)
         view.get_dof_positions(state)
         view.get_dof_forces(control)
-        view.get_actuator_parameter(actuator, actuator.drive, "kp")
+        view.get_actuator_parameter(actuator, actuator.control, "kp")
         refs = {
             name: weakref.ref(obj) for name, obj in (("state", state), ("control", control), ("actuator", actuator))
         }
@@ -299,7 +299,9 @@ class TestSelectionCacheLifetime(unittest.TestCase):
         count = model.joint_dof_count
         return Actuator(
             indices=wp.array(np.arange(count), dtype=wp.uint32, device=model.device),
-            drive=DrivePD(kp=wp.full(count, value, device=model.device), kd=wp.zeros(count, device=model.device)),
+            control=ActuatorControlPD(
+                kp=wp.full(count, value, device=model.device), kd=wp.zeros(count, device=model.device)
+            ),
         )
 
 

@@ -37,8 +37,6 @@ True (i.e. per ``simulate()`` step). No PNGs are produced while paused or
 when the render loop runs faster than the simulation.
 """
 
-from __future__ import annotations
-
 import argparse
 import glob
 import logging

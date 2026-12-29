@@ -3,8 +3,6 @@
 
 """Unit tests for the `kamino.kinematics.resets` module"""
 
-from __future__ import annotations
-
 import logging
 import unittest
 

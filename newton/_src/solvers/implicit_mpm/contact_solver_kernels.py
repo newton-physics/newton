@@ -5,7 +5,8 @@ import warp as wp
 import warp.fem as fem
 import warp.sparse as sp
 
-wp.set_module_options({"enable_backward": False})
+# Contact iterations read their own updates, so Warp must not defer the writes.
+wp.set_module_options({"enable_backward": False, "deterministic": wp.DeterministicMode.NOT_GUARANTEED})
 
 
 @wp.struct
@@ -147,6 +148,12 @@ def apply_nodal_impulse_warmstart(
     """
     i = wp.tid()
 
+    # Empty nodes cannot exchange momentum with a collider, even with a cached impulse.
+    if inv_mass[i] == 0.0:
+        collider_impulse[i] = wp.vec3(0.0)
+        delta_impulse[i] = wp.vec3(0.0)
+        return
+
     impulse = filter_collider_impulse_warmstart(
         collider_friction[i], collider_normals[i], collider_adhesion[i], collider_impulse[i]
     )
@@ -185,7 +192,7 @@ def solve_nodal_friction(
     """
     i = wp.tid()
 
-    if environment_stopped(gate, i):
+    if environment_stopped(gate, i) or inv_mass[i] == 0.0:
         delta_impulse[i] = wp.vec3(0.0)
         return
 

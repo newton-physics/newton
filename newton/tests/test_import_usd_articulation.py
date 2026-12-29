@@ -12,9 +12,11 @@ import warp as wp
 import newton
 import newton.examples
 from newton import JointType
+from newton._src.solvers.mujoco.equality import _add_equality_constraint
+from newton._src.usd.utils import get_transform
 from newton._src.utils.import_usd import _is_uniform_scale
 from newton.tests._usd_import_test_utils import _expect_jointless_articulation_warning
-from newton.tests.unittest_utils import assert_np_equal, requires
+from newton.tests.unittest_utils import MUJOCO_MODULES, assert_np_equal, requires
 
 
 class TestImportUsdArticulation(unittest.TestCase):
@@ -67,12 +69,13 @@ def Xform "Root" (
         self.assertEqual(len(collision_shapes), 13)
 
     @requires("pxr.Usd")
-    def test_mirrored_body_transform_warns(self):
-        """Warn when a rigid body has a negative-determinant (mirrored) transform.
+    def test_mirrored_body_transform_imports_without_warning(self):
+        """Import a rigid body with a negative-determinant (mirrored) transform silently.
 
-        Improper transforms have no unique rotation decomposition, so the
-        incoming-xform rebase can inject a spurious constant rotation into
-        body and joint frames (common with mirror-scaled CAD exports).
+        The body frame takes the ``Gf.Transform`` rotation and the reflection is
+        carried by a negative shape scale, which collision (winding swap), mass
+        properties and the viewer already support (see ``test_negative_scaling``).
+        Joint frames stay consistent; see ``test_mirrored_body_joint_frames_consistent``.
         """
         from pxr import Gf, Usd, UsdGeom, UsdPhysics
 
@@ -94,8 +97,135 @@ def Xform "Root" (
         joint.CreateAxisAttr().Set("Z")
 
         builder = newton.ModelBuilder()
-        with self.assertWarnsRegex(UserWarning, "mirrored"):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
             builder.add_usd(stage, load_visual_shapes=False)
+        self.assertEqual([str(w.message) for w in caught if "mirrored" in str(w.message)], [])
+
+    @requires("pxr.Usd")
+    def test_mirrored_body_joint_frames_consistent(self):
+        """Keep joint frames on a mirrored body consistent with the imported body poses.
+
+        The UsdPhysics parser absorbs the reflection of a negative-determinant transform
+        into a negative uniform scale. ``usd.get_transform()`` must pick the same rotation,
+        otherwise the importer rebases joint frames by the difference and a child link is
+        rotated away from its authored pose by forward kinematics (issue #3653).
+        """
+        from pxr import Gf, Usd, UsdGeom, UsdPhysics
+
+        for scale in ((-1.0, -1.0, -1.0), (-1.0, 1.0, 1.0), (1.0, -2.0, 0.5)):
+            with self.subTest(scale=scale):
+                stage = Usd.Stage.CreateInMemory()
+                UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+                UsdPhysics.Scene.Define(stage, "/physicsScene")
+
+                base = UsdGeom.Xform.Define(stage, "/World/Base")
+                base.AddTranslateOp().Set(Gf.Vec3d(0.5, 0.0, 1.0))
+                base.AddRotateXYZOp().Set(Gf.Vec3f(30.0, 20.0, 10.0))
+                base.AddScaleOp().Set(Gf.Vec3f(*scale))
+                UsdPhysics.ArticulationRootAPI.Apply(base.GetPrim())
+                link = UsdGeom.Xform.Define(stage, "/World/Base/Link")
+                link.AddTranslateOp().Set(Gf.Vec3d(0.0, 0.0, 1.0))
+                for prim in (base.GetPrim(), link.GetPrim()):
+                    UsdPhysics.RigidBodyAPI.Apply(prim)
+                    mass = UsdPhysics.MassAPI.Apply(prim)
+                    mass.GetMassAttr().Set(1.0)
+                    mass.GetDiagonalInertiaAttr().Set(Gf.Vec3f(1.0, 1.0, 1.0))
+
+                root = UsdPhysics.FixedJoint.Define(stage, "/World/Root")
+                root.CreateBody1Rel().SetTargets([base.GetPath()])
+                hinge = UsdPhysics.RevoluteJoint.Define(stage, "/World/Hinge")
+                hinge.CreateBody0Rel().SetTargets([base.GetPath()])
+                hinge.CreateBody1Rel().SetTargets([link.GetPath()])
+                hinge.CreateAxisAttr().Set("Z")
+                hinge.CreateLocalPos0Attr().Set(Gf.Vec3f(0.0, 0.0, 1.0))
+                hinge.CreateLocalPos1Attr().Set(Gf.Vec3f(0.0, 0.0, 0.0))
+
+                builder = newton.ModelBuilder()
+                builder.add_usd(stage, load_visual_shapes=False)
+
+                base_id = builder.body_label.index("/World/Base")
+                link_id = builder.body_label.index("/World/Base/Link")
+                base_matrix = UsdGeom.XformCache().GetLocalToWorldTransform(base.GetPrim())
+                base_rot = Gf.Transform(base_matrix).GetRotation().GetQuat()
+                expected_rot = np.array([*base_rot.GetImaginary(), base_rot.GetReal()])
+                actual_rot = np.array(builder.body_q[base_id][3:])
+                self.assertAlmostEqual(abs(float(np.dot(expected_rot, actual_rot))), 1.0, places=5)
+
+                model = builder.finalize(device="cpu")
+                state = model.state()
+                authored_link = state.body_q.numpy()[link_id].copy()
+                newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+                fk_link = state.body_q.numpy()[link_id]
+                np.testing.assert_allclose(fk_link[:3], authored_link[:3], atol=1e-5)
+                self.assertAlmostEqual(abs(float(np.dot(fk_link[3:], authored_link[3:]))), 1.0, places=5)
+
+    @requires("pxr.Usd")
+    def test_get_transform_matches_gf_for_inherited_nonuniform_scale(self):
+        """Match Gf.Transform when a rotated child inherits a nonuniform scale.
+
+        A child rotation under a nonuniform parent scale yields a sheared world
+        matrix. Negating a mirrored basis and using Warp's decompose does not
+        recover the UsdPhysics rotation; ``usd.get_transform()`` must follow
+        ``Gf.Transform`` so imported body poses stay consistent with joint descs.
+        """
+        from pxr import Gf, Usd, UsdGeom
+
+        for scale in ((-1.0, 2.0, 0.5), (1.0, 2.0, 0.5)):
+            with self.subTest(scale=scale):
+                stage = Usd.Stage.CreateInMemory()
+                UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+                parent = UsdGeom.Xform.Define(stage, "/World/Parent")
+                parent.AddScaleOp().Set(Gf.Vec3f(*scale))
+                child = UsdGeom.Xform.Define(stage, "/World/Parent/Child")
+                child.AddTranslateOp().Set(Gf.Vec3d(0.5, 0.0, 1.0))
+                child.AddRotateXYZOp().Set(Gf.Vec3f(30.0, 20.0, 10.0))
+
+                cache = UsdGeom.XformCache()
+                world = cache.GetLocalToWorldTransform(child.GetPrim())
+                expected = Gf.Transform(world)
+                expected_rot = expected.GetRotation().GetQuat()
+                expected_q = np.array([*expected_rot.GetImaginary(), expected_rot.GetReal()])
+                expected_p = np.array(expected.GetTranslation(), dtype=np.float64)
+
+                actual = np.array(get_transform(child.GetPrim(), local=False, xform_cache=cache))
+                np.testing.assert_allclose(actual[:3], expected_p, atol=1e-6)
+                self.assertAlmostEqual(abs(float(np.dot(actual[3:], expected_q))), 1.0, places=6)
+
+    @requires("pxr.Usd")
+    def test_imported_body_matches_gf_under_inherited_nonuniform_scale(self):
+        """Import a rotated body under a nonuniform parent scale with Gf.Transform's rotation."""
+        from pxr import Gf, Usd, UsdGeom, UsdPhysics
+
+        for scale in ((-1.0, 2.0, 0.5), (1.0, 2.0, 0.5)):
+            with self.subTest(scale=scale):
+                stage = Usd.Stage.CreateInMemory()
+                UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+                UsdPhysics.Scene.Define(stage, "/physicsScene")
+
+                parent = UsdGeom.Xform.Define(stage, "/World/Parent")
+                parent.AddScaleOp().Set(Gf.Vec3f(*scale))
+                body = UsdGeom.Xform.Define(stage, "/World/Parent/Body")
+                body.AddTranslateOp().Set(Gf.Vec3d(0.5, 0.0, 1.0))
+                body.AddRotateXYZOp().Set(Gf.Vec3f(30.0, 20.0, 10.0))
+                UsdPhysics.ArticulationRootAPI.Apply(body.GetPrim())
+                UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+                mass = UsdPhysics.MassAPI.Apply(body.GetPrim())
+                mass.GetMassAttr().Set(1.0)
+                mass.GetDiagonalInertiaAttr().Set(Gf.Vec3f(1.0, 1.0, 1.0))
+
+                root = UsdPhysics.FixedJoint.Define(stage, "/World/Root")
+                root.CreateBody1Rel().SetTargets([body.GetPath()])
+
+                builder = newton.ModelBuilder()
+                builder.add_usd(stage, load_visual_shapes=False)
+
+                body_id = builder.body_label.index("/World/Parent/Body")
+                world = UsdGeom.XformCache().GetLocalToWorldTransform(body.GetPrim())
+                expected_rot = Gf.Transform(world).GetRotation().GetQuat()
+                expected_q = np.array([*expected_rot.GetImaginary(), expected_rot.GetReal()])
+                actual_q = np.array(builder.body_q[body_id][3:])
+                self.assertAlmostEqual(abs(float(np.dot(expected_q, actual_q))), 1.0, places=5)
 
     @requires("pxr.Usd")
     def test_import_body_newton_armature_ignored(self):
@@ -199,21 +329,85 @@ def Xform "Root" (
         return stage
 
     @requires("pxr.Usd")
-    def test_body_to_world_fixed_joint_without_articulation_root_stays_orphan(self):
-        """Keep a fixed joint to world rootless and finalize normally."""
+    def test_body_to_world_fixed_joint_without_articulation_root_is_wrapped(self):
+        """Wrap a rootless fixed joint to world in an articulation named after its body."""
         stage = self._make_rootless_fixed_stage(with_child_joint=False)
         builder = newton.ModelBuilder()
         builder.add_usd(stage, load_visual_shapes=False)
 
-        self.assertEqual(builder.articulation_count, 0)
+        self.assertEqual(builder.articulation_label, ["/World/Base"])
         self.assertEqual(builder.joint_count, 1)
         root_joint_idx = builder.joint_label.index("/World/RootJoint")
         self.assertEqual(builder.joint_parent[root_joint_idx], -1)
-        self.assertEqual(builder.joint_articulation[root_joint_idx], -1)
+        self.assertEqual(builder.joint_articulation[root_joint_idx], 0)
 
         model = builder.finalize()
-        self.assertEqual(model.articulation_count, 0)
-        self.assertEqual(model.joint_articulation.numpy()[root_joint_idx], -1)
+        self.assertEqual(model.articulation_count, 1)
+
+    @requires("pxr.Usd", *MUJOCO_MODULES)
+    def test_rootless_world_joint_body_state_follows_joint(self):
+        """Keep the body state of a rootless world joint in sync with its coordinates (issue #4544)."""
+        from pxr import Usd, UsdGeom, UsdPhysics
+
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        prim = UsdGeom.Cube.Define(stage, "/body").GetPrim()
+        UsdPhysics.RigidBodyAPI.Apply(prim)
+        UsdPhysics.CollisionAPI.Apply(prim)
+        UsdPhysics.MassAPI.Apply(prim).CreateMassAttr().Set(1.0)
+        joint = UsdPhysics.PrismaticJoint.Define(stage, "/joint")
+        joint.CreateAxisAttr().Set("Z")
+        joint.CreateBody1Rel().SetTargets(["/body"])
+
+        builder = newton.ModelBuilder()
+        builder.add_usd(stage)
+        model = builder.finalize()
+        self.assertEqual(model.articulation_count, 1)
+
+        solver = newton.solvers.SolverMuJoCo(model, disable_contacts=True)
+        state_0, state_1, control = model.state(), model.state(), model.control()
+        for _ in range(50):
+            solver.step(state_0, state_1, control, None, 0.005)
+            state_0, state_1 = state_1, state_0
+
+        joint_z = float(state_0.joint_q.numpy()[0])
+        self.assertLess(joint_z, -0.1)
+        self.assertAlmostEqual(float(state_0.body_q.numpy()[0][2]), joint_z, places=4)
+
+    @requires("pxr.Usd", *MUJOCO_MODULES)
+    def test_rootless_world_joint_connect_anchor(self):
+        """Compute CONNECT anchors on the body of a rootless world joint from its world-side frame."""
+        from pxr import Gf, Usd, UsdGeom, UsdPhysics
+
+        for joint_type in (UsdPhysics.FixedJoint, UsdPhysics.RevoluteJoint):
+            with self.subTest(joint_type=joint_type.__name__):
+                stage = Usd.Stage.CreateInMemory()
+                UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+                for path, x in (("/root", 1.0), ("/other", 2.0)):
+                    cube = UsdGeom.Cube.Define(stage, path)
+                    cube.AddTranslateOp().Set(Gf.Vec3d(x, 0.0, 0.0))
+                    UsdPhysics.RigidBodyAPI.Apply(cube.GetPrim())
+                    UsdPhysics.MassAPI.Apply(cube.GetPrim()).CreateMassAttr().Set(1.0)
+                joint = joint_type.Define(stage, "/joint")
+                joint.CreateBody1Rel().SetTargets(["/root"])
+                joint.CreateLocalPos0Attr().Set(Gf.Vec3f(1.0, 0.0, 0.0))
+
+                builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+                builder.add_usd(stage)
+                root, other = builder.body_label.index("/root"), builder.body_label.index("/other")
+                _add_equality_constraint(
+                    builder,
+                    constraint_type=newton.solvers.SolverMuJoCo.EqType.CONNECT,
+                    body1=root,
+                    body2=other,
+                    anchor=wp.vec3(0.5, 0.0, 0.0),
+                )
+                model = builder.finalize()
+                solver = newton.solvers.SolverMuJoCo(model, disable_contacts=True)
+
+                eq_data = solver.mjw_model.eq_data.numpy()[0, 0]
+                np.testing.assert_allclose(eq_data[3:6], [-0.5, 0.0, 0.0], atol=1.0e-5)
 
     @requires("pxr.Usd")
     def test_rootless_mechanism_root_and_child_joints_stay_orphan(self):
@@ -236,6 +430,29 @@ def Xform "Root" (
         model_joint_articulation = model.joint_articulation.numpy().tolist()
         self.assertEqual(model_joint_articulation[root_joint_idx], -1)
         self.assertEqual(model_joint_articulation[child_joint_idx], -1)
+
+    @requires("pxr.Usd")
+    def test_rootless_parallel_world_joints_close_a_loop(self):
+        """Wrap the first world joint of a body and keep the others as loop closures."""
+        from pxr import Gf, Usd, UsdGeom, UsdPhysics
+
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        body = UsdGeom.Cube.Define(stage, "/World/Body")
+        UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+        UsdPhysics.MassAPI.Apply(body.GetPrim()).CreateMassAttr().Set(1.0)
+        for name, y in (("a", 0.5), ("b", -0.5)):
+            joint = UsdPhysics.SphericalJoint.Define(stage, f"/World/{name}")
+            joint.CreateBody1Rel().SetTargets([body.GetPath()])
+            joint.CreateLocalPos0Attr().Set(Gf.Vec3f(0.0, y, 0.0))
+            joint.CreateLocalPos1Attr().Set(Gf.Vec3f(0.0, y, 0.0))
+
+        builder = newton.ModelBuilder()
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="Adding a BALL joint between parent -1")
+            builder.add_usd(stage)
+        self.assertEqual(builder.joint_articulation, [0, -1])
+        self.assertEqual(builder.finalize().articulation_count, 1)
 
     @requires("pxr.Usd")
     def test_rootless_multi_joint_body_is_merged(self):
@@ -268,16 +485,16 @@ def Xform "Root" (
 
         builder = newton.ModelBuilder()
         result = builder.add_usd(stage, load_visual_shapes=False)
-        self.assertEqual(builder.articulation_count, 0)
+        self.assertEqual(builder.articulation_count, 1)
         self.assertEqual(builder.joint_count, 1)
         self.assertEqual(builder.joint_type, [newton.JointType.D6])
         self.assertEqual(builder.joint_dof_dim, [(1, 1)])
-        self.assertEqual(builder.joint_articulation, [-1])
+        self.assertEqual(builder.joint_articulation, [0])
         self.assertEqual(result["path_joint_map"][slide.GetPath().pathString], 0)
         self.assertEqual(result["path_joint_map"][hinge.GetPath().pathString], 0)
 
         model = builder.finalize()
-        self.assertEqual(model.articulation_count, 0)
+        self.assertEqual(model.articulation_count, 1)
         self.assertEqual(model.joint_dof_count, 2)
 
     @requires("pxr.Usd")
@@ -483,7 +700,9 @@ def Xform "Root" (
         root_slide_idx = builder.joint_label.index("/World/RootSlide")
         self.assertEqual(builder.joint_type[root_slide_idx], newton.JointType.PRISMATIC)
         self.assertEqual(builder.joint_parent[root_slide_idx], -1)
-        self.assertEqual(builder.joint_articulation[root_slide_idx], -1)
+        # a world joint of a body outside the authored articulation gets its own articulation
+        root_slide_articulation = builder.joint_articulation[root_slide_idx]
+        self.assertNotIn(root_slide_articulation, (-1, builder.joint_articulation[art_idx]))
 
         model = builder.finalize(skip_validation_joints=True)
         self.assertEqual(model.body_count, 5)
@@ -589,7 +808,7 @@ def Xform "Root" (
 
         # 3 bodies: Base, Link1, WorldLink.
         self.assertEqual(builder.body_count, 3)
-        self.assertEqual(builder.articulation_count, 1)
+        self.assertEqual(builder.articulation_count, 2)
 
         wl_body_idx = builder.body_label.index("/World/WorldLink")
         wl_joint_idx = next(i for i in range(builder.joint_count) if builder.joint_child[i] == wl_body_idx)
@@ -598,13 +817,11 @@ def Xform "Root" (
         self.assertEqual(builder.joint_type[wl_joint_idx], newton.JointType.FIXED)
         # Parent is -1 (world).
         self.assertEqual(builder.joint_parent[wl_joint_idx], -1)
-        # The world-fixed joint pins a standalone body without generalized
-        # coordinates, so it stays outside the authored arm articulation.
-        self.assertEqual(builder.joint_articulation[wl_joint_idx], -1)
-
         rev_joint_idx = builder.joint_label.index("/World/Arm/RevJoint")
         arm_art = builder.joint_articulation[rev_joint_idx]
         self.assertNotEqual(arm_art, -1)
+        # The world-fixed joint gets its own articulation next to the authored arm.
+        self.assertNotIn(builder.joint_articulation[wl_joint_idx], (-1, arm_art))
 
         # Model must finalize without errors (no orphan joint issues).
         model = builder.finalize()
@@ -647,10 +864,10 @@ def Xform "Root" (
 
                 link_idx = builder.body_label.index("/World/env/PinnedLink")
                 joint_idx = builder.joint_label.index("/World/env/PinnedLink/FixedJoint")
-                self.assertEqual(builder.articulation_count, 0)
+                self.assertEqual(builder.articulation_label, ["/World/env/PinnedLink"])
                 self.assertEqual(builder.joint_type[joint_idx], newton.JointType.FIXED)
                 self.assertEqual(builder.joint_parent[joint_idx], -1)
-                self.assertEqual(builder.joint_articulation[joint_idx], -1)
+                self.assertEqual(builder.joint_articulation[joint_idx], 0)
 
                 # Check the fixed joint frame by validating the joint_X_c.
                 expected_X_c = local_pose0 if side == "body0" else local_pose1
@@ -668,7 +885,7 @@ def Xform "Root" (
                 self.assertLessEqual(2.0 * math.acos(min(1.0, abs(q_err[3]))), 1e-4)
 
                 model = builder.finalize()
-                self.assertEqual(model.articulation_count, 0)
+                self.assertEqual(model.articulation_count, 1)
 
     @requires("pxr.Usd")
     def test_collapse_fixed_joints_preserves_orphan_joints(self):

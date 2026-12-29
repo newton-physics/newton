@@ -497,9 +497,17 @@ class TestMuJoCoActuators(unittest.TestCase):
 
     @requires(*MUJOCO_MODULES)
     def test_mjcf_dcmotor_optional_dependency(self):
-        """Require native MuJoCo only for high-level DC-motor import, not ordinary MJCF."""
+        """Require native MuJoCo for DC motors and current-derived default limits."""
+        motor = MJCF_DCMOTOR_SIMPLE.replace(
+            '<dcmotor name="dc" joint="hinge" motorconst="0.05" resistance="2"/>', '<motor joint="hinge"/>'
+        ).replace(
+            "<worldbody>", '<default><dcmotor motorconst="2" resistance="1" saturation="0 3"/></default><worldbody>'
+        )
         with patch_sys_module("mujoco", None), patch_sys_module("mujoco_warp", None):
             ModelBuilder().add_mjcf(MJCF_ACTUATORS)
+            ModelBuilder().add_mjcf(motor.replace('saturation="0 3"', 'saturation="0x1p+1"'))
+            with self.assertRaisesRegex(ImportError, r"<dcmotor>.*newton\[sim\]"):
+                ModelBuilder().add_mjcf(motor)
             ModelBuilder().add_mjcf(
                 MJCF_DCMOTOR_SIMPLE.replace('dcmotor name="dc"', 'general gaintype="dcmotor" name="dc"')
             )
@@ -772,7 +780,7 @@ class TestMuJoCoActuators(unittest.TestCase):
             [SolverMuJoCo.CtrlSource.CTRL_DIRECT, SolverMuJoCo.CtrlSource.CTRL_DIRECT],
         )
 
-        solver = SolverMuJoCo(model, iterations=1, disable_contacts=True, separate_worlds=True)
+        solver = SolverMuJoCo(model, iterations=1, disable_contacts=True)
         state_0 = model.state()
         state_1 = model.state()
         control = model.control()
@@ -803,7 +811,7 @@ class TestMuJoCoActuators(unittest.TestCase):
         model = builder.finalize()
 
         with self.assertRaisesRegex(ValueError, "identical high-level DC-motor parameters"):
-            SolverMuJoCo(model, iterations=1, disable_contacts=True, separate_worlds=True)
+            SolverMuJoCo(model, iterations=1, disable_contacts=True)
 
         dc_type = SolverMuJoCo.CtrlType.DCMOTOR
         for worlds, types in (
@@ -814,7 +822,7 @@ class TestMuJoCoActuators(unittest.TestCase):
                 model.mujoco.actuator_world.assign(worlds)
                 model.mujoco.ctrl_type.assign(types)
                 with self.assertRaisesRegex(ValueError, "matching .*actuator layouts"):
-                    SolverMuJoCo(model, iterations=1, disable_contacts=True, separate_worlds=True)
+                    SolverMuJoCo(model, iterations=1, disable_contacts=True)
 
         # Template-only fields must match even on compiled GENERAL rows.
         model.mujoco.actuator_world.assign([0, 1])
@@ -826,7 +834,7 @@ class TestMuJoCoActuators(unittest.TestCase):
             changed[1] += 1
             attribute.assign(changed)
             with self.subTest(attribute=name), self.assertRaisesRegex(ValueError, f"identical.*mujoco:{name}"):
-                SolverMuJoCo(model, iterations=1, disable_contacts=True, separate_worlds=True)
+                SolverMuJoCo(model, iterations=1, disable_contacts=True)
             attribute.assign(original)
 
     @requires(*MUJOCO_MODULES)
@@ -1101,6 +1109,7 @@ class TestMuJoCoActuators(unittest.TestCase):
                 solver = SolverMuJoCo(model, iterations=1, disable_contacts=True, use_mujoco_cpu=use_mujoco_cpu)
                 mj_model = solver.mj_model
                 self.assertEqual(mj_model.nu, 6)
+                self.assertEqual([mj_model.actuator(i).name for i in range(6)], ["p", "v", "p_1", "v_1", "p_2", "v_2"])
                 mjc_to_newton = solver.mjc_actuator_to_newton_idx.numpy()
                 for mj_idx in range(mj_model.nu):
                     if mjc_to_newton[mj_idx] >= 0:
@@ -1209,7 +1218,7 @@ class TestMuJoCoActuators(unittest.TestCase):
             self.assertEqual(ctrl_source[offset + 6], SolverMuJoCo.CtrlSource.CTRL_DIRECT)
             self.assertEqual(ctrl_source[offset + 7], SolverMuJoCo.CtrlSource.CTRL_DIRECT)  # tendon
 
-        solver = SolverMuJoCo(model, iterations=1, disable_contacts=True, separate_worlds=True)
+        solver = SolverMuJoCo(model, iterations=1, disable_contacts=True)
         mj_model = solver.mj_model
 
         self.assertEqual(mj_model.nu, 8)
@@ -1253,7 +1262,7 @@ class TestMuJoCoActuators(unittest.TestCase):
         newton_gainprm = model.mujoco.actuator_gainprm.numpy()
         newton_biasprm = model.mujoco.actuator_biasprm.numpy()
 
-        solver = SolverMuJoCo(model, iterations=1, disable_contacts=True, separate_worlds=True)
+        solver = SolverMuJoCo(model, iterations=1, disable_contacts=True)
         mj_model = solver.mj_model
 
         self.assertEqual(mj_model.nu, 8)
@@ -1261,6 +1270,9 @@ class TestMuJoCoActuators(unittest.TestCase):
         self.assertEqual(mj_model.nv, 11)
 
         mjc_to_newton = solver.mjc_actuator_to_newton_idx.numpy()
+        np.testing.assert_array_equal(
+            solver.mjc_actuator_to_newton_actuator.numpy(), [mjc_to_newton, mjc_to_newton + 8]
+        )
 
         for mj_idx in range(mj_model.nu):
             newton_idx = mjc_to_newton[mj_idx]
@@ -1334,7 +1346,7 @@ class TestMuJoCoActuators(unittest.TestCase):
         main_builder.add_world(robot_builder)
         model = main_builder.finalize()
 
-        solver = SolverMuJoCo(model, iterations=1, disable_contacts=True, separate_worlds=True)
+        solver = SolverMuJoCo(model, iterations=1, disable_contacts=True)
 
         initial_gainprm = solver.mjw_model.actuator_gainprm.numpy().copy()
 
@@ -1397,7 +1409,7 @@ class TestMuJoCoActuators(unittest.TestCase):
         main_builder.add_world(robot_builder)
         model = main_builder.finalize()
 
-        solver = SolverMuJoCo(model, iterations=1, disable_contacts=True, separate_worlds=True)
+        solver = SolverMuJoCo(model, iterations=1, disable_contacts=True)
 
         initial_gainprm = solver.mjw_model.actuator_gainprm.numpy().copy()
         initial_biasprm = solver.mjw_model.actuator_biasprm.numpy().copy()
@@ -1521,7 +1533,7 @@ class TestMuJoCoActuators(unittest.TestCase):
         builder.add_usd(get_asset("cartpole_mjc.usda"))
 
         model = builder.finalize()
-        solver = SolverMuJoCo(model, separate_worlds=False)
+        solver = SolverMuJoCo(model)
         self.assertTrue(hasattr(model, "mujoco"))
         self.assertTrue(hasattr(model.mujoco, "actuator_gear"))
         np.testing.assert_array_equal(model.mujoco.actuator_ctrllimited.numpy(), [True])
@@ -1663,13 +1675,14 @@ class TestMuJoCoDamperActuators(unittest.TestCase):
 
     @requires(*MUJOCO_MODULES)
     def test_damper_actuator_matches_native_mujoco(self):
-        """Match native MuJoCo damping force at nonzero velocity."""
+        """Match native MuJoCo damping and clamping despite an inherited false limit flag."""
+        mjcf = MJCF_DAMPER_ACTUATOR.replace("</default>", '<general ctrllimited="false"/></default>')
         mujoco, _ = SolverMuJoCo.import_mujoco()
-        native_model = mujoco.MjModel.from_xml_string(MJCF_DAMPER_ACTUATOR)
+        native_model = mujoco.MjModel.from_xml_string(mjcf)
         native_data = mujoco.MjData(native_model)
 
         builder = ModelBuilder()
-        builder.add_mjcf(MJCF_DAMPER_ACTUATOR, ctrl_direct=True)
+        builder.add_mjcf(mjcf, ctrl_direct=True)
         solver = SolverMuJoCo(builder.finalize(), iterations=1, disable_contacts=True)
 
         self.assertEqual(solver.mj_model.nu, 1)
@@ -1678,12 +1691,74 @@ class TestMuJoCoDamperActuators(unittest.TestCase):
 
         native_data.qvel[:] = 3.0
         solver.mj_data.qvel[:] = 3.0
-        native_data.ctrl[:] = 0.5
-        solver.mj_data.ctrl[:] = 0.5
-        mujoco.mj_forward(native_model, native_data)
-        mujoco.mj_forward(solver.mj_model, solver.mj_data)
-        np.testing.assert_allclose(solver.mj_data.qfrc_actuator, native_data.qfrc_actuator, atol=1.0e-7)
-        np.testing.assert_allclose(native_data.qfrc_actuator, [-6.0], atol=1.0e-7)
+        for ctrl, force in ((0.5, -6.0), (-1.0, 0.0)):
+            with self.subTest(ctrl=ctrl):
+                native_data.ctrl[:] = ctrl
+                solver.mj_data.ctrl[:] = ctrl
+                mujoco.mj_forward(native_model, native_data)
+                mujoco.mj_forward(solver.mj_model, solver.mj_data)
+                np.testing.assert_allclose(solver.mj_data.qfrc_actuator, native_data.qfrc_actuator, atol=1.0e-7)
+                np.testing.assert_allclose(native_data.qfrc_actuator, [force], atol=1.0e-7)
+
+
+MJCF_ADHESION_ACTUATOR = """<?xml version="1.0" encoding="utf-8"?>
+<mujoco>
+    <worldbody>
+        <body name="ceiling" pos="0 0 0.5">
+            <geom type="box" size="0.2 0.2 0.01"/>
+        </body>
+        <body name="box" pos="0 0 0.47">
+            <joint name="hinge" type="hinge"/>
+            <geom type="box" size="0.02 0.02 0.02" mass="0.1"/>
+        </body>
+    </worldbody>
+    <actuator>
+        <adhesion name="stick" {target} ctrlrange="{ctrlrange}" gain="{gain}"/>
+    </actuator>
+</mujoco>
+"""
+
+
+@requires(*MUJOCO_MODULES)
+class TestMuJoCoAdhesionActuators(unittest.TestCase):
+    """Tests for adhesion actuator shortcuts."""
+
+    def test_adhesion_actuator_matches_native_mujoco(self):
+        """Match native MuJoCo transmission, gain, bias and control limits."""
+        mujoco, _ = SolverMuJoCo.import_mujoco()
+        mjcf = MJCF_ADHESION_ACTUATOR.format(target='body="ceiling"', ctrlrange="0 1", gain="5")
+        native_model = mujoco.MjModel.from_xml_string(mjcf)
+
+        builder = ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        builder.add_mjcf(mjcf)
+        mj_model = SolverMuJoCo(builder.finalize()).mj_model
+
+        self.assertEqual(native_model.nu, 1)
+        self.assertEqual(mj_model.nu, native_model.nu)
+        np.testing.assert_array_equal(mj_model.actuator_trntype, native_model.actuator_trntype)
+        np.testing.assert_array_equal(mj_model.actuator_trnid[:, 0], native_model.actuator_trnid[:, 0])
+        np.testing.assert_allclose(mj_model.actuator_gainprm, native_model.actuator_gainprm)
+        np.testing.assert_allclose(mj_model.actuator_biasprm, native_model.actuator_biasprm)
+        np.testing.assert_array_equal(mj_model.actuator_ctrllimited, native_model.actuator_ctrllimited)
+        np.testing.assert_allclose(mj_model.actuator_ctrlrange, native_model.actuator_ctrlrange)
+
+    def test_adhesion_actuator_rejects_what_mujoco_rejects(self):
+        """Reject a joint target, a negative gain and a negative control range, as MuJoCo does."""
+        mujoco, _ = SolverMuJoCo.import_mujoco()
+        for target, ctrlrange, gain in (
+            ('joint="hinge"', "0 1", "5"),
+            ('body="ceiling"', "0 1", "-5"),
+            ('body="ceiling"', "-1 1", "5"),
+        ):
+            with self.subTest(target=target, ctrlrange=ctrlrange, gain=gain):
+                mjcf = MJCF_ADHESION_ACTUATOR.format(target=target, ctrlrange=ctrlrange, gain=gain)
+                with self.assertRaises(ValueError):
+                    mujoco.MjModel.from_xml_string(mjcf)
+                builder = ModelBuilder()
+                SolverMuJoCo.register_custom_attributes(builder)
+                with self.assertRaises(ValueError):
+                    builder.add_mjcf(mjcf)
 
 
 @requires(*MUJOCO_MODULES)
@@ -2123,7 +2198,7 @@ class TestMuJoCoSiteActuators(unittest.TestCase):
         site_indices = [i for i in range(len(trntype)) if trntype[i] == site_trntype]
         self.assertEqual(len(site_indices), 1, "Expected exactly one SITE actuator parsed from USD")
 
-        solver = SolverMuJoCo(model, separate_worlds=False)
+        solver = SolverMuJoCo(model)
         mj_model = solver.mj_model
 
         import mujoco
@@ -2190,7 +2265,7 @@ class TestMuJoCoSiteActuators(unittest.TestCase):
 
     @requires(*MUJOCO_MODULES)
     def test_site_actuator_multiworld_separate(self):
-        """With separate_worlds=True, site actuators in each world are dispatched correctly."""
+        """Partition site actuators by world and export one to the MuJoCo template."""
         robot_builder = ModelBuilder()
         robot_builder.add_mjcf(MJCF_SITE_ACTUATOR, ctrl_direct=True)
 
@@ -2210,7 +2285,7 @@ class TestMuJoCoSiteActuators(unittest.TestCase):
 
         # Construction must not raise -- exercises the per-world shape filter
         # for SITE trntype in _init_mjc_model_for_world.
-        solver = SolverMuJoCo(model, iterations=1, disable_contacts=True, separate_worlds=True)
+        solver = SolverMuJoCo(model, iterations=1, disable_contacts=True)
 
         import mujoco
 
@@ -2221,7 +2296,7 @@ class TestMuJoCoSiteActuators(unittest.TestCase):
         self.assertEqual(
             len(site_acts_per_world),
             1,
-            "Each separate_worlds=True MuJoCo model should export exactly one site actuator",
+            "The template MuJoCo model should export exactly one site actuator",
         )
 
     @requires(*MUJOCO_MODULES)
@@ -2295,6 +2370,43 @@ class TestMuJoCoSiteActuators(unittest.TestCase):
             native_model.actuator_gear[native_site_acts[0], :6],
             atol=1e-5,
         )
+
+    @requires(*MUJOCO_MODULES)
+    def test_mjc_actuator_to_newton_actuator_global_actuator(self):
+        """Route direct controls and gear updates for a global actuator shared across worlds."""
+        builder = ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        SolverMuJoCo.register_custom_attributes(builder)
+        for _ in range(2):
+            builder.begin_world()
+            link = builder.add_link(mass=1.0)
+            builder.add_shape_sphere(link, radius=0.1)
+            joint = builder.add_joint_revolute(parent=-1, child=link, axis=wp.vec3(0.0, 1.0, 0.0))
+            builder.add_articulation([joint])
+            mujoco_helpers.add_actuator_motor(builder, mujoco_helpers.ActuatorTarget.joint(joint), gear=(1.0,))
+            builder.end_world()
+        site = builder.add_site(-1)
+        mujoco_helpers.add_actuator_motor(
+            builder, mujoco_helpers.ActuatorTarget.site(site), gear=(1.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        )
+
+        model = builder.finalize()
+        solver = SolverMuJoCo(model, disable_contacts=True)
+        np.testing.assert_array_equal(solver.mjc_actuator_to_newton_actuator.numpy(), [[0, 2], [1, 2]])
+
+        state_in = model.state()
+        state_out = model.state()
+        ctrl = model.control()
+        ctrl.mujoco.ctrl.assign([0.2, -0.4, 0.7])
+        solver.step(state_in, state_out, ctrl, None, dt=0.002)
+        np.testing.assert_allclose(solver.mjw_data.ctrl.numpy(), [[0.2, 0.7], [-0.4, 0.7]], atol=1e-6)
+
+        gear_np = model.mujoco.actuator_gear.numpy().copy()
+        gear_np[0, 0] = 2.0
+        gear_np[1, 0] = 3.0
+        gear_np[2, 0] = 4.0
+        model.mujoco.actuator_gear.assign(gear_np)
+        solver.notify_model_changed(ModelFlags.ACTUATOR_PROPERTIES)
+        np.testing.assert_allclose(solver.mjw_model.actuator_gear.numpy()[:, :, 0], [[2.0, 4.0], [3.0, 4.0]])
 
 
 if __name__ == "__main__":

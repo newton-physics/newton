@@ -882,7 +882,7 @@ def _cable_bend_stiffness_impl(test: unittest.TestCase, device):
 
     state0, state1 = model.state(), model.state()
     control = model.control()
-    collision_pipeline = newton.CollisionPipeline(model)
+    collision_pipeline = newton.CollisionPipeline(model, include_static_kinematic_pairs=True)
     contacts = collision_pipeline.contacts()
     solver = newton.solvers.SolverVBD(model, iterations=10)
 
@@ -4755,9 +4755,22 @@ def _eval_rod_stretch_shear_parent_hessian_error(errors: wp.array[wp.vec2]):
     # Unequal stretch/shear stiffness, so extracting the maximum rather than the minimum common
     # coefficient is observable; equal stiffness cannot distinguish them.
     k_shear = float(7.0)
-    k_stretch = float(11.0)
+    with_relaxation = wp.tid() == 1
+    k_stretch = wp.where(with_relaxation, 0.0, 11.0)
+    # An axial branch can make the total tangent isotropic while its strain reference follows the material frame.
+    visco_gain = wp.where(with_relaxation, k_shear, 0.0)
     damping = float(3.0)
     dt = float(0.25)
+    if wp.tid() == 2:
+        # Isolate the material arm when the small gain rounds away in the total stiffness.
+        parent_pose = wp.transform_identity()
+        parent_com = wp.vec3(0.0)
+        X_wp = wp.transform_identity()
+        X_wc = wp.transform(wp.vec3(1.0, 0.0, 0.0), wp.quat_identity())
+        k_shear = 9.0e7
+        k_stretch = 9.0e7
+        visco_gain = 1.0
+        damping = 0.0
 
     X_wc_prev = wp.transform(
         x_c + wp.vec3(-0.04, 0.06, 0.03),
@@ -4779,12 +4792,17 @@ def _eval_rod_stretch_shear_parent_hessian_error(errors: wp.array[wp.vec2]):
         wp.vec3(damping),
         True,
         dt,
+        visco_gain,
+        0.02,
     )
+    if wp.tid() == 2:
+        errors[wp.tid()] = wp.vec2(H_al[1, 2] + 1.0, H_aa[1, 1] - 1.0)
+        return
 
     identity = wp.identity(3, float)
     t = wp.quat_rotate(wp.transform_get_rotation(X_wp), wp.vec3(0.0, 0.0, 1.0))
     h_s = k_shear + damping / dt
-    h_z = k_stretch + damping / dt
+    h_z = k_stretch + visco_gain + damping / dt
     K_eff = h_s * identity + (h_z - h_s) * wp.outer(t, t)
     k_iso = wp.min(k_shear, k_stretch)
     K_material = K_eff - k_iso * identity
@@ -4797,7 +4815,7 @@ def _eval_rod_stretch_shear_parent_hessian_error(errors: wp.array[wp.vec2]):
     H_aa_ref = H_aa_ref + wp.transpose(rx_material) * K_material * rx_material
     H_al_error = H_al - H_al_ref
     H_aa_error = H_aa - H_aa_ref
-    errors[0] = wp.vec2(
+    errors[wp.tid()] = wp.vec2(
         wp.sqrt(wp.ddot(H_al_error, H_al_error)),
         wp.sqrt(wp.ddot(H_aa_error, H_aa_error)),
     )
@@ -6003,6 +6021,7 @@ def _rod_builder_assembles_topology_and_constitutive_data(test, device):
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     bodies, joints = builder.add_rod(
         rod=graph,
+        rod_material_id=builder.add_rod_material(),
         stretch_stiffness=11.0,
         shear_stiffness=12.0,
         bend_stiffness=22.0,
@@ -6010,6 +6029,8 @@ def _rod_builder_assembles_topology_and_constitutive_data(test, device):
     )
     test.assertEqual(len(bodies), 3)
     test.assertEqual(len(joints), 2)
+    model = builder.finalize(device="cpu")
+    np.testing.assert_array_equal(model.joint_rod_material.numpy()[joints], 0)
     for joint in joints:
         dof_start = builder.joint_qd_start[joint]
         np.testing.assert_allclose(
@@ -6574,11 +6595,11 @@ def _notify_joint_dof_properties_refreshes_rod_structural_k(test, device):
 
 
 def _split_cable_parent_hessian_separates_elastic_and_damping_arms(test, device):
-    """Verify isotropic elasticity and damping use their intended parent lever arms."""
-    errors = wp.zeros(1, dtype=wp.vec2, device=device)
+    """Verify equilibrium elasticity, damping, and relaxation use their intended parent lever arms."""
+    errors = wp.zeros(3, dtype=wp.vec2, device=device)
     wp.launch(
         _eval_rod_stretch_shear_parent_hessian_error,
-        dim=1,
+        dim=3,
         outputs=[errors],
         device=device,
     )
@@ -7043,6 +7064,74 @@ def _quat_between_vectors_robust_antiparallel_kernel(direction: wp.vec3, errors:
 
 
 class TestCable(unittest.TestCase):
+    def test_rod_material_sharing(self):
+        """Share a material across rod joints, remap replica indices, and preserve unassigned roots."""
+        builder = newton.ModelBuilder()
+        builder.add_custom_attribute(
+            builder.CustomAttribute(
+                name="grade", namespace="user", frequency=newton.Model.AttributeFrequency.ROD_MATERIAL, dtype=wp.int32
+            )
+        )
+        with self.assertRaisesRegex(AttributeError, "missing"):
+            builder.add_rod_material(custom_attributes={"user:grade": 7, "missing": 1})
+        material = builder.add_rod_material(label="braid", custom_attributes={"user:grade": 3})
+        self.assertEqual(material, 0)
+        rod = newton.Rod.create_straight(
+            start=(0.0, 0.0, 0.0), direction=(1.0, 0.0, 0.0), length=0.5, segment_count=3, radius=0.01
+        )
+        with self.assertRaisesRegex(ValueError, "Rod material index"):
+            builder.add_rod(rod=rod, rod_material_id=1)
+        self.assertEqual(builder.body_count, 0)
+        plain = newton.ModelBuilder()
+        link = plain.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        with self.assertRaisesRegex(ValueError, "Rod material index"):
+            plain.add_joint_rod(-1, link, rod_material_id=0)
+        plain.add_articulation([plain.add_joint_rod(-1, link)])
+        plain_model = plain.finalize(device="cpu")
+        self.assertEqual(plain_model.rod_material_count, 0)
+        self.assertIsNone(plain_model.joint_rod_material)
+        _, joints = builder.add_rod(rod=rod, rod_material_id=material, bend_stiffness=1.0)
+        with self.assertRaisesRegex(ValueError, "separate source builder"):
+            builder.add_builder(builder)
+        batch = newton.ModelBuilder()
+        batch.add_rod_material()
+        batch.add_builder(builder, label_prefix="template")
+        batch.replicate(builder, 2)
+        batch.color()
+        model = batch.finalize(device="cpu")
+        ids = model.joint_rod_material.numpy().reshape(3, -1)
+        np.testing.assert_array_equal(ids[:, joints], ((1, 1), (2, 2), (3, 3)))
+        np.testing.assert_array_equal(ids[:, 0], -1)
+        self.assertEqual(model.rod_material_label, ["rod_material_0", "template/braid", "braid", "braid"])
+        np.testing.assert_array_equal(model.user.grade.numpy(), [0, 3, 3, 3])
+        self.assertNotIn("vbd:relaxation_history", model.attribute_specs)
+        newton.solvers.SolverVBD(model)
+        # Coupling needs material projection even for an unused row.
+        plain.add_rod_material()
+        for candidate in (model, plain.finalize(device="cpu")):
+            entry = newton.solvers.experimental.coupled.SolverCoupled.Entry(
+                name="rod",
+                solver=newton.solvers.SolverVBD,
+                bodies=range(candidate.body_count),
+                joints=range(candidate.joint_count),
+            )
+            with self.assertRaisesRegex(ValueError, "shared rod materials"):
+                newton.solvers.experimental.coupled.SolverCoupled(candidate, entries=[entry])
+
+    def test_rod_material_binding_after_collapse(self):
+        """Remap the rod material binding when a fixed joint collapses."""
+        builder = newton.ModelBuilder()
+        material = builder.add_rod_material()
+        parent = builder.add_link()
+        fixed = builder.add_joint_fixed(-1, parent)
+        joint = builder.add_joint_rod(parent, builder.add_link(), rod_material_id=material)
+        builder.add_articulation([fixed, joint])
+        builder.collapse_fixed_joints()
+        model = builder.finalize(device="cpu")
+        self.assertEqual(model.joint_count, 1)
+        self.assertEqual(model.joint_rod_material.numpy()[0], material)
+        self.assertEqual(model.rod_material_label, ["rod_material_0"])
+
     def test_rod_density_mass_under_refinement(self):
         """Preserve a straight rod's aggregate mass and inertia under subdivision."""
         radius, thickness, length, density = 0.05, 0.01, 0.8, 1200.0

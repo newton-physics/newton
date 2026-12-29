@@ -23,6 +23,7 @@ Runs:
 - `python -m newton.examples basic_conveyor_forces --solver kamino`
 - `python -m newton.examples basic_conveyor_forces --solver mujoco`
 - `python -m newton.examples basic_conveyor_forces --solver vbd`
+- `python -m newton.examples basic_conveyor_forces --solver style3d`
 """
 
 import math
@@ -444,7 +445,7 @@ class ConveyorForceModel:
 
     def __init__(self, model: newton.Model, solver_type: str = "xpbd"):
         """Initialize a conveyor driver for a model and solver type."""
-        if solver_type not in {"xpbd", "vbd", "mujoco", "kamino"}:
+        if solver_type not in {"xpbd", "vbd", "mujoco", "kamino", "style3d"}:
             raise ValueError(f"Unsupported solver type: {solver_type!r}")
 
         self.model = model
@@ -820,6 +821,11 @@ GUARDS = (
     ("incline_guard", (-5.6, -3.0075, 0.6757), -15.0, 5.0, (0.1, 0.5, GUARD_HALF_THICKNESS)),
     ("crossover_guard", (-3.08, 11.2349, 0.8514), 0.0, 0.0, (2.53, 0.1, GUARD_HALF_THICKNESS)),
     ("decline_guard", (0.5, 9.3094, 0.746), -5.0, 3.305, (0.1, 1.5, GUARD_HALF_THICKNESS)),
+    # Boxes join the decline from its -x side, and one stopped behind a box ahead at the junction can
+    # land overhanging that edge. Below the crossover, this guard funnels such a box back onto the
+    # belt: its inner face starts 0.2 m outside the edge, clear of the overhang, and meets the edge
+    # at the bottom of the decline.
+    ("decline_inner_guard", (-0.7, 7.095, 0.6181), 2.862, 3.305, (0.1, 2.0025, GUARD_HALF_THICKNESS)),
 )
 
 # Transported boxes: (label, center [m], half extents [m], mass [kg])
@@ -937,7 +943,7 @@ class Example:
                     builder.shape_material_mu[shape] = 0.0
                     builder.shape_material_mu_torsional[shape] = 0.0
                     builder.shape_material_mu_rolling[shape] = 0.0
-        elif self.solver_type == "vbd":
+        elif self.solver_type in ("vbd", "style3d"):
             for shape in range(len(builder.shape_material_ke)):
                 builder.shape_material_ke[shape] = VBD_RIGID_CONTACT_KE
                 builder.shape_material_kd[shape] = VBD_RIGID_CONTACT_KD
@@ -969,6 +975,11 @@ class Example:
             solver_config.scc.max_alternating_iterations = 4
             solver_config.scc.bilateral_solve_interval = 4
             self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
+        elif self.solver_type == "style3d":
+            self.solver = newton.solvers.SolverStyle3D(
+                self.model,
+                dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
+            )
         else:
             self.solver = newton.solvers.SolverXPBD(self.model, iterations=XPBD_ITERATIONS)
 
@@ -1255,7 +1266,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--solver",
         type=str,
-        choices=["xpbd", "vbd", "mujoco", "kamino"],
+        choices=["xpbd", "vbd", "mujoco", "kamino", "style3d"],
         default="xpbd",
         help="Solver backend to use.",
     )

@@ -902,6 +902,8 @@ class TestDelassusOperatorSparse(NewtonTestCase):
     ):
         """Checks that a sparse Delassus operator represents the correct matrix."""
         rng = np.random.default_rng(seed=self.seed)
+        # Write the joint compliances, as the dual problem does
+        delassus.bound_joint_compliance()
 
         def run_check(use_regularization: bool, use_preconditioner: bool):
             # Extract Jacobians as numpy arrays
@@ -993,14 +995,13 @@ class TestDelassusOperatorSparse(NewtonTestCase):
         data: DataKamino,
         delassus: BlockSparseMatrixFreeDelassusOperator,
         jacobians: SparseSystemJacobians,
-        *,
-        capture_first_product: bool = False,
     ):
         """Checks the different matrix-vector products provided by the sparse Delassus operator."""
         rng = np.random.default_rng(seed=self.seed)
+        # Write the joint compliances, as the dual problem does
+        delassus.bound_joint_compliance()
 
         def run_check(use_regularization: bool, use_preconditioner: bool, mask_worlds: bool):
-            nonlocal capture_first_product
             delassus_sizes = data.info.num_total_cts.numpy()
             jac_row_start = jacobians._J_cts.bsm.row_start.numpy()
 
@@ -1056,16 +1057,7 @@ class TestDelassusOperatorSparse(NewtonTestCase):
             world_mask = wp.from_numpy(mask_np, dtype=wp.bool, device=self.default_device)
 
             # Compute different products (simple matvec, gemv, and gemv with beta = 0.0)
-            if capture_first_product and self.default_device.is_cuda and wp.is_conditional_graph_supported():
-                # The first regularized application must work inside a conditional
-                # body without a warmup that could hide lazy placeholder allocations.
-                condition = wp.ones(1, dtype=wp.int32, device=self.default_device)
-                with wp.ScopedCapture(device=self.default_device) as capture:
-                    wp.capture_if(condition, lambda: delassus.matvec(input_vec, output_vec_matmul, world_mask))
-                wp.capture_launch(capture.graph)
-            else:
-                delassus.matvec(input_vec, output_vec_matmul, world_mask)
-            capture_first_product = False
+            delassus.matvec(input_vec, output_vec_matmul, world_mask)
             delassus.gemv(input_vec, output_vec_gemv, world_mask, alpha, beta)
             delassus.gemv(input_vec, output_vec_gemv_zero, world_mask, alpha, 0.0)
 
@@ -1164,6 +1156,9 @@ class TestDelassusOperatorSparse(NewtonTestCase):
         jacobians: SparseSystemJacobians,
     ):
         """Check the diagonal extraction routine of the sparse Delassus operator."""
+        # Write the joint compliances, as the dual problem does
+        delassus.bound_joint_compliance()
+
         # Extract Jacobians as numpy arrays
         J_cts_np = jacobians._J_cts.bsm.numpy()
 
@@ -1489,7 +1484,7 @@ class TestDelassusOperatorSparse(NewtonTestCase):
         self._check_delassus_diagonal(model, data, delassus, jacobians)
 
     def test_10_delassus_operator_vector_product(self):
-        """Compare sparse products to dense references, including first use in a conditional graph."""
+        """Compare sparse products to dense references."""
         # Model constants
         max_world_contacts = 12
 
@@ -1517,7 +1512,7 @@ class TestDelassusOperatorSparse(NewtonTestCase):
         )
 
         # Check that the Delassus operator represents the actual Delassus matrix
-        self._check_delassus_matrix_vector_product(model, data, delassus, jacobians, capture_first_product=True)
+        self._check_delassus_matrix_vector_product(model, data, delassus, jacobians)
 
     def test_11_homogeneous_delassus_operator_vector_product(self):
         # Model constants

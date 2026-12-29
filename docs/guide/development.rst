@@ -221,7 +221,7 @@ To generate a coverage report:
 
         .. code-block:: console
 
-            # append the coverage flags and make sure `coverage[toml]` is installed (it comes in `[dev]`)
+            # append the coverage flags and make sure `coverage` is installed (it comes in `[dev]`)
             python -m newton.tests --coverage --coverage-html htmlcov
 
 The file ``htmlcov/index.html`` can be opened with a web browser to view the coverage report.
@@ -869,6 +869,8 @@ The benchmarks discovered by airspeed velocity are in the ``asv/benchmarks`` dir
 benchmark code from the ``asv/benchmarks`` directory against the code state of the ``main`` branch. Note that
 the benchmark definitions themselves are not checked out from different branches—only the code being
 benchmarked is.
+
+.. _simulation-benchmark-metrics:
 
 Simulation benchmark metrics
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^

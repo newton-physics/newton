@@ -1,0 +1,1 @@
+Remove the `--warp-config` hint for the legacy `quiet` and `verbose` keys, which Warp no longer has; they now fail as unrecognized settings. Use `--warp-config log_level=...` or the `--quiet` flag instead.

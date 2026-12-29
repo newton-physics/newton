@@ -4,8 +4,8 @@
 from enum import StrEnum
 
 
-class DriveOutputSpace(StrEnum):
-    """Physical interpretation of a drive output or clamping input."""
+class OutputSpace(StrEnum):
+    """Physical interpretation of a control output or clamping input."""
 
     EFFORT = "effort"
     """Joint force [N] or torque [N·m], with no explicit motor model."""
@@ -15,17 +15,17 @@ class DriveOutputSpace(StrEnum):
 
 def _validate_spaces(output_space, clamp_spaces, has_motor):
     """Reject mixed modeling paths before allocating or stepping components."""
-    expected = DriveOutputSpace.DUTY if has_motor else DriveOutputSpace.EFFORT
-    if DriveOutputSpace(output_space) is not expected:
+    expected = OutputSpace.DUTY if has_motor else OutputSpace.EFFORT
+    if OutputSpace(output_space) is not expected:
         raise ValueError(
-            "A motor requires a DUTY drive; an EFFORT drive cannot be combined with a motor"
+            "A motor requires a DUTY control; an EFFORT control cannot be combined with a motor"
             if has_motor
-            else "A DUTY drive requires a motor"
+            else "A DUTY control requires a motor"
         )
     for space in clamp_spaces:
-        if DriveOutputSpace(space) is not expected:
+        if OutputSpace(space) is not expected:
             raise ValueError(
                 "A motor accepts only DUTY clamps; EFFORT clamps cannot be combined with a motor"
                 if has_motor
-                else "A DUTY clamp requires a motor; effort drives accept only EFFORT clamps"
+                else "A DUTY clamp requires a motor; effort controls accept only EFFORT clamps"
             )

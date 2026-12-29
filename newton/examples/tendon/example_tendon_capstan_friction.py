@@ -197,20 +197,17 @@ class Example:
                         mu=mu,
                         offset=(0.0, 0.0, 0.0),
                         axis=axis,
-                        compliance=1.0e-5,
-                        damping=5.0,
-                        rest_length=-1.0,
                     ),
                     newton.TendonGuide(
                         body=right,
                         guide_type=TendonGuideType.ANCHOR,
                         offset=(0.0, 0.0, 0.06),
                         axis=axis,
-                        compliance=1.0e-5,
-                        damping=5.0,
-                        rest_length=-1.0,
                     ),
-                ]
+                ],
+                # Match the original segment parameters at the mean initial free length (2.1455 m).
+                compliance=1.0e-5 / 2.1455,
+                damping=5.0 * 2.1455,
             )
 
         builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(collision_group=-1))
@@ -224,6 +221,7 @@ class Example:
         )
 
         self.state_0 = self.model.state()
+        self.solver.reset(self.state_0)
         self.state_1 = self.model.state()
         self.control = self.model.control()
         self.collision_pipeline = newton.CollisionPipeline(self.model)

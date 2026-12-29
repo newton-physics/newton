@@ -8,12 +8,7 @@ from functools import cache
 import warp as wp
 
 from ._array_ptr import get_float32_array_offset_ptr
-from ._tile_builtins import (
-    HAS_NATIVE_TILE_MATMUL_LEFT_TRANSPOSE_UPDATE,
-    HAS_TILE_MATMUL_LEFT_TRANSPOSE_UPDATE,
-    HAS_TILE_MATMUL_TRANSPOSE_UPDATE,
-    make_tile_matmul_left_transpose_update_func,
-)
+from ._tile_builtins import HAS_TILE_MATMUL_TRANSPOSE_UPDATE
 
 ###
 # Module interface
@@ -35,7 +30,9 @@ __all__ = [
 # Module configs
 ###
 
-wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
+wp.set_module_options(
+    {"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False, "default_grid_stride": False}
+)
 
 
 ###
@@ -115,7 +112,14 @@ def shift_failed_llt_factors(
 
 @cache
 def make_llt_blocked_factorize_kernel(block_size: int):
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def llt_blocked_factorize_kernel(
         # Inputs:
         dim: wp.array[wp.int32],
@@ -241,6 +245,7 @@ def make_llt_blocked_solve_func(block_size: int):
         y: wp.array[wp.float32],
         x: wp.array[wp.float32],
     ):
+        """Solve each dense block by forward and backward substitution."""
         # Retrieve the thread-block configuration
         num_threads_per_block = wp.block_dim()
 
@@ -303,15 +308,8 @@ def make_llt_blocked_solve_func(block_size: int):
                 for j in range(i_end, n_i_padded, block_size):
                     L_tile = wp.tile_load(L_i, shape=(block_size, block_size), offset=(j, i))
                     x_tile = wp.tile_load(x_i, shape=(block_size, 1), offset=(j, 0))
-                    if wp.static(HAS_TILE_MATMUL_LEFT_TRANSPOSE_UPDATE):
-                        wp.tile_matmul_left_transpose_update(rhs_tile, L_tile, x_tile, alpha=-1.0)
-                    elif wp.static(HAS_NATIVE_TILE_MATMUL_LEFT_TRANSPOSE_UPDATE):
-                        wp.static(make_tile_matmul_left_transpose_update_func(block_size))(
-                            rhs_tile, L_tile, x_tile, -1.0
-                        )
-                    else:
-                        L_T_tile = wp.tile_transpose(L_tile)
-                        wp.tile_matmul(L_T_tile, x_tile, rhs_tile, alpha=-1.0)
+                    L_T_tile = wp.tile_transpose(L_tile)
+                    wp.tile_matmul(L_T_tile, x_tile, rhs_tile, alpha=-1.0)
 
             wp.tile_upper_solve_inplace(wp.tile_transpose(L_diag), rhs_tile)
             wp.tile_store(x_i, rhs_tile, offset=(i, 0))
@@ -323,7 +321,14 @@ def make_llt_blocked_solve_func(block_size: int):
 def make_llt_blocked_solve_kernel(block_size: int):
     solve = make_llt_blocked_solve_func(block_size)
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def llt_blocked_solve_kernel(
         # Inputs:
         dim: wp.array[wp.int32],
@@ -345,7 +350,14 @@ def make_llt_blocked_solve_kernel(block_size: int):
 def make_llt_blocked_solve_inplace_kernel(block_size: int):
     solve = make_llt_blocked_solve_func(block_size)
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def llt_blocked_solve_inplace_kernel(
         # Inputs:
         dim: wp.array[wp.int32],

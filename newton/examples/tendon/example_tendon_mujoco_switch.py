@@ -107,9 +107,6 @@ class Example:
                     mu=0.0,
                     offset=(0.0, 0.0, self.lower_z),
                     axis=(0.0, 1.0, 0.0),
-                    compliance=1.0e-5,
-                    damping=0.2,
-                    rest_length=-1.0,
                 ),
                 newton.TendonGuide(
                     body=self.lower_guide_idx,
@@ -120,20 +117,17 @@ class Example:
                     dynamic=True,
                     offset=(0.0, 0.0, self.middle_z),
                     axis=(0.0, 1.0, 0.0),
-                    compliance=1.0e-5,
-                    damping=0.2,
-                    rest_length=-1.0,
                 ),
                 newton.TendonGuide(
                     body=self.top_idx,
                     guide_type=newton.TendonGuideType.ANCHOR,
                     offset=(0.0, 0.0, self.top_length),
                     axis=(0.0, 1.0, 0.0),
-                    compliance=1.0e-5,
-                    damping=0.2,
-                    rest_length=-1.0,
                 ),
-            ]
+            ],
+            # Match the original segment parameters at the mean initial free length (0.8574 m).
+            compliance=1.0e-5 / 0.8574,
+            damping=0.2 * 0.8574,
         )
 
         self.model = builder.finalize()
@@ -144,9 +138,10 @@ class Example:
         )
 
         self.state_0 = self.model.state()
+        self.solver.reset(self.state_0)
         self.state_1 = self.model.state()
         self.control = self.model.control()
-        self.collision_pipeline = newton.CollisionPipeline(self.model)
+        self.collision_pipeline = newton.CollisionPipeline(self.model, include_static_kinematic_pairs=False)
         self.contacts = self.collision_pipeline.contacts()
         self._sim_step = wp.zeros(1, dtype=int, device=self.model.device)
 

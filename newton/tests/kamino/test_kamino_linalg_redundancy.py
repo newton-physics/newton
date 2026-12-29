@@ -63,7 +63,6 @@ class RedundantProblem:
         self.rows = wp.array(num_rows, dtype=wp.int32, device=device)
         self.D = wp.array(flat, dtype=wp.float32, device=device)
         self.D_in = flat.copy()
-        self.maxdim = maxdim
 
     def shifted_matrix(self, w: int) -> np.ndarray:
         n = self.dims[w]
@@ -74,37 +73,6 @@ class RedundantProblem:
         self.D.assign(self.D_in)
         shift.load(self.dim, self.row_offset, self.rows, self.D)
         shift.detect(reuse)
-
-    def regularize_and_factorize(self, eta: float, perms: list[np.ndarray] | None = None, padded: bool = False):
-        """
-        Adds ``eta`` times the diagonal to the matrices in-place, and returns the flat lower Cholesky factors
-        of the matrices, or of the matrices permuted by ``perms``, with the flat permutations and their inverses.
-        The factors have a row stride of their dimension, or of ``maxdim`` with NaN padding if ``padded``.
-        """
-        D = self.D.numpy()
-        L = np.full_like(D, np.nan) if padded else np.zeros_like(D)
-        perm = np.zeros(len(self.dims) * self.maxdim, dtype=np.int32)
-        inverse = np.zeros_like(perm)
-        for w, n in enumerate(self.dims):
-            vstart = w * self.maxdim
-            K = D[w, : n * n].reshape(n, n).astype(np.float64)
-            K += eta * np.diag(np.diag(K))
-            D[w, : n * n] = K.ravel()
-            p = np.arange(n) if perms is None else perms[w]
-            factor = np.linalg.cholesky(K[np.ix_(p, p)])
-            if padded:
-                L[w].reshape(self.maxdim, self.maxdim)[:n, :n] = factor
-            else:
-                L[w, : n * n] = factor.ravel()
-            perm[vstart : vstart + n] = p
-            inverse[vstart + p] = np.arange(n)
-        self.D.assign(D)
-        device = self.D.device
-        return (
-            wp.array(L, dtype=wp.float32, device=device),
-            wp.array(perm, dtype=wp.int32, device=device),
-            wp.array(inverse, dtype=wp.int32, device=device),
-        )
 
 
 class TestRedundantRowShift(NewtonTestCase):
@@ -298,8 +266,8 @@ class TestRedundantRowCheck(NewtonTestCase):
         flags[0, np.flatnonzero(flags[0])[0]] = 0
         self.assertTrue(self.check(flags)[0])
 
-    def test_06_reference_of_unchanged_rows(self):
-        """Check that valid rows failing the check pass the next checks, until they become dependent."""
+    def test_06_reference_of_eliminated_rows(self):
+        """Check that the rows kept by an elimination pass the next checks, until they become dependent."""
         rows = 24
         problem = RedundantProblem(dims=[rows], offsets=[0], num_rows=[rows], num_redundant=[0], device=self.device)
         shift = RedundantRowShift(1, rows, threshold=1e-5, check=True, device=self.device)
@@ -310,153 +278,130 @@ class TestRedundantRowCheck(NewtonTestCase):
             D = np.eye(rows) - (1.0 - eigenvalue) * np.outer(v, v)
             problem.D_in[0, : rows * rows] = D.astype(np.float32).ravel()
 
-        # Check that the valid rows fail, and that the elimination keeps them as the reference
+        # Check that the elimination keeps the valid rows, with their eigenvalue below the threshold as reference
         set_eigenvalue(8e-6)
         problem.detect(shift)
         self.assertEqual(int(shift.shifted.numpy().sum()), 0)
-        problem.detect(shift, reuse=True)
-        self.assertGreater(int(shift.pivot_rows.numpy()[0]), 0)
-        eigenvalue = float(shift._eigenvalue.numpy()[0])
-        self.assertGreater(eigenvalue, 0.0)
-        self.assertLess(eigenvalue, 1e-5)
-        self.assertEqual(float(shift._reference.numpy()[0]), eigenvalue)
+        reference = float(shift._reference.numpy()[0])
+        self.assertGreater(reference, 0.0)
+        self.assertLess(reference, 1e-5)
 
-        # Check that the same rows now pass, also with a smaller eigenvalue, but not once they become dependent
+        # Check that the same rows pass, also with a smaller eigenvalue, but not once they become dependent
         for value, passes in ((8e-6, True), (4e-6, True), (0.0, False)):
             with self.subTest(eigenvalue=value):
                 set_eigenvalue(value)
                 problem.detect(shift, reuse=True)
                 self.assertEqual(int(shift.pivot_rows.numpy()[0]) == 0, passes)
+
+        # Check that the new elimination drops the dependent row and updates the reference
         self.assertEqual(int(shift.shifted.numpy().sum()), 1)
-        self.assertEqual(float(shift._reference.numpy()[0]), 0.0)
+        self.assertGreater(float(shift._reference.numpy()[0]), 1e-5)
 
+    def test_07_dependence_below_the_regularization(self):
+        """Check that kept rows with a limit eigenvalue below the check regularization fail once dependent."""
+        # NOTE: The estimate of the eigenvalue of a singular block is within a fraction of the regularization only
+        # for small blocks, whose float32 entries are exact.
+        rows = 2
+        problem = RedundantProblem(dims=[rows], offsets=[0], num_rows=[rows], num_redundant=[0], device=self.device)
+        shift = RedundantRowShift(1, rows, threshold=1e-7, check=True, device=self.device)
+        for eigenvalue, eliminate in ((5e-7, True), (0.0, False)):
+            D = np.eye(rows) - 0.5 * (1.0 - eigenvalue) * np.ones((rows, rows))
+            problem.D_in[0, : rows * rows] = D.astype(np.float32).ravel()
+            problem.detect(shift, reuse=not eliminate)
+            if eliminate:
+                self.assertEqual(int(shift.shifted.numpy().sum()), 0)
+        self.assertEqual(int(shift.pivot_rows.numpy()[0]), rows)
 
-class TestRedundantRowFactorCheck(NewtonTestCase):
-    def setUp(self):
-        if not test_context.setup_done:
-            setup_tests(clear_cache=False)
-        self.device = test_context.device
-        self.problem = RedundantProblem(
-            dims=[30, 40, 50], offsets=[4, 0, 10], num_rows=[20, 30, 36], num_redundant=[3, 5, 6], device=self.device
+    def test_08_diagonal_below_the_regularization(self):
+        """Check that a kept row with a diagonal below the check regularization passes the next checks."""
+        problem = RedundantProblem(dims=[1], offsets=[0], num_rows=[1], num_redundant=[0], device=self.device)
+        shift = RedundantRowShift(1, 1, threshold=1e-8, check=True, device=self.device)
+        problem.D_in[0, 0] = 1e-14
+        problem.detect(shift)
+        self.assertEqual(int(shift.shifted.numpy().sum()), 0)
+        problem.detect(shift, reuse=True)
+        self.assertEqual(int(shift.pivot_rows.numpy()[0]), 0)
+
+    def test_09_scratch_of_the_caller(self):
+        """Check that the checks give the same result in wider scratch arrays of the caller, whatever their content."""
+        problem = self.problem
+        size = (problem.max_rows + 7) ** 2
+        factor = wp.full((3, size), np.nan, dtype=wp.float32, device=self.device)
+        block = wp.full((3, size), np.nan, dtype=wp.float32, device=self.device)
+        shift = RedundantRowShift(
+            3,
+            problem.max_rows,
+            threshold=1e-5,
+            check=True,
+            factor_scratch=factor,
+            block_scratch=block,
+            device=self.device,
         )
+        self.assertIs(shift._factor, factor)
+        self.assertIs(shift._ordered_block, block)
+        problem.detect(shift)
+        np.testing.assert_array_equal(shift.shifted.numpy(), self.reference)
+        np.testing.assert_array_equal(shift._reference.numpy(), self.shift._reference.numpy())
 
-        setup_test_output(self)
-        self.setup_shift(seed=5)
-
-    def setup_shift(self, seed: int):
-        """Detects the shifted rows of the problem, and draws the permutations of the factors."""
-        problem = self.problem
-        worlds = len(problem.dims)
-        self.vio = wp.array([w * problem.maxdim for w in range(worlds)], dtype=wp.int32, device=self.device)
-        self.shift = RedundantRowShift(
-            worlds, problem.max_rows, threshold=1e-5, max_dim=problem.maxdim, device=self.device
-        )
-        problem.detect(self.shift)
-        self.reference = self.shift.shifted.numpy().copy()
-        rng = np.random.default_rng(seed)
-        self.perms = [rng.permutation(n) for n in problem.dims]
-
-    def check(self, flags: np.ndarray, permuted: bool = False, eta: float = 1e-5, padded: bool = False) -> np.ndarray:
-        """Shifts the given rows of the original matrices, factorizes them, and returns the worlds failing the check."""
-        problem = self.problem
-        problem.D.assign(problem.D_in)
-        self.shift.shifted.assign(flags)
-        self.shift.load(problem.dim, problem.row_offset, problem.rows, problem.D)
-        self.shift.shift()
-        L, perm, inverse = problem.regularize_and_factorize(eta, self.perms if permuted else None, padded)
-        ld = wp.full(len(problem.dims), problem.maxdim, dtype=wp.int32, device=self.device) if padded else problem.dim
-        self.shift.check_factor(self.vio, L, ld, perm if permuted else None, inverse if permuted else None)
-        pivot_rows = self.shift.pivot_rows.numpy()
-        np.testing.assert_array_equal(pivot_rows, np.where(pivot_rows > 0, problem.num_rows, 0))
-        np.testing.assert_array_equal(self.shift.refactor_dim.numpy(), np.where(pivot_rows > 0, problem.dims, 0))
-        return pivot_rows > 0
-
-    def test_00_valid_rows_pass(self):
-        """Check that the rows shifted by the elimination pass the check, with and without permuted factors."""
-        for permuted in (False, True):
-            with self.subTest(permuted=permuted):
-                np.testing.assert_array_equal(self.check(self.reference, permuted), [False] * 3)
-
-    def test_01_dependent_kept_rows_fail(self):
-        """Check that keeping a redundant row makes the kept rows dependent and fails the check."""
-        rng = np.random.default_rng(1)
-        for permuted in (False, True):
-            with self.subTest(permuted=permuted):
-                flags = self.reference.copy()
-                for w in range(3):
-                    flags[w, rng.choice(np.flatnonzero(flags[w]))] = 0
-                np.testing.assert_array_equal(self.check(flags, permuted), [True] * 3)
-
-    def test_02_independent_shifted_rows_fail(self):
-        """Check that shifting a kept row, which is independent of the other kept rows, fails the check."""
-        rng = np.random.default_rng(2)
-        for permuted in (False, True):
-            with self.subTest(permuted=permuted):
-                flags = self.reference.copy()
-                for w in range(3):
-                    kept = np.flatnonzero(flags[w, : self.problem.num_rows[w]] == 0)
-                    flags[w, rng.choice(kept)] = 1
-                np.testing.assert_array_equal(self.check(flags, permuted), [True] * 3)
-
-    def test_03_eliminate_failed_worlds(self):
-        """Check that only the worlds failing the check are eliminated again, which restores their shifts."""
-        problem = self.problem
+        # Check that keeping a redundant row still fails the check, and that the valid rows pass it again
         flags = self.reference.copy()
         flags[1, np.flatnonzero(flags[1])[0]] = 0
-        np.testing.assert_array_equal(self.check(flags), [False, True, False])
-        D_checked = problem.D.numpy().copy()
-        self.shift.eliminate()
-        np.testing.assert_array_equal(self.shift.shifted.numpy(), self.reference)
+        shift.shifted.assign(flags)
+        problem.detect(shift, reuse=True)
+        np.testing.assert_array_equal(shift.pivot_rows.numpy() > 0, [False, True, False])
+        np.testing.assert_array_equal(shift.shifted.numpy(), self.reference)
+        problem.detect(shift, reuse=True)
+        np.testing.assert_array_equal(shift.pivot_rows.numpy(), [0, 0, 0])
 
-        # Only the diagonal of the restored row changes, by its original value
-        difference = problem.D.numpy().astype(np.float64) - D_checked
-        row = problem.offsets[1] + np.flatnonzero(flags[1] != self.reference[1])[0]
-        expected = np.zeros_like(difference)
-        expected[1, row * (problem.dims[1] + 1)] = problem.D_in[1, row * (problem.dims[1] + 1)]
-        np.testing.assert_allclose(difference, expected, rtol=1e-6, atol=0.0)
+        # Check that loading matrices overlapping the scratch is rejected, but not empty ones
+        with self.assertRaises(ValueError):
+            shift.load(problem.dim, problem.row_offset, problem.rows, factor)
+        empty = wp.array(ptr=factor.ptr + 4, shape=(3, 0), dtype=wp.float32, device=self.device)
+        no_rows = wp.zeros(3, dtype=wp.int32, device=self.device)
+        shift.load(problem.dim, problem.row_offset, no_rows, empty)
 
-    def test_04_reference_of_unchanged_rows(self):
-        """Check that valid rows failing due to the other rows pass the next checks, until they become dependent."""
-        self.problem = RedundantProblem(
-            dims=[40], offsets=[4], num_rows=[24], num_redundant=[4], device=self.device, coupling=1e-2
-        )
-        self.setup_shift(seed=4)
-        reference = self.reference
-        for permuted in (False, True):
-            with self.subTest(permuted=permuted):
-                self.shift.reset()
-                self.shift._initialized.fill_(1)
+        # Check the overlap of strided matrices from their strides, rejecting a transposed matrix overlapping the
+        # scratch but not an adjacent one
+        pool = wp.zeros(16, dtype=wp.float32, device=self.device)
+        rows = wp.full(2, 2, dtype=wp.int32, device=self.device)
+        offsets = wp.zeros(2, dtype=wp.int32, device=self.device)
+        transposed = pool[:8].reshape((4, 2)).transpose()
+        for start, overlaps in ((4, True), (8, False)):
+            with self.subTest(scratch_start=start):
+                scratch = pool[start : start + 8].reshape((2, 4))
+                strided = RedundantRowShift(
+                    2, 2, threshold=1e-5, check=True, factor_scratch=scratch, device=self.device
+                )
+                if overlaps:
+                    with self.assertRaises(ValueError):
+                        strided.load(rows, offsets, rows, transposed, shift_matrix=False)
+                else:
+                    strided.load(rows, offsets, rows, transposed, shift_matrix=False)
 
-                # Check that the valid rows fail, and that the elimination keeps them as the reference
-                self.assertTrue(self.check(reference, permuted, eta=1e-6)[0])
-                eigenvalue = float(self.shift._eigenvalue.numpy()[0])
-                self.assertGreater(eigenvalue, 0.0)
-                self.assertLess(eigenvalue, 1e-5)
-                self.shift.eliminate()
-                np.testing.assert_array_equal(self.shift.shifted.numpy(), reference)
-                self.assertEqual(float(self.shift._reference.numpy()[0]), eigenvalue)
+        # Check that scratch arrays without checks are rejected
+        with self.assertRaises(ValueError):
+            RedundantRowShift(3, problem.max_rows, threshold=1e-5, factor_scratch=factor, device=self.device)
 
-                # Check that the same rows now pass, but not with a kept redundant row
-                self.assertFalse(self.check(reference, permuted, eta=1e-6)[0])
-                flags = reference.copy()
-                flags[0, np.flatnonzero(flags[0])[0]] = 0
-                self.assertTrue(self.check(flags, permuted, eta=1e-6)[0])
-
-                # Check that a reset clears the reference
-                self.shift.reset()
-                self.shift._initialized.fill_(1)
-                self.assertTrue(self.check(reference, permuted, eta=1e-6)[0])
-
-    def test_05_padded_factor_stride(self):
-        """Check that the padding of factors stored with a row stride larger than their dimension is ignored."""
-        rng = np.random.default_rng(2)
-        flags = self.reference.copy()
-        for w in range(3):
-            flags[w, rng.choice(np.flatnonzero(flags[w, : self.problem.num_rows[w]] == 0))] = 1
-        for permuted in (False, True):
-            with self.subTest(permuted=permuted):
-                np.testing.assert_array_equal(self.check(self.reference, permuted, padded=True), [False] * 3)
-                np.testing.assert_array_equal(self.check(flags, permuted, padded=True), [True] * 3)
+        # Check that scratch arrays empty, too small, of another batch size, or overlapping are rejected
+        rows = problem.max_rows
+        alias = wp.array(ptr=factor.ptr + 4, shape=(3, size - 1), dtype=wp.float32, device=self.device)
+        for name, factor_scratch, block_scratch in (
+            ("empty", wp.zeros((3, 0), dtype=wp.float32, device=self.device), block),
+            ("small", wp.zeros((3, rows * rows - 1), dtype=wp.float32, device=self.device), None),
+            ("batch", wp.zeros((2, rows * rows), dtype=wp.float32, device=self.device), None),
+            ("shared", factor, factor),
+            ("overlapping", factor, alias),
+        ):
+            with self.subTest(scratch=name), self.assertRaises(ValueError):
+                RedundantRowShift(
+                    3,
+                    rows,
+                    threshold=1e-5,
+                    check=True,
+                    factor_scratch=factor_scratch,
+                    block_scratch=block_scratch,
+                    device=self.device,
+                )
 
 
 if __name__ == "__main__":

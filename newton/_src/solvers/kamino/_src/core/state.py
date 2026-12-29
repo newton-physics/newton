@@ -18,6 +18,7 @@ from .size import SizeKamino
 ###
 
 __all__ = [
+    "JOINT_MULTIPLIER_ATTRIBUTES",
     "StateKamino",
 ]
 
@@ -119,20 +120,23 @@ class StateKamino:
 
     lambda_dyn_j: wp.array[wp.float32] | None = None
     """
-    Array of generalized joint dynamic constraint forces [N or N·m].
-    Shape of ``(sum_of_num_dynamic_joint_cts,)``.
+    Array of generalized joint dynamic constraint forces [N or N·m], one entry per
+    joint DoF. Each DoF has at most one dynamic constraint; DoFs without one hold zero.
+    Shape of ``(sum_of_num_joint_dofs,)``.
     """
 
     lambda_f_j: wp.array[wp.float32] | None = None
     """
-    Array of generalized joint Coulomb friction constraint forces [N or N·m].
-    Shape of ``(sum_of_num_friction_joint_cts,)``.
+    Array of generalized joint Coulomb friction constraint forces [N or N·m], one entry
+    per joint DoF. Each DoF has at most one friction constraint; DoFs without one hold zero.
+    Shape of ``(sum_of_num_joint_dofs,)``.
     """
 
     lambda_tau_j: wp.array[wp.float32] | None = None
     """
-    Array of generalized joint effort limited actuator constraint forces [N or N·m].
-    Shape of ``(sum_of_num_effort_joint_cts,)``.
+    Array of generalized joint effort limited actuator constraint forces [N or N·m], one
+    entry per joint DoF. Each DoF has at most one effort-limit constraint; DoFs without one
+    hold zero. Shape of ``(sum_of_num_joint_dofs,)``.
     """
 
     ###
@@ -309,38 +313,8 @@ class StateKamino:
             lambda_kin_j = wp.zeros(shape=(size.sum_of_num_kinematic_joint_cts,), dtype=wp.float32, device=device)
             state.joint_lambdas = lambda_kin_j
 
-        # Retrieve or allocate multipliers for joint dynamic constraints
-        if (
-            hasattr(state, "joint_lambdas_dyn")
-            and state.joint_lambdas_dyn is not None
-            and state.joint_lambdas_dyn.shape == (size.sum_of_num_dynamic_joint_cts,)
-        ):
-            lambda_dyn_j = state.joint_lambdas_dyn
-        else:
-            lambda_dyn_j = wp.zeros(shape=(size.sum_of_num_dynamic_joint_cts,), dtype=wp.float32, device=device)
-            state.joint_lambdas_dyn = lambda_dyn_j
-
-        # Retrieve or allocate multipliers for joint friction constraints
-        if (
-            hasattr(state, "joint_lambdas_f")
-            and state.joint_lambdas_f is not None
-            and state.joint_lambdas_f.shape == (size.sum_of_num_friction_joint_cts,)
-        ):
-            lambda_f_j = state.joint_lambdas_f
-        else:
-            lambda_f_j = wp.zeros(shape=(size.sum_of_num_friction_joint_cts,), dtype=wp.float32, device=device)
-            state.joint_lambdas_f = lambda_f_j
-
-        # Retrieve or allocate multipliers for effort-limit implicit-PD constraints
-        if (
-            hasattr(state, "joint_lambdas_tau")
-            and state.joint_lambdas_tau is not None
-            and state.joint_lambdas_tau.shape == (size.sum_of_num_effort_joint_cts,)
-        ):
-            lambda_tau_j = state.joint_lambdas_tau
-        else:
-            lambda_tau_j = wp.zeros(shape=(size.sum_of_num_effort_joint_cts,), dtype=wp.float32, device=device)
-            state.joint_lambdas_tau = lambda_tau_j
+        # Per-DoF multipliers for the joint dynamic, friction, and effort-limit constraints
+        lambda_dyn_j, lambda_f_j, lambda_tau_j = _joint_multiplier_dofs(model, state)
 
         # Optionally initialize the `joint_q_prev` array to match the current `joint_q`
         if initialize_state_prev:
@@ -420,3 +394,28 @@ class StateKamino:
 
         # Return the new newton.State object
         return state_newton
+
+
+###
+# Joint multiplier attributes
+###
+
+JOINT_MULTIPLIER_ATTRIBUTES = ("joint_lambdas_dyn", "joint_lambdas_f", "joint_lambdas_tau")
+"""Newton state attributes that hold the per-DoF dynamic, friction, and effort-limit multipliers."""
+
+
+def _joint_multiplier_dofs(model: Model, state: State) -> tuple[wp.array, ...]:
+    """Return the per-DoF multiplier arrays of ``state``, allocating any that are missing.
+
+    The arrays are allocated by :meth:`newton.Model.state` when the attributes are registered
+    through :meth:`SolverKamino.register_custom_attributes`. Otherwise they are allocated here,
+    which is not safe inside a CUDA graph capture.
+    """
+    arrays = []
+    for name in JOINT_MULTIPLIER_ATTRIBUTES:
+        array = getattr(state, name, None)
+        if not isinstance(array, wp.array) or array.shape != (model.joint_dof_count,):
+            array = wp.zeros(shape=(model.joint_dof_count,), dtype=wp.float32, device=model.device)
+            setattr(state, name, array)
+        arrays.append(array)
+    return tuple(arrays)

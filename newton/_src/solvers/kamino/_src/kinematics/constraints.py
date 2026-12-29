@@ -5,8 +5,6 @@
 Provides mechanisms to define and manage constraints and their associated input/output data.
 """
 
-from __future__ import annotations
-
 import numpy as np
 import warp as wp
 
@@ -33,7 +31,9 @@ __all__ = [
 # Module configs
 ###
 
-wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
+wp.set_module_options(
+    {"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False, "default_grid_stride": False}
+)
 
 
 ###

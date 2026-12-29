@@ -59,16 +59,6 @@ class TestWarpConfigCLI(unittest.TestCase):
         _apply_warp_config(parser, args)
         self.assertIs(wp.config.verify_fp, True)
 
-    def test_deprecated_log_config_keys_error(self):
-        """Deprecated log config keys should point users to log_level."""
-        for key in ("quiet", "verbose"):
-            with self.subTest(key=key):
-                parser, args = self._parse("--warp-config", f"{key}=True")
-                stderr = io.StringIO()
-                with self.assertRaises(SystemExit), contextlib.redirect_stderr(stderr):
-                    _apply_warp_config(parser, args)
-                self.assertIn(f"invalid --warp-config key '{key}': use 'log_level' instead", stderr.getvalue())
-
     def test_none_override(self):
         """None values should be accepted."""
         parser, args = self._parse("--warp-config", "cache_kernels=None")

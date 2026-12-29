@@ -3,8 +3,9 @@
 
 """Utilities for working with the Universal Scene Description (USD) format.
 
-This module provides both low-level USD utility helpers and public schema
-resolver types used by :meth:`newton.ModelBuilder.add_usd`.
+This module provides low-level USD utility helpers, the public schema resolver
+types used by :meth:`newton.ModelBuilder.add_usd`, and the rigid-body mass
+resolution that importers share.
 """
 
 # ==================================================================================
@@ -77,4 +78,23 @@ __all__ += [
     "SchemaResolverMjc",
     "SchemaResolverNewton",
     "SchemaResolverPhysx",
+]
+
+
+# ==================================================================================
+# USD mass properties
+# ==================================================================================
+
+from ._src.usd._body_mass import (  # noqa: E402
+    MassAPIValues,
+    MassInputBody,
+    MassInputCollider,
+    resolve_mass_properties,
+)
+
+__all__ += [
+    "MassAPIValues",
+    "MassInputBody",
+    "MassInputCollider",
+    "resolve_mass_properties",
 ]

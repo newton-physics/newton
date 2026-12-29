@@ -7,8 +7,6 @@ Provides functions for generating and searching for unique keys for pairs and tr
 TODO: Add more detailed description and documentation.
 """
 
-from __future__ import annotations
-
 import warp as wp
 
 ###
@@ -27,7 +25,9 @@ __all__ = [
 # Module configs
 ###
 
-wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
+wp.set_module_options(
+    {"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False, "default_grid_stride": False}
+)
 
 
 ###

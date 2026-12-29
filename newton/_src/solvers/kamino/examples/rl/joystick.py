@@ -34,8 +34,6 @@ Keyboard layout (viewer window must have focus)::
     P      — reset
 """
 
-from __future__ import annotations
-
 # Python
 import dataclasses
 import logging

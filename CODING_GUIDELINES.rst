@@ -101,6 +101,38 @@ maturity. Follow the `experimental-feature documentation procedure
 <https://newton-physics.github.io/newton/latest/guide/development.html#experimental-features>`__
 for directive syntax and generated API documentation.
 
+Keep the core model solver-agnostic
+-----------------------------------
+
+:class:`~newton.Model`, :class:`~newton.ModelBuilder`, and the other core
+simulation types own data and behavior that every solver can rely on. They must
+not contain solver-specific code. In particular, core code must not:
+
+- import from a solver package such as ``newton._src.solvers.mujoco``;
+- look up or special-case custom attributes, custom frequencies, or namespaces
+  by solver-specific key, such as ``"mujoco:equality_constraint_target"``;
+- register a solver's custom attributes on its own, for example in
+  ``ModelBuilder.__init__``; or
+- publish solver-specific counts, offsets, or arrays on :class:`~newton.Model`
+  outside the generic custom-attribute and custom-frequency machinery.
+
+Solver-specific data lives in custom attributes and custom frequencies that the
+solver, its importers, or its authoring helpers register. Their lifecycle
+during :meth:`~newton.ModelBuilder.add_builder`,
+:meth:`~newton.ModelBuilder.add_world`, :meth:`~newton.ModelBuilder.replicate`,
+:meth:`~newton.ModelBuilder.collapse_fixed_joints`, and
+:meth:`~newton.ModelBuilder.finalize` must be expressed through declarative
+metadata, such as ``references`` or ``label_attribute``, or through callbacks
+declared on the attribute or frequency, such as
+``reference_value_transformer``, all implemented in the solver's own package.
+
+When the existing metadata or callbacks cannot express what a solver needs, or
+cannot express it efficiently, extend the generic mechanism instead of adding a
+special case. Prefer a declarative option when one covers the need; add a
+callback, such as a batched merge or collapse hook, when the behavior depends on
+solver semantics or must be vectorized to stay fast. Every extension must be
+documented and tested independently of the solver that motivated it.
+
 USD schema and importer support
 -------------------------------
 
@@ -115,6 +147,17 @@ extend Newton-owned schemas when needed, with compatible schema-package
 versions. Existing solver-native schemas such as ``mjc:*`` are also supported
 when parsed through OpenUSD without an Omniverse dependency. The normal path
 should require no Omniverse or additional vendor schema packages.
+
+Read visual material data from ``UsdShade`` with the USD Preview Surface
+shading model, or from ``UsdGeom`` display primvars. Do not add support for
+proprietary shading systems such as MDL or OmniPBR, whether in importers,
+exporters, viewers, or public data-model parameters. When an asset authors no
+supported shading, follow the usual USD visualization fallback and give visible
+shapes the mid-grey ``UsdPreviewSurface`` default ``diffuseColor``.
+
+Existing parsing of unsupported schema sources, such as OmniPBR parameter
+names, is frozen: do not extend it, and do not remove it as part of an
+unrelated change.
 
 Each feature must state its disposition: supported; deferred with explicit
 review acceptance, reason, issue, owner, and target milestone; or not applicable
@@ -300,10 +343,11 @@ assert it, for example with :meth:`~unittest.TestCase.assertWarns`.
 Logging
 -------
 
-Library code reports diagnostics, progress, and results through
+Library code and examples report diagnostics, progress, and results through
 :mod:`logging`, never with ``print()``; Ruff rejects ``print()`` in
-``newton/_src`` except where marked ``# noqa: T201``, such as in Warp kernels.
-Declare one logger per module and use it for every message:
+``newton/_src`` and ``newton/examples`` except where marked ``# noqa: T201``,
+such as in Warp kernels. Declare one logger per module and use it for every
+message:
 
 .. code-block:: python
 
@@ -331,6 +375,10 @@ for output a user would otherwise miss and use ``DEBUG`` for everything else.
 Once the application installs any handler, such as with
 :func:`logging.basicConfig`, Newton records go only to that handler.
 
+An example run as a script logs through the ``__main__`` logger, which is
+outside the ``newton`` logger tree. ``newton.examples.init()`` prints its
+records the same way, so an example needs no logging setup of its own.
+
 When writing a message:
 
 - pass values as arguments, as in ``logger.info("Loaded %s", path)``, so
@@ -340,7 +388,9 @@ When writing a message:
 - log one record per event, joining multi-line summaries into one message; and
 - do not add handlers, change levels, or call :func:`logging.basicConfig`;
   the application owns logging configuration, and the default output above
-  is set up once in ``newton/_src/diagnostics.py``.
+  is set up once in ``newton/_src/diagnostics.py``. The one exception is an
+  explicit application opt-in, such as ``ViewerGL(capture_logs=True)``,
+  whose handler only mirrors records and leaves the default output in place.
 
 Test log output with :meth:`~unittest.TestCase.assertLogs` on the ``newton``
 logger rather than by capturing stdout, which depends on how the test process
@@ -453,7 +503,10 @@ When reviewing a new or substantially changed public API, check that:
 - authorable features satisfy the schema and importer policy above;
 - optional parameters are keyword-only unless an established idiom justifies
   positional use;
-- reusable Warp-native math is placed at the appropriate ownership layer; and
+- reusable Warp-native math is placed at the appropriate ownership layer;
+- ``Model`` and ``ModelBuilder`` stay solver-agnostic, with solver-specific
+  behavior expressed through generic custom-attribute metadata or callbacks;
+  and
 - compatibility changes follow the deprecation policy and update generated API
   documentation.
 

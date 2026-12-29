@@ -1,0 +1,1 @@
+Fix body-pair contact reduction giving every shape its own group when the model registers a string per-shape custom attribute, such as a shape name. String attributes now split groups only when named in ``BodyPairReductionConfig.material_attributes``.

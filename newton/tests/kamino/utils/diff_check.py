@@ -5,8 +5,6 @@
 KAMINO: UNIT TESTS: Utils for running derivative checks with finite differences
 """
 
-from __future__ import annotations
-
 import logging
 from collections.abc import Callable
 

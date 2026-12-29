@@ -53,19 +53,6 @@ All importers will rotate the asset now to match the builder's ``up_axis`` (inst
 :meth:`newton.ModelBuilder.add_usd` accepts both file paths and URLs directly, so a separate
 ``resolve_usd_from_url()`` helper is usually unnecessary when migrating from ``warp.sim``.
 
-USD cables now use ``physics:restShapePoints`` and ``physics:restNormals`` as their simulated
-rest shape. Previously, rest points affected only material gains and rest normals were ignored.
-With both rest fields absent, the cable uses its initial geometry as its rest shape.
-Review assets that relied on rest fields being ignored: remove unwanted rest fields, or set
-them to the initial points and normals, to start relaxed. Separately, welded cable graphs now
-honor authored initial normals even without rest fields; earlier versions ignored those normals.
-Rest lengths now determine capsule size and mass volume weights. Explicit segment masses keep
-their authored values. Attachments follow native rod material endpoints, which can differ from
-the initial USD points when initial and rest segment lengths differ; see :ref:`usd_parsing`
-for the supported subset.
-These changes affect the experimental deformable importer, so they do not require a deprecation
-period under Newton's :doc:`compatibility policy <guide/compatibility>`.
-
 The MJCF importer from Warp sim only uses the ``geom_density`` defined in the MJCF for sphere and box shapes but ignores these definitions for other shape types (which will receive the default density specified by the ``density`` argument to ``wp.sim.parse_mjcf``). The Newton MJCF importer now considers the ``geom_density`` for all shape types. This change may yield to different simulation results and may require tuning contact and other simulation parameters to achieve similar results in Newton compared to Warp sim.
 
 
@@ -101,30 +88,6 @@ For public ``FREE``, ``DISTANCE``, and ``ROD`` joints, :attr:`newton.State.joint
 stores the child-COM twist in the joint parent frame, while
 :attr:`newton.Control.joint_f` stores the world-frame COM wrench
 ``(f_world, tau_com_world)``.
-
-Rod joints now use seven ``joint_q`` coordinates for relative position and
-orientation and six ``joint_qd`` entries for relative linear and angular
-velocity. Their material-axis order is ``[shear_x, shear_y, stretch_z,
-bend_x, bend_y, twist_z]``. Migrate old ``[stretch, shear, bend, twist]``
-offsets ``[0, 1, 2, 3]`` to ``[2, (0, 1), (3, 4), 5]``, and use
-:attr:`newton.Model.joint_q_start` and
-:attr:`newton.Model.joint_qd_start` to locate each Rod slice.
-
-Rod angular rest is stored in :attr:`newton.Model.joint_rest_q`; after
-editing it, call :meth:`newton.solvers.SolverVBD.notify_model_changed` with
-:attr:`newton.ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES`. Editing
-:attr:`newton.Model.body_q` no longer changes angular rest.
-
-Code that wrote the old bend offset ``qd_start + 2`` now silently sets stretch.
-The shear/bend isotropy check cannot detect every outdated offset; audit
-direct Rod ``joint_target_ke``/``joint_target_kd`` indexing.
-
-:func:`newton.eval_fk` now reconstructs Rod body state from ``joint_q`` and
-``joint_qd`` like free joints.
-:class:`newton.solvers.SolverVBD` advances Rod bodies in maximal coordinates
-without updating these arrays. Before calling ``eval_fk`` during the simulation,
-exclude the rod articulations with ``mask``/``indices`` or use
-:func:`newton.eval_ik` to update the coordinate arrays passed to ``eval_fk``.
 
 +------------------------------------------------------------------+-----------------------------------------------------------------------------------------------------------------------+
 | **warp.sim**                                                     | **Newton**                                                                                                            |
@@ -219,12 +182,6 @@ translation for free joints), matching ``joint_q``. Migration notes coming from 
   ``target_pos_indices`` defaults to ``pos_indices`` and can be omitted. Keep an explicit
   ``target_pos_indices`` mapping for custom target buffers that use different indices.
 
-Newton 1.8 removes ``newton.use_coord_layout_targets`` and the legacy DOF-shaped position-target
-layout, deprecated in 1.5. Remove assignments to the flag and reads of
-``Model.use_coord_layout_targets``. Replace DOF-based position-target indices with coordinate
-indices, and replace raw Euler-angle targets for ball/free/distance joints with unit
-quaternions. ``Model.joint_target_q_start`` remains an alias for ``Model.joint_q_start``.
-
 
 ``ModelBuilder``
 ----------------
@@ -288,9 +245,6 @@ Create a :class:`~newton.CollisionPipeline` and its contacts buffer before stepp
     pipeline = newton.CollisionPipeline(model)
     contacts = pipeline.contacts()
     pipeline.collide(state, contacts)
-
-The compatibility helpers ``Model.contacts()`` and ``Model.collide()``, deprecated in
-Newton 1.5, were removed in Newton 1.9.
 
 
 Renderers

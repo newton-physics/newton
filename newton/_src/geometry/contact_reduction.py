@@ -209,13 +209,6 @@ _POLYHEDRON_NORMALS_DATA = {
 _face_normals_mat_type = wp.types.matrix(shape=(NUM_NORMAL_BINS, 3), dtype=wp.float32)
 FACE_NORMALS = _face_normals_mat_type(*_POLYHEDRON_NORMALS_DATA[NORMAL_BINNING_POLYHEDRON])
 
-# Backward-compatible alias used by tests.
-DODECAHEDRON_FACE_NORMALS = (
-    _face_normals_mat_type(*_DODECAHEDRON_NORMALS)
-    if NORMAL_BINNING_POLYHEDRON == "dodecahedron"
-    else wp.types.matrix(shape=(12, 3), dtype=wp.float32)(*_DODECAHEDRON_NORMALS)
-)
-
 
 @wp.func
 def get_face_normal(face_idx: int) -> wp.vec3:

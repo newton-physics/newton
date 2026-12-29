@@ -2,66 +2,70 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from .actuator import Actuator
-from .batteries import BatteryBase, BatteryConstantResistance
 from .clamping import (
     ClampingBase,
     ClampingCurrentDuty,
-    ClampingDCMotor,
+    ClampingEffortSpeed,
     ClampingMaxEffort,
     ClampingPositionBased,
 )
-from .drives import (
-    DriveBase,
-    DriveNeuralGRU,
-    DriveNeuralLSTM,
-    DriveNeuralMLP,
-    DrivePD,
-    DrivePID,
+from .command_interfaces import (
+    CommandInterfaceBase,
+    CommandInterfaceDelay,
 )
-from .input_processors import (
-    InputProcessorBase,
-    InputProcessorDelay,
-    InputProcessorEncoder,
+from .controls import (
+    ActuatorControlBase,
+    ActuatorControlNeuralGRU,
+    ActuatorControlNeuralLSTM,
+    ActuatorControlNeuralMLP,
+    ActuatorControlPD,
+    ActuatorControlPID,
 )
 from .joint_space_response import JointSpaceResponse
 from .motor_dc import MotorDC
-from .space import DriveOutputSpace
+from .power_supplies import PowerSupplyBase, PowerSupplyBattery, PowerSupplyDCSource
+from .sensors import ActuatorSensorBase, ActuatorSensorEncoder
+from .space import OutputSpace
+from .transmissions import TransmissionBase, TransmissionDirect, TransmissionFixed
 from .usd_parser import (
     ActuatorParsed,
-    BatteryParsed,
     ComponentKind,
     SchemaNames,
+    get_actuator_schemas,
     parse_actuator_prim,
-    parse_battery_prim,
     register_actuator_component,
 )
 
 __all__ = [
     "Actuator",
+    "ActuatorControlBase",
+    "ActuatorControlNeuralGRU",
+    "ActuatorControlNeuralLSTM",
+    "ActuatorControlNeuralMLP",
+    "ActuatorControlPD",
+    "ActuatorControlPID",
     "ActuatorParsed",
-    "BatteryBase",
-    "BatteryConstantResistance",
-    "BatteryParsed",
+    "ActuatorSensorBase",
+    "ActuatorSensorEncoder",
     "ClampingBase",
     "ClampingCurrentDuty",
-    "ClampingDCMotor",
+    "ClampingEffortSpeed",
     "ClampingMaxEffort",
     "ClampingPositionBased",
+    "CommandInterfaceBase",
+    "CommandInterfaceDelay",
     "ComponentKind",
-    "DriveBase",
-    "DriveNeuralGRU",
-    "DriveNeuralLSTM",
-    "DriveNeuralMLP",
-    "DriveOutputSpace",
-    "DrivePD",
-    "DrivePID",
-    "InputProcessorBase",
-    "InputProcessorDelay",
-    "InputProcessorEncoder",
     "JointSpaceResponse",
     "MotorDC",
+    "OutputSpace",
+    "PowerSupplyBase",
+    "PowerSupplyBattery",
+    "PowerSupplyDCSource",
     "SchemaNames",
+    "TransmissionBase",
+    "TransmissionDirect",
+    "TransmissionFixed",
+    "get_actuator_schemas",
     "parse_actuator_prim",
-    "parse_battery_prim",
     "register_actuator_component",
 ]

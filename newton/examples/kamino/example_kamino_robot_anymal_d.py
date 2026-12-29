@@ -12,7 +12,7 @@ Success criteria:
   ground.
 
 Runs:
-- `python -m newton.examples kamino_robot_anymal_d --use-kamino-contacts`
+- `python -m newton.examples kamino_robot_anymal_d`
 - `python -m newton.examples kamino_robot_anymal_d --world-count 16`
 """
 
@@ -34,7 +34,6 @@ class Example:
         self.sim_dt = self.frame_dt / self.sim_substeps
         self.sim_time = 0.0
         self.world_count = args.world_count if args else 1
-        self.use_kamino_contacts = args.use_kamino_contacts if args else False
         self.dynamics_solver = args.dynamics_solver if args else "padmm"
         self.viewer = viewer
         self.device = wp.get_device()
@@ -82,25 +81,17 @@ class Example:
 
         # Create the Kamino solver for the given model
         self.config = newton.solvers.SolverKamino.Config.from_model(self.model, dynamics_solver=self.dynamics_solver)
-        self.config.use_collision_detector = self.use_kamino_contacts
         if self.dynamics_solver == "padmm":
             self.config.padmm.warmstart_mode = "none"
         configure_ldl(self.config, args)
         self.solver = newton.solvers.SolverKamino(self.model, config=self.config)
 
-        # Create state and control data containers
+        # Create state, control, and contacts data containers
         self.state_0 = self.model.state()
         self.state_1 = self.model.state()
         self.control = self.model.control()
-
-        # Configure CD components based on whether we want to use Kamino's
-        # internal contact solver or Newton's collision pipeline
-        if not self.use_kamino_contacts:
-            self.collision_pipeline = newton.CollisionPipeline(self.model)
-            self.contacts = self.collision_pipeline.contacts()
-        else:
-            self.collision_pipeline = None
-            self.contacts = newton.CollisionPipeline(self.model).contacts()
+        self.collision_pipeline = newton.CollisionPipeline(self.model)
+        self.contacts = self.collision_pipeline.contacts()
         self.solver_observables = self.solver.observables(
             contacts=self.contacts, kinds={self.solver.ObservableKind.CONTACT_F}
         )
@@ -142,25 +133,15 @@ class Example:
         for _ in range(self.sim_substeps):
             self.state_0.clear_forces()
             self.viewer.apply_forces(self.state_0)
-            if not self.use_kamino_contacts:
-                self.collision_pipeline.collide(self.state_0, self.contacts)
-                self.solver.step(
-                    self.state_0,
-                    self.state_1,
-                    self.control,
-                    self.contacts,
-                    self.sim_dt,
-                    observables=self.solver_observables,
-                )
-            else:
-                self.solver.step(
-                    self.state_0,
-                    self.state_1,
-                    self.control,
-                    self.contacts,
-                    self.sim_dt,
-                    observables=self.solver_observables,
-                )
+            self.collision_pipeline.collide(self.state_0, self.contacts)
+            self.solver.step(
+                self.state_0,
+                self.state_1,
+                self.control,
+                self.contacts,
+                self.sim_dt,
+                observables=self.solver_observables,
+            )
             self.state_0, self.state_1 = self.state_1, self.state_0
 
     def step(self):
@@ -208,7 +189,7 @@ class Example:
         # Only check velocities on CUDA, where example tests run enough frames to settle.
         # Short CPU smoke runs may still be falling when they finish.
         if self.device.is_cuda:
-            # Relaxed from 0.1 - unified pipeline has residual velocities up to ~0.2
+            # Relaxed from 0.1 - residual velocities up to ~0.2
             newton.examples.test_body_state(
                 self.model,
                 self.state_0,
@@ -222,7 +203,6 @@ class Example:
         parser = newton.examples.create_parser()
         add_ldl_arguments(parser)
         newton.examples.add_world_count_arg(parser)
-        newton.examples.add_kamino_contacts_arg(parser)
         parser.add_argument(
             "--dynamics-solver",
             choices=("padmm", "lox"),
@@ -230,7 +210,6 @@ class Example:
             help="Kamino dynamics solver to use.",
         )
         parser.set_defaults(world_count=1)
-        parser.set_defaults(use_kamino_contacts=True)
         return parser
 
 

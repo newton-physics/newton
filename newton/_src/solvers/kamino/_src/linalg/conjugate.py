@@ -21,7 +21,9 @@ from .sparse_operator import BlockSparseLinearOperators
 from .types import IndexType, ScalarType
 
 # No need to auto-generate adjoint code for linear solvers
-wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
+wp.set_module_options(
+    {"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False, "default_grid_stride": False}
+)
 
 # based on the warp.optim.linear implementation
 
@@ -411,7 +413,14 @@ def less_than_op(i: wp.int32, threshold: wp.int32) -> wp.float32:
 def make_dot_kernel(tile_size: int, maxdim: int):
     num_tiles = (maxdim + tile_size - 1) // tile_size
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def dot(
         a: wp.array2d[Any],
         b: wp.array2d[Any],
@@ -583,8 +592,8 @@ class ConjugateSolver(Generic[ScalarType, IndexType]):
             raise ValueError("Mi must be a BatchedLinearOperator or None")
         if A.vio is None:
             raise ValueError("BatchedLinearOperator must have vio set (vector index offsets per world).")
-        if A.total_vec_size <= 0:
-            raise ValueError("BatchedLinearOperator must have total_vec_size > 0.")
+        if A.total_vec_size < 0:
+            raise ValueError("BatchedLinearOperator must have total_vec_size >= 0.")
         if Mi is not None and Mi.total_vec_size != A.total_vec_size:
             raise ValueError(
                 f"Preconditioner total_vec_size ({Mi.total_vec_size}) must match "
@@ -613,9 +622,16 @@ class ConjugateSolver(Generic[ScalarType, IndexType]):
         self.callback = callback
         self.use_graph = use_graph
 
-        self.dot_tile_size = min(2048, 2 ** math.ceil(math.log(self.maxdims, 2)))
-        self.tiled_dot_kernel = make_dot_kernel(self.dot_tile_size, self.maxdims)
+        self.dot_tile_size = min(2048, 2 ** math.ceil(math.log(max(self.maxdims, 1), 2)))
+        self.tiled_dot_kernel = make_dot_kernel(self.dot_tile_size, max(self.maxdims, 1))
         self._allocate()
+
+    def _solve_empty(self):
+        """Report a converged solve for systems without any row."""
+        self.cur_iter.zero_()
+        self.dot_product.zero_()
+        self.atol_sq.zero_()
+        return self.cur_iter, self.dot_product[0], self.atol_sq
 
     def _allocate(self):
         self.residual: wp.array[ScalarType] = wp.empty((self.n_worlds), dtype=self.scalar_type, device=self.device)
@@ -634,7 +650,7 @@ class ConjugateSolver(Generic[ScalarType, IndexType]):
             )
         else:
             self.dot_partial_sums: wp.array3d[ScalarType] = wp.zeros(
-                (2, self.n_worlds, (self.maxdims + 1) // 2), dtype=self.scalar_type, device=self.device
+                (2, self.n_worlds, max(1, (self.maxdims + 1) // 2)), dtype=self.scalar_type, device=self.device
             )
             self.dot_product = self.dot_partial_sums[:, :, 0]
 
@@ -733,6 +749,8 @@ class CGSolver(ConjugateSolver[ScalarType, IndexType]):
             if self.world_active is None:
                 raise ValueError("Error, world_active must be provided either to constructor or to solve()")
             world_active = self.world_active
+        if self.total_vec_size == 0:
+            return self._solve_empty()
 
         r, z = self.r_and_z[0], self.r_and_z[1]
         r_norm_sq: wp.array[ScalarType] = self.dot_product[0]
@@ -853,6 +871,8 @@ class CRSolver(ConjugateSolver[ScalarType, IndexType]):
             if self.world_active is None:
                 raise ValueError("Error, world_active must be provided either to constructor or to solve()")
             world_active = self.world_active
+        if self.total_vec_size == 0:
+            return self._solve_empty()
 
         # named views
         r, z = self.r_and_z[0], self.r_and_z[1]

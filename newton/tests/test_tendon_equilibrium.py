@@ -82,9 +82,7 @@ def build_atwood_equal_weights(mass=2.0, pulley_mass=0.5, pulley_radius=0.15):
             mu=10.0,
             offset=(0.0, 0.0, 0.0),
             axis=axis,
-            compliance=1.0e-6,
-            damping=0.1,
-            rest_length=-1.0,
+            material_length=-1.0,
         )
     )
     route.append(
@@ -93,12 +91,10 @@ def build_atwood_equal_weights(mass=2.0, pulley_mass=0.5, pulley_radius=0.15):
             guide_type=int(TendonGuideType.ANCHOR),
             offset=(0.0, 0.0, 0.08),
             axis=axis,
-            compliance=1.0e-6,
-            damping=0.1,
-            rest_length=-1.0,
+            material_length=-1.0,
         )
     )
-    builder.add_tendon(route)
+    builder.add_tendon(route, compliance=1.0e-6, damping=0.1)
 
     return builder.finalize(), left, right, pulley
 

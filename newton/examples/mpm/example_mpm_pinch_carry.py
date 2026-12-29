@@ -29,6 +29,7 @@ Runs:
 from __future__ import annotations
 
 import argparse
+import logging
 
 import numpy as np
 import warp as wp
@@ -36,6 +37,8 @@ import warp as wp
 import newton
 import newton.examples
 from newton.solvers import SolverImplicitMPM
+
+logger = logging.getLogger(__name__)
 
 # Pad half extents [m]: 18 mm wide (x), 10 mm thick (y, the squeeze axis), 18 mm tall (z).
 PAD_HALF_EXTENTS = (0.009, 0.005, 0.009)
@@ -276,11 +279,16 @@ class Example:
         }
         self.records.append(row)
         if self.verbose:
-            print(
-                f"t={row['time']:5.2f} s  {row['phase']:<12s}  object z={1000 * row['object_height']:6.1f} mm  "
-                f"vs pads {1000 * row['relative_height']:+6.1f} mm  squeeze {row['squeeze']:7.3f} N  "
-                f"sigma_yy {row['stress']:+8.1f} Pa  Fe_yy-1 {row['compression']:+.3f}",
-                flush=True,
+            logger.info(
+                "t=%5.2f s  %-12s  object z=%6.1f mm  vs pads %+6.1f mm  squeeze %7.3f N  "
+                "sigma_yy %+8.1f Pa  Fe_yy-1 %+.3f",
+                row["time"],
+                row["phase"],
+                1000 * row["object_height"],
+                1000 * row["relative_height"],
+                row["squeeze"],
+                row["stress"],
+                row["compression"],
             )
 
     def render(self):
@@ -313,15 +321,15 @@ class Example:
             raise AssertionError("The pads still grip the object after opening")
 
     def summarize(self):
-        """Print the grip at the end of each phase and whether the object was carried."""
+        """Log the grip at the end of each phase and whether the object was carried."""
         if not self.verbose or not self.records:
             return
-        print("\nphase          end [s]  object vs pads [mm]  squeeze [N]  sigma_yy [Pa]  Fe_yy-1")
+        lines = ["phase          end [s]  object vs pads [mm]  squeeze [N]  sigma_yy [Pa]  Fe_yy-1"]
         for name in self.phase_names:
             rows = [r for r in self.records if r["phase"] == name]
             if rows:
                 r = rows[-1]
-                print(
+                lines.append(
                     f"{name:<12s}  {r['time']:7.2f}  {1000 * r['relative_height']:+18.1f}  {r['squeeze']:11.3f}  "
                     f"{r['stress']:+13.1f}  {r['compression']:+.3f}"
                 )
@@ -329,9 +337,12 @@ class Example:
         # Non-finite heights also count as dropped.
         dropped = next((r for r in lifted if not r["relative_height"] >= -0.01), None)
         if dropped is None:
-            print("\nResult: the object stayed gripped until release.")
+            lines.append("Result: the object stayed gripped until release.")
         else:
-            print(f"\nResult: the object dropped out of the grip at t={dropped['time']:.2f} s ({dropped['phase']}).")
+            lines.append(
+                f"Result: the object dropped out of the grip at t={dropped['time']:.2f} s ({dropped['phase']})."
+            )
+        logger.info("%s", "\n".join(lines))
 
     @staticmethod
     def create_particles(args):

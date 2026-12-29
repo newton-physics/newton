@@ -32,7 +32,7 @@ __all__ = ["LDLBlockSparseSolver"]
 # Module configs
 ###
 
-wp.set_module_options({"enable_backward": False})
+wp.set_module_options({"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False})
 
 
 ###
@@ -244,7 +244,7 @@ def _make_solve_kernel(forward: bool, serial: bool, per_world_rows: bool):
     """Specialize triangular substitution for direction, scheduling, and RHS storage."""
     rhs = rhs_array_type(per_world_rows)
 
-    @wp.kernel(module="unique")
+    @wp.kernel(module="unique", module_options={"deterministic": wp.DeterministicMode.NOT_GUARANTEED})
     def solve_kernel(
         pivots: wp.array[wp.int32],
         offset: int,
@@ -326,7 +326,7 @@ def _make_diagonal_kernel(per_world_rows: bool):
     """Specialize diagonal scaling for flat or per-world-row RHS storage."""
     rhs = rhs_array_type(per_world_rows)
 
-    @wp.kernel(module="unique")
+    @wp.kernel(module="unique", module_options={"deterministic": wp.DeterministicMode.NOT_GUARANTEED})
     def solve_diagonal(
         worlds: wp.array[wp.int32],
         rows: wp.array2d[wp.int32],
@@ -812,9 +812,19 @@ class LDLBlockSparseSolver(DirectSolver):
             device=self.device,
         )
 
-    def _solve_impl(self, b: wp.array[wp.float32], x: wp.array[wp.float32]) -> None:
+    def _solve_impl(
+        self, b: wp.array[wp.float32], x: wp.array[wp.float32], active_dim: wp.array[wp.int32] | None = None
+    ) -> None:
         """Solve one packed vector per world using the current L D L transpose factors."""
-        self.solve_matrix(b, x, offsets=self.operator.info.vio, strides=self._ones, columns=self._ones, max_columns=1)
+        self.solve_matrix(
+            b,
+            x,
+            offsets=self.operator.info.vio,
+            strides=self._ones,
+            columns=self._ones,
+            max_columns=1,
+            active_dim=active_dim,
+        )
 
     def _solve_inplace_impl(self, x: wp.array[wp.float32]) -> None:
         """Replace each packed vector with its solution using the current factorization."""

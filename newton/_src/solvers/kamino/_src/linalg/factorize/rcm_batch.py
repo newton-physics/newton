@@ -49,8 +49,6 @@ API
     launch()  # one zero-arg callable; CUDA-graph capturable
 """
 
-from __future__ import annotations
-
 from collections.abc import Callable
 from functools import cache
 
@@ -118,7 +116,9 @@ def _make_rcm_batch_kernels(dtype):
     """
     module_name = f"rcm_batch_kernels_{getattr(dtype, '__name__', str(dtype))}"
     module = wp.get_module(module_name)
-    module.options.update({"enable_backward": False, "default_grid_stride": False})
+    module.options.update(
+        {"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False, "default_grid_stride": False}
+    )
 
     @wp.kernel(module=module)
     def prepare_reorder_kernel(
@@ -128,10 +128,10 @@ def _make_rcm_batch_kernels(dtype):
         permutation_dim: wp.array[wp.int32],
         reorder_active: wp.array[wp.int32],
     ):
-        """Mark blocks whose permutation must be computed."""
+        """Mark the non-empty blocks whose permutation must be computed."""
         b = wp.tid()
         cached = permutation_valid[b] != int(0) and permutation_dim[b] == dims[b]
-        reorder_active[b] = wp.where(reuse_permutation and cached, int(0), int(1))
+        reorder_active[b] = wp.where(dims[b] > int(0) and not (reuse_permutation and cached), int(1), int(0))
 
     @wp.kernel(module=module)
     def init_and_degree_kernel(
@@ -519,6 +519,8 @@ def create_rcm_batch_launch(
     """
     if perm_flat.dtype != wp.int32:
         raise TypeError(f"perm_flat must be wp.int32; got {perm_flat.dtype}")
+    if max_dim == 0:
+        return lambda: None
     dtype = A_flat.dtype
 
     if device is None:
@@ -688,6 +690,10 @@ def create_rcm_batch_launch(
 
     def callback():
         prepare_reorder_launch.launch()
+
+        # Only eager CPU execution has written reorder_active at this point.
+        if device.is_cpu and not device.is_capturing and not scratch["reorder_active"].numpy().any():
+            return
         init_and_degree_launch.launch()
         if complete_cuda_launch is not None:
             complete_cuda_launch.launch()

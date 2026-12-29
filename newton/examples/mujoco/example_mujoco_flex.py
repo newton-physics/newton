@@ -51,8 +51,6 @@ def build_world() -> newton.ModelBuilder:
     """Build one world: a cloth above a rigid box, and a cable above a soft block beside it."""
     builder = newton.ModelBuilder()
     SolverMuJoCo.register_custom_attributes(builder)
-    # MuJoCo Warp 4.0.1 and earlier sink flexes into shapes by the shape's gap, so keep gaps at zero.
-    builder.default_shape_cfg.gap = 0.0
 
     box = builder.add_body(xform=wp.transform((0.0, 0.0, BOX_HALF), wp.quat_identity()), label="box")
     builder.add_shape_box(box, hx=BOX_HALF, hy=BOX_HALF, hz=BOX_HALF)
@@ -77,8 +75,11 @@ def build_world() -> newton.ModelBuilder:
     )
 
     segment = CABLE_LENGTH / CABLE_SEGMENTS
+    # Lay the cable between the block's interior tetrahedron faces, whose opposing contacts would wedge it.
     cable = [
-        builder.add_particle((0.45, -0.5 * CABLE_LENGTH + i * segment, 0.5), (0.0, 0.0, 0.0), 0.005, PARTICLE_RADIUS)
+        builder.add_particle(
+            (0.475, -0.5 * CABLE_LENGTH + i * segment, 0.5), (0.0, 0.0, 0.0), 0.005, radius=PARTICLE_RADIUS
+        )
         for i in range(CABLE_SEGMENTS + 1)
     ]
     start = builder.spring_count
@@ -119,9 +120,8 @@ class Example:
 
         builder = newton.ModelBuilder()
         SolverMuJoCo.register_custom_attributes(builder)
-        builder.default_shape_cfg.gap = 0.0
-        builder.replicate(build_world(), self.world_count, spacing=(2.0, 2.0, 0.0))
         builder.add_ground_plane()
+        builder.replicate(build_world(), self.world_count, spacing=(2.0, 2.0, 0.0))
         self.model = builder.finalize()
 
         # CG avoids factorizing the dense Hessian that flex DOFs make large.
@@ -141,6 +141,8 @@ class Example:
         self.cable_colors = wp.full(count, wp.vec3(CABLE_COLOR), dtype=wp.vec3)
 
         self.viewer.set_model(self.model)
+        # replicate() already spaces the worlds apart; a viewer offset would move only the rigid shapes.
+        self.viewer.set_world_offsets((0.0, 0.0, 0.0))
         self.viewer.set_camera(pos=wp.vec3(1.0, -1.0, 0.7), pitch=-25.0, yaw=135.0)
 
         self.graph = None
@@ -192,6 +194,8 @@ class Example:
         cable = slice(cloth * cloth, cloth * cloth + CABLE_SEGMENTS + 1)
         segment = np.linalg.norm(np.diff(q[:, cable], axis=1), axis=-1)
         np.testing.assert_allclose(segment, CABLE_LENGTH / CABLE_SEGMENTS, rtol=0.1)
+        # The viewer draws rigid shapes without an extra offset, aligned with the particles.
+        assert not np.any(self.viewer.world_offsets.numpy()), self.viewer.world_offsets
 
     @staticmethod
     def create_parser():

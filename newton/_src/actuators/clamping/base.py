@@ -7,19 +7,19 @@ from typing import Any, ClassVar
 
 import warp as wp
 
-from ..space import DriveOutputSpace
+from ..space import OutputSpace
 
 
 class ClampingBase:
     """Base class for actuator output effort clamping.
 
-    Clamping stages are stacked on top of a drive to constrain
+    Clamping stages are stacked on top of a control to constrain
     actuator output effort — symmetric limits, velocity-dependent
     saturation, position-dependent curves, etc.  They read from a
     source effort buffer and write bounded values to a destination buffer.
     Each clamp declares its input space. DUTY clamps run before an explicit
     motor model; EFFORT clamps model limits without a motor. An actuator
-    rejects clamps whose space differs from the drive output.
+    rejects clamps whose space differs from the control output.
 
     **Validation contract:**  :meth:`resolve_arguments` validates scalar
     parameter values before they are batched into Warp arrays.
@@ -28,7 +28,7 @@ class ClampingBase:
     copy on every construction.
     """
 
-    input_space: DriveOutputSpace = DriveOutputSpace.EFFORT
+    input_space: OutputSpace = OutputSpace.EFFORT
     """Space accepted by this clamp. Physical effort clamps keep the default."""
 
     SHARED_PARAMS: ClassVar[set[str]] = set()
@@ -52,7 +52,7 @@ class ClampingBase:
 
         Args:
             device: Warp device to use.
-            num_actuators: Number of actuators (DOFs) this clamping manages.
+            num_actuators: Number of actuators this clamping manages.
         """
 
     evaluate_clamp: ClassVar[wp.Function | None] = None
@@ -64,7 +64,7 @@ class ClampingBase:
     ``params[i, base:]`` holds this clamp's parameters; see :meth:`bind_params`.
 
     Clamps apply in list order, innermost first. Order matters only when a
-    clamp's feasible interval excludes zero, which :class:`ClampingDCMotor` can
+    clamp's feasible interval excludes zero, which :class:`ClampingEffortSpeed` can
     do above its velocity limit.
     """
 
@@ -98,16 +98,20 @@ class ClampingBase:
 
         When src and dst are the same array, this is an in-place update.
         The Actuator uses different arrays for the first clamping
-        (to preserve the raw drive output) and the same array
+        (to preserve the raw control output) and the same array
         for subsequent clampings.
 
         Args:
             src_forces: Input effort buffer [N or N·m] to read. Shape ``(N,)``.
             dst_forces: Output effort buffer [N or N·m] to write. Shape ``(N,)``.
-            positions: Joint positions [m or rad].
-            velocities: Joint velocities [m/s or rad/s].
-            pos_indices: Indices into *positions* for each DOF.
-            vel_indices: Indices into *velocities* for each DOF.
+            positions: Actuator positions [m or rad], measured by the
+                sensor if the actuator has one, see
+                :meth:`TransmissionBase.compute_state <newton.actuators.TransmissionBase.compute_state>`.
+            velocities: Actuator velocities [m/s or rad/s] of the simulated
+                joints, see
+                :meth:`TransmissionBase.compute_velocity <newton.actuators.TransmissionBase.compute_velocity>`.
+            pos_indices: Index of each actuator into *positions*.
+            vel_indices: Index of each actuator into *velocities*.
             device: Warp device for kernel launches.
             supply_voltage: Supply voltage [V], shape (N,), passed to DUTY clamps
                 when the actuator has a motor.

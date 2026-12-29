@@ -292,7 +292,8 @@ def _get_crba_sparse_factor_kernel(dof_count: int, nonzero_count: int, *, warps_
         for (int k = 0; k < 6; ++k) value += motion.c[k] * force[physical_col * 6 + k];
         if (row == col) {{
             value += R_group.data[group * {n} + physical_row];
-            value += drive_dof_K.data[start + physical_row];
+            const float stiffness = drive_dof_K.data[start + physical_row];
+            if (stiffness > 0.0f) value += stiffness;
         }}
         factor[entry] = value;
     }}
@@ -364,7 +365,7 @@ def _get_crba_sparse_factor_kernel(dof_count: int, nonzero_count: int, *, warps_
 #endif
     const bool valid = status.data[group] == 0;
     for (int entry = lane; entry < {nnz}; entry += stride) {{
-        Linv_group.data[group * {nnz} + entry] = valid ? inverse[entry] : NAN;
+        Linv_group.data[(long long)group * {nnz} + entry] = valid ? inverse[entry] : NAN;
     }}
 """
 
@@ -432,7 +433,7 @@ def _get_crba_sparse_factor_kernel(dof_count: int, nonzero_count: int, *, warps_
     const int stride = 1;
 #endif
     const int n = indices.dof_count;
-    const int base = group * indices.nonzero_count;
+    const long long base = (long long)group * indices.nonzero_count;
     const int start = articulation_dof_start.data[group_to_art.data[group]];
     for (int row = lane; row < n; row += stride) {
         float value = 0.0f;
