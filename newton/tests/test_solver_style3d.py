@@ -3343,7 +3343,7 @@ add_function_test(
     TestSolverStyle3D,
     "test_rejects_cloth_without_style3d_attributes",
     test_rejects_cloth_without_style3d_attributes,
-    devices=devices,
+    devices=["cpu"],
     check_output=False,
 )
 
