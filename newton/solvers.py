@@ -62,7 +62,7 @@ experimental.__doc__ = """Experimental solver namespaces.
 
 .. experimental::
 """
-experimental.__all__ = ["coupled", "mpm_activity"]
+experimental.__all__ = ["coupled", "mpm_activity", "slots"]
 experimental.__path__ = []
 
 sys.modules[f"{__name__}.experimental"] = experimental

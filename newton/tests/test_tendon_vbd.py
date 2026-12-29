@@ -553,6 +553,7 @@ def test_vbd_rolling_chain_tension_matches_accepted_pose(test, device):
         solver.step(state_0, state_1, model.control(), None, 1.0 / 60.0)
 
         lengths = solver.tendon_segment_length.numpy()
+        np.testing.assert_allclose(solver.tendon_segment_attachment_r.numpy()[-1], state_1.body_q.numpy()[slider, :3])
         # A one-ulp difference in the CUDA and NumPy norms can exceed the tension tolerance.
         # Check the accepted geometry independently, then use the solver's length for force.
         np.testing.assert_allclose(
@@ -565,8 +566,8 @@ def test_vbd_rolling_chain_tension_matches_accepted_pose(test, device):
         )
         rest = solver.tendon_segment_material_length.numpy()
         compliance = np.maximum(model.tendon_compliance.numpy()[0] * rest, 1.0e-8)
-        tension = solver.tendon_segment_stretch.numpy() / compliance
-        # One float32 ulp of the material length moves the reconstructed tension more than the tolerance below.
+        tension = solver.tendon_segment_material_tension.numpy()
+        # Rounding the stored metre-long material length costs up to one ulp.
         reconstructed = np.maximum(lengths - rest, 0.0) / compliance
         test.assertTrue(
             np.all(np.abs(tension - reconstructed) <= np.spacing(rest) / compliance), (tension, reconstructed)
@@ -976,7 +977,7 @@ def test_vbd_frictionless_off_center_roller_retains_body_torque(test, device):
         _set_serial_body_coloring(model)
 
         solver_kwargs = dict(TENDON_VBD_SOLVER_KWARGS)
-        solver_kwargs["iterations"] = 1
+        solver_kwargs.update(iterations=1, tendon_settle_tol=1.0e-5, tendon_max_sweeps=96)
         solver = _make_tendon_vbd_solver(model, **solver_kwargs)
         state_0 = model.state()
         state_1 = model.state()
@@ -1042,9 +1043,10 @@ def test_vbd_same_body_rolling_span_applies_net_torque(test, device):
             solver.tendon_segment_attachment_r.numpy() - solver.tendon_segment_attachment_l.numpy(), axis=1
         )
         rest_lengths = span_lengths / (1.0 + 10.0 * model.tendon_compliance.numpy()[0])
+        model.tendon_segment_material_length.assign(rest_lengths)
+        solver.notify_model_changed(newton.ModelFlags.TENDON_PROPERTIES)
         state_0, state_1 = model.state(), model.state()
         solver.reset(state_0)
-        state_0.tendon_segment_material_length.assign(rest_lengths)
         initial_pose = state_0.body_q.numpy()[body].copy()
         dt = 0.002
         # With both spans carrying 10 N, internal endpoint forces cancel.

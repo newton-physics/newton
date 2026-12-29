@@ -2104,6 +2104,10 @@ class ModelBuilder:
         """Contact radius [m] for each tendon guide."""
         self.tendon_guide_orientation: list[int] = []
         """Winding direction (+1/-1) for each tendon guide."""
+        self.tendon_guide_wrap_split_count: list[int] = []
+        """Fixed arc piece count per guide; -1 selects runtime sizing."""
+        self.tendon_guide_wrap_split_ratio: list[float] = []
+        """Target tension ratio for each automatically split roller."""
         self.tendon_guide_initial_turns: list[int] = []
         """Initial extra roller turns; -1 selects the signed short arc."""
         self.tendon_guide_mu: list[float] = []
@@ -2208,6 +2212,8 @@ class ModelBuilder:
         """Per-body inertia-lock flags retained while composing bodies in the builder."""
         self.body_flags: list[int] = []
         """Body flags accumulated for :attr:`Model.body_flags`."""
+        self.body_gravity_scale: list[float] = []
+        """Body gravity scales accumulated for :attr:`Model.body_gravity_scale`."""
         self.body_shapes: dict[int, list[int]] = {-1: []}
         """Mapping from body index to attached shape indices, finalized into :attr:`Model.body_shapes`."""
         self._body_variants: dict[int, _BodyVariants] = {}
@@ -4234,6 +4240,8 @@ class ModelBuilder:
         not invoked during replication. Merged entries may share objects with ``builder`` and across
         the copies; see :meth:`add_builder` for the supported life-cycle.
 
+        Negative collision groups compiled by :meth:`add_mjcf` may be renumbered; see :meth:`add_builder`.
+
         .. deprecated:: 1.8
             ``world_count`` is deprecated. Use ``copy_count`` instead.
 
@@ -4468,6 +4476,8 @@ class ModelBuilder:
 
         counts = self._builder_merge_counts(builder)
         self._validate_builder_merge(builder, set(counts))
+        # Snapshot before the merge: a self-merge updates these counts in place.
+        custom_frequency_counts = dict(builder._custom_frequency_counts)
         # Values can change without a schema change, so check them before copying entities.
         for full_key, attr in builder.custom_attributes.items():
             if attr.frequency == Model.AttributeFrequency.WORLD:
@@ -4909,7 +4919,7 @@ class ModelBuilder:
             custom_frequency_starts = {
                 key: (self._custom_frequency_counts.get(key, 0) - copy_count * count)
                 + np.arange(copy_count, dtype=np.int64) * count
-                for key, count in builder._custom_frequency_counts.items()
+                for key, count in custom_frequency_counts.items()
             }
             context = {
                 "builder": builder,
@@ -4918,7 +4928,7 @@ class ModelBuilder:
                 "label_prefixes": label_prefixes,
                 "entity_counts": dict(counts),
                 "entity_starts": {kind: starts(kind) for kind in counts},
-                "custom_frequency_counts": dict(builder._custom_frequency_counts),
+                "custom_frequency_counts": custom_frequency_counts,
                 "custom_frequency_starts": custom_frequency_starts,
                 "moved_copies": moved_copies,
                 "moved_xforms": moved_xforms,
@@ -6228,6 +6238,8 @@ class ModelBuilder:
         It's the recommended way to add homogeneous worlds (multiple instances
         of the same scene/robot).
 
+        Negative collision groups compiled by :meth:`add_mjcf` may be renumbered; see :meth:`add_builder`.
+
         Args:
             builder: The builder containing entities to add as a new world.
             xform: Optional transform that places the world, applied as in
@@ -6981,6 +6993,14 @@ class ModelBuilder:
         The gravity of ``builder`` replaces the gravity of the current world, or this
         builder's gravity outside a world context.
 
+        Builders number negative collision groups independently. A negative group that
+        :meth:`add_mjcf` compiled in ``builder`` and that is already used by a shape the copy can
+        collide with (a shape in the current world or a global shape, or any shape when merging
+        outside a world context) is renumbered to the unused negative group closest to zero, so merged
+        assets do not suppress each other's contacts. Negative groups assigned by hand (also to
+        shapes imported by :meth:`add_mjcf`), unused negative groups, positive groups and group 0 are
+        kept. A group that also contains a hand-set shape is treated as hand-set.
+
         To add many copies of the same builder to the current world, call
         :meth:`replicate` with ``separate_worlds=False`` instead of calling this method in
         a loop; it merges all copies in one batched pass.
@@ -7069,6 +7089,7 @@ class ModelBuilder:
         label: str | None = None,
         lock_inertia: bool = False,
         is_kinematic: bool = False,
+        gravity_scale: float = 1.0,
         custom_attributes: dict[str, Any] | None = None,
     ) -> int:
         """Adds a link (rigid body) to the model within an articulation.
@@ -7090,6 +7111,8 @@ class ModelBuilder:
                 :meth:`collapse_fixed_joints`, which always accumulates mass and inertia across merged bodies.
             is_kinematic: If True, the body is kinematic and does not respond to forces.
                 Only root bodies (bodies whose joint parent is ``-1``) may be kinematic.
+            gravity_scale: Scale of the gravity force on the body [dimensionless], see
+                :attr:`Model.body_gravity_scale`. Must be finite.
             custom_attributes: Dictionary of custom attribute names to values.
 
         Returns:
@@ -7108,6 +7131,8 @@ class ModelBuilder:
             inertia = wp.mat33()
         else:
             inertia = self._coerce_mat33(inertia)
+        if not math.isfinite(gravity_scale):
+            raise ValueError(f"gravity_scale must be finite, got {gravity_scale}")
 
         body_id = len(self.body_mass)
 
@@ -7117,6 +7142,7 @@ class ModelBuilder:
         self.body_com.append(com)
         self.body_lock_inertia.append(lock_inertia)
         self.body_flags.append(int(BodyFlags.KINEMATIC) if is_kinematic else int(BodyFlags.DYNAMIC))
+        self.body_gravity_scale.append(float(gravity_scale))
 
         if mass > 0.0:
             self.body_inv_mass.append(1.0 / mass)
@@ -7154,6 +7180,7 @@ class ModelBuilder:
         label: str | None = None,
         lock_inertia: bool = False,
         is_kinematic: bool = False,
+        gravity_scale: float = 1.0,
         custom_attributes: dict[str, Any] | None = None,
     ) -> int:
         """Adds a stand-alone free-floating rigid body to the model.
@@ -7179,6 +7206,8 @@ class ModelBuilder:
                 center of mass, or inertia. This does not affect merging behavior in
                 :meth:`collapse_fixed_joints`, which always accumulates mass and inertia across merged bodies.
             is_kinematic: If True, the body is kinematic and does not respond to forces.
+            gravity_scale: Scale of the gravity force on the body [dimensionless], see
+                :attr:`Model.body_gravity_scale`. Must be finite.
             custom_attributes: Dictionary of custom attribute names to values.
 
         Returns:
@@ -7193,6 +7222,7 @@ class ModelBuilder:
             label=label,
             lock_inertia=lock_inertia,
             is_kinematic=is_kinematic,
+            gravity_scale=gravity_scale,
             custom_attributes=custom_attributes,
         )
 
@@ -8134,7 +8164,8 @@ class ModelBuilder:
         Returns:
             The index of the added joint.
 
-        .. note:: Distance limits are currently enforced only by :class:`newton.solvers.SolverXPBD` and,
+        .. note:: Distance limits are enforced by :class:`newton.solvers.SolverXPBD`,
+            :class:`newton.solvers.SolverStyle3D`, and,
             on a joint that roots its articulation with ``enable_joint_limits=True``,
             :class:`newton.solvers.SolverSteel`.
 
@@ -8560,6 +8591,30 @@ class ModelBuilder:
                 raise ValueError(f"The {end} guide of an open tendon must be an ANCHOR, got {guide_type.name}")
             if guide.orientation not in (-1, 1):
                 raise ValueError("Tendon guide orientation must be -1 or 1")
+            cells = guide.wrap_split_count
+            ratio = guide.wrap_split_ratio
+            if ratio is not None:
+                if guide_type != TendonGuideType.ROLLER:
+                    raise ValueError("wrap_split_ratio requires a roller")
+                if cells is not None:
+                    raise ValueError("Specify only one of wrap_split_count and wrap_split_ratio")
+                if not isinstance(ratio, (float, int, np.floating, np.integer)):
+                    raise ValueError("wrap_split_ratio must be a finite number greater than one")
+                try:
+                    ratio = float(ratio)
+                except OverflowError as error:
+                    raise ValueError("wrap_split_ratio must be a finite number greater than one") from error
+                if not np.isfinite(ratio) or ratio <= 1.0:
+                    raise ValueError("wrap_split_ratio must be a finite number greater than one")
+            if cells is not None:
+                if guide_type != TendonGuideType.ROLLER:
+                    raise ValueError("wrap_split_count requires a roller")
+                if (
+                    isinstance(cells, (bool, np.bool_))
+                    or not self._is_integer_scalar(cells)
+                    or not 0 <= cells < 2**31 - 1
+                ):
+                    raise ValueError("wrap_split_count must be a nonnegative integer")
             turns = guide.initial_turns
             if turns is not None:
                 if guide_type != TendonGuideType.ROLLER or index in (0, len(route) - 1):
@@ -8615,6 +8670,8 @@ class ModelBuilder:
                     radius=values["radius"],
                     orientation=guide.orientation,
                     initial_turns=turns,
+                    wrap_split_count=cells,
+                    wrap_split_ratio=ratio,
                     mu=values["friction coefficient"],
                     dynamic=guide.dynamic,
                     offset=offset,
@@ -8635,6 +8692,13 @@ class ModelBuilder:
             self.tendon_guide_radius.append(guide.radius)
             self.tendon_guide_orientation.append(guide.orientation)
             self.tendon_guide_initial_turns.append(-1 if guide.initial_turns is None else guide.initial_turns)
+            cells = guide.wrap_split_count
+            if cells is None:
+                cells = -1 if guide.guide_type == TendonGuideType.ROLLER else 0
+            self.tendon_guide_wrap_split_count.append(int(cells))
+            self.tendon_guide_wrap_split_ratio.append(
+                1.65 if guide.wrap_split_ratio is None else guide.wrap_split_ratio
+            )
             self.tendon_guide_mu.append(guide.mu)
             self.tendon_guide_flags.append(int(TendonGuideFlags.DYNAMIC) if guide.dynamic else 0)
             self.tendon_guide_offset.append(guide.offset)
@@ -9063,6 +9127,13 @@ class ModelBuilder:
                 the collapse process.
 
         Note:
+            Collapse keeps a body frame when a surviving loop joint would
+            otherwise have identical endpoints or the world as its child.
+            Use ``joints_to_keep`` to preserve a fixed loop closure.
+
+            Fixed joints between bodies with different :attr:`body_gravity_scale` values are kept, since
+            one merged body cannot carry two scales.
+
             Deformable labels do not change which fixed joints are collapsed. A curve's
             record describes its surviving segment bodies and joints. It is omitted with
             a warning only when no segment bodies remain. Pass the relevant fixed joints
@@ -9072,23 +9143,40 @@ class ModelBuilder:
         if self._body_variants:
             raise NotImplementedError("collapse_fixed_joints() does not support bodies with variants.")
         joints_to_keep = set(joints_to_keep or ())
+        kept_fixed = set()
+        if joints_to_keep:
+            kept_fixed = {
+                j
+                for j in range(self.joint_count)
+                if self.joint_type[j] == JointType.FIXED
+                and (j in joints_to_keep or self.joint_label[j] in joints_to_keep)
+            }
 
-        # A FIXED joint outside every articulation whose child also has an articulated joint closes a loop (for
-        # example the weld of a link-break loop). The traversal below either merges across it or drops it, which
-        # opens the loop, so warn instead of failing silently.
-        incoming = {}
-        for j in range(self.joint_count):
-            incoming.setdefault(self.joint_child[j], []).append(j)
-        # Loop joints that custom attributes declare keep their rows, which handle the removed joint in their
-        # collapse handler (for example a converted MuJoCo weld keeps its equality row).
         declared_loop_joints = self._custom_loop_joint_mask()
+        articulated_children = {self.joint_child[j] for j in range(self.joint_count) if self.joint_articulation[j] >= 0}
+        articulated_parents = {self.joint_parent[j] for j in range(self.joint_count) if self.joint_articulation[j] >= 0}
+        # An articulation may start at a body connected to world by a standalone
+        # joint. That joint is a traversal entry even if a weld points back to it.
+        standalone_roots = {
+            self.joint_child[j]
+            for j in range(self.joint_count)
+            if self.joint_parent[j] == -1
+            and self.joint_type[j] != JointType.FIXED
+            and (declared_loop_joints is None or not declared_loop_joints[j])
+            and self.joint_child[j] in articulated_parents
+            and self.joint_child[j] not in articulated_children
+        }
+        # A standalone FIXED joint to a body with a tree joint can close a loop.
+        # Warn because collapse may merge across it or drop it, opening the loop.
+        # Custom attributes handle removed loop joints in their collapse handlers.
         loop_welds = [
             j
             for j in range(self.joint_count)
             if self.joint_type[j] == JointType.FIXED
             and self.joint_articulation[j] < 0
+            and j not in kept_fixed
             and (declared_loop_joints is None or not declared_loop_joints[j])
-            and any(k != j and self.joint_articulation[k] >= 0 for k in incoming[self.joint_child[j]])
+            and (self.joint_child[j] in articulated_children or self.joint_child[j] in standalone_roots)
         ]
         if loop_welds:
             labels = ", ".join(repr(self.joint_label[j]) for j in loop_welds)
@@ -9121,25 +9209,27 @@ class ModelBuilder:
                 "com": axis_to_vec3(self.body_com[i]),
                 "lock_inertia": self.body_lock_inertia[i],
                 "flags": self.body_flags[i],
+                "gravity_scale": self.body_gravity_scale[i],
                 "label": body_lbl,
                 "original_id": i,
             }
             visited[i] = False
             body_children[i] = []
 
+        # As in orphan-joint validation, a loop can end at an articulation root
+        # that appears only as a parent (e.g. a support fixed to world separately).
+        articulated_bodies = articulated_children | articulated_parents
         joint_data = {}
-        kept_equality_fixed_joints = []
+        deferred_loops = []
+        loop_neighbors: dict[int, set[int]] = {}
+        bodies_requiring_body_frame = standalone_roots.copy()
         for i in range(self.joint_count):
             joint_lbl = self.joint_label[i]
             parent = self.joint_parent[i]
             child = self.joint_child[i]
-            is_loop_equality_fixed = (
-                declared_loop_joints is not None
-                and declared_loop_joints[i]
-                and self.joint_type[i] == JointType.FIXED
-                and self.joint_articulation[i] < 0
-            )
-            if is_loop_equality_fixed and joint_lbl not in joints_to_keep and i not in joints_to_keep:
+            standalone = self.joint_articulation[i] < 0
+            declared_loop = standalone and declared_loop_joints is not None and declared_loop_joints[i]
+            if declared_loop and self.joint_type[i] == JointType.FIXED and i not in kept_fixed:
                 continue
 
             q_start = self.joint_q_start[i]
@@ -9199,18 +9289,39 @@ class ModelBuilder:
                     }
                 )
 
-            if is_loop_equality_fixed:
-                kept_equality_fixed_joints.append(data)
+            # Declared loops never place a body. Otherwise a standalone world
+            # joint can enter an articulation at its root but not at its tip.
+            if declared_loop:
+                defer = True
+            elif parent == -1:
+                defer = standalone and child in articulated_children
+            else:
+                # Only a weld that can merge its bodies needs to participate in traversal.
+                can_merge = self.joint_type[i] == JointType.FIXED and i not in kept_fixed
+                defer = standalone and child in articulated_bodies and not can_merge
+
+            if i in kept_fixed or (defer and self.joint_type[i] != JointType.FIXED):
+                bodies_requiring_body_frame.add(child)
+                loop_neighbors.setdefault(parent, set()).add(child)
+                loop_neighbors.setdefault(child, set()).add(parent)
+
+            if defer:
+                deferred_loops.append(data)
             else:
                 body_children[parent].append(child)
                 joint_data.setdefault((parent, child), []).append(data)
+
+        # Use the articulated joint as the tree edge even if a parallel weld was added first.
+        for pair_joints in joint_data.values():
+            if len(pair_joints) > 1:
+                pair_joints.sort(key=lambda joint: self.joint_articulation[joint["original_id"]] < 0)
 
         # sort body children so we traverse the tree in the same order as the bodies are listed
         for children in body_children.values():
             children.sort(key=lambda x: body_data[x]["original_id"])
 
-        # Preserve body frames that custom attributes declare they need when collapsing into world.
-        bodies_requiring_body_frame = self._custom_attribute_preserved_bodies(original_counts)
+        # Preserve body frames required by custom attributes as well as loop joints.
+        bodies_requiring_body_frame.update(self._custom_attribute_preserved_bodies(original_counts))
 
         # A particle-body attachment needs a surviving body to anchor to and to receive the
         # reaction force, so its body must not be merged into the world.
@@ -9223,15 +9334,6 @@ class ModelBuilder:
         for body_idx, flags in enumerate(self.body_flags):
             if int(flags) & int(BodyFlags.KINEMATIC):
                 bodies_requiring_body_frame.add(body_idx)
-
-        kept_equality_fixed_partners: dict[int, set[int]] = {}
-        for eq_joint in kept_equality_fixed_joints:
-            eq_parent = eq_joint["parent"]
-            eq_child = eq_joint["child"]
-            if eq_parent >= 0:
-                kept_equality_fixed_partners.setdefault(eq_parent, set()).add(eq_child)
-            if eq_child >= 0:
-                kept_equality_fixed_partners.setdefault(eq_child, set()).add(eq_parent)
 
         retained_joints = []
         retained_bodies = []
@@ -9248,7 +9350,9 @@ class ModelBuilder:
             # Loop-closing joints: the child was already visited via another path (or the
             # pair has parallel joints). Retain them without re-processing the child body.
             for loop_joint in joints_for_pair:
-                if loop_joint["type"] == JointType.FIXED or loop_joint["original_id"] in retained_loop_joint_ids:
+                if loop_joint["type"] == JointType.FIXED and loop_joint["original_id"] not in kept_fixed:
+                    continue
+                if loop_joint["original_id"] in retained_loop_joint_ids:
                     continue
                 retained_loop_joint_ids.add(loop_joint["original_id"])
                 loop_joint["parent_xform"] = incoming_xform * loop_joint["parent_xform"]
@@ -9274,24 +9378,29 @@ class ModelBuilder:
             entry_xform = incoming_xform
             entry_last_dynamic_body = last_dynamic_body
             joint = joint_data[(parent_body, child_body)][0]
-            # These constraints still require an actual body frame, and explicitly retained
-            # equality welds must keep distinct surviving endpoints.
-            should_skip_merge = (child_body in bodies_requiring_body_frame and last_dynamic_body == -1) or any(
-                body_merged_parent.get(other, other) == last_dynamic_body
-                for other in kept_equality_fixed_partners.get(child_body, ())
-            )
+            should_skip_merge = child_body in bodies_requiring_body_frame and last_dynamic_body == -1
+            # Either endpoint can be visited first. Keep the second one if the
+            # other endpoint already belongs to the proposed surviving body.
+            if joint["type"] == JointType.FIXED and child_body in loop_neighbors:
+                should_skip_merge = should_skip_merge or any(
+                    body_merged_parent.get(other, other) == last_dynamic_body for other in loop_neighbors[child_body]
+                )
 
             # Don't merge fixed joints listed in joints_to_keep list
-            joint_in_keep_list = joint["label"] in joints_to_keep or joint["original_id"] in joints_to_keep
+            joint_in_keep_list = joint["original_id"] in kept_fixed
+            # One merged body cannot carry two gravity scales.
+            gravity_scale_differs = (
+                last_dynamic_body > -1
+                and body_data[child_body]["gravity_scale"] != body_data[last_dynamic_body]["gravity_scale"]
+            )
 
             if should_skip_merge and joint["type"] == JointType.FIXED:
-                # Keep a body frame required by a constraint instead of merging it into world.
                 if verbose:
                     parent_lbl = self.body_label[parent_body] if parent_body > -1 else "world"
                     child_lbl = self.body_label[child_body]
                     logger.info(
-                        "Skipping collapse of fixed joint %s between %s and %s: %s is referenced by a "
-                        "constraint and cannot be merged into world",
+                        "Skipping collapse of fixed joint %s between %s and %s: a constraint requires "
+                        "a separate body frame for %s",
                         joint["label"],
                         parent_lbl,
                         child_lbl,
@@ -9320,7 +9429,12 @@ class ModelBuilder:
                         stacklevel=3,
                     )
 
-            if joint["type"] == JointType.FIXED and not should_skip_merge and not joint_in_keep_list:
+            if (
+                joint["type"] == JointType.FIXED
+                and not should_skip_merge
+                and not joint_in_keep_list
+                and not gravity_scale_differs
+            ):
                 joint_xform = joint["parent_xform"] * wp.transform_inverse(joint["child_xform"])
                 incoming_xform = incoming_xform * joint_xform
                 parent_lbl = self.body_label[parent_body] if parent_body > -1 else "world"
@@ -9426,11 +9540,14 @@ class ModelBuilder:
         # (e.g. when no PhysicsArticulationRootAPI exists but joints are present).
         children_in_joints = {c for p, cs in body_children.items() if p >= 0 for c in cs}
 
-        for body_id in range(self.body_count):
+        # Visit ordinary roots first. A back weld can give every body in a
+        # disconnected component an incoming edge. In that case prefer the
+        # articulation root, then cover any remaining cycle. Either endpoint
+        # of a deferred joint can belong to such a component.
+        remaining = [body for body in range(self.body_count) if not visited[body]]
+        remaining.sort(key=lambda body: (body in children_in_joints, body in articulated_children))
+        for body_id in remaining:
             if visited[body_id]:
-                continue
-            if body_id in children_in_joints:
-                # Not a root — will be visited when its parent root is processed.
                 continue
             # This body is a root of a disconnected subtree (or an isolated body).
             new_id = len(retained_bodies)
@@ -9447,16 +9564,14 @@ class ModelBuilder:
                     # attachment anchor); this root's joint to it must not be dropped.
                     retain_loop_joints(joint_data[(body_id, child)], child, wp.transform(), body_id)
 
-        for eq_joint in kept_equality_fixed_joints:
-            eq_parent = eq_joint["parent"]
-            if eq_parent in body_merged_parent:
-                eq_joint["parent_xform"] = body_merged_transform[eq_parent] * eq_joint["parent_xform"]
-                eq_joint["parent"] = body_merged_parent[eq_parent]
-            eq_child = eq_joint["child"]
-            if eq_child in body_merged_parent:
-                eq_joint["child_xform"] = body_merged_transform[eq_child] * eq_joint["child_xform"]
-                eq_joint["child"] = body_merged_parent[eq_child]
-            retained_joints.append(eq_joint)
+        for joint in deferred_loops:
+            parent = joint["parent"]
+            retain_loop_joints(
+                [joint],
+                joint["child"],
+                body_merged_transform.get(parent, wp.transform()),
+                body_merged_parent.get(parent, parent),
+            )
 
         # Reindex retained bodies in their original relative order: DFS discovery order
         # would reorder bodies whenever a loop-closing joint (e.g. an attachment anchor)
@@ -9508,6 +9623,7 @@ class ModelBuilder:
         self.body_com.clear()
         self.body_lock_inertia.clear()
         self.body_flags.clear()
+        self.body_gravity_scale.clear()
         self.body_inv_mass.clear()
         self.body_inv_inertia.clear()
         self.body_world.clear()  # Clear body groups
@@ -9529,6 +9645,7 @@ class ModelBuilder:
             self.body_com.append(body["com"])
             self.body_lock_inertia.append(body["lock_inertia"])
             self.body_flags.append(body["flags"])
+            self.body_gravity_scale.append(body["gravity_scale"])
             if body["inv_mass"] is None:
                 # recompute inverse mass and inertia
                 if m > 0.0:
@@ -14631,15 +14748,19 @@ class ModelBuilder:
         """
         Sets coloring information with user-provided coloring.
 
+        Empty groups retain their color index. Particles absent from every group have
+        color index -1 in the finalized model.
+
         Args:
             particle_color_groups: A list of list or `np.array` with `dtype`=`int`. The length of the list is the number of colors
                 and each list or `np.array` contains the indices of vertices with this color.
         """
-        particle_color_groups = [
-            color_group if isinstance(color_group, np.ndarray) else np.array(color_group)
-            for color_group in particle_color_groups
-        ]
-        self.particle_color_groups = particle_color_groups
+        groups = []
+        for group in particle_color_groups:
+            indices = group if isinstance(group, np.ndarray) else np.array(group)
+            # NumPy infers float64 for [], which cannot index particle_colors.
+            groups.append(indices if indices.size else np.empty(0, dtype=np.intp))
+        self.particle_color_groups = groups
 
     def color(
         self,
@@ -15279,6 +15400,15 @@ class ModelBuilder:
                     f"Invalid body flag for body {idx} ('{body_label}'): got {int(body_flags[idx])}, "
                     f"but expected exactly one of BodyFlags.DYNAMIC or BodyFlags.KINEMATIC."
                 )
+        with self._raw_array_access():
+            body_gravity_scale = np.asarray(self.body_gravity_scale, dtype=np.float32)
+        if body_gravity_scale.shape != (body_count,):
+            raise ValueError(
+                f"Invalid body_gravity_scale length: expected {body_count} entries, got {len(body_gravity_scale)}."
+            )
+        if not np.all(np.isfinite(body_gravity_scale)):
+            idx = int(np.flatnonzero(~np.isfinite(body_gravity_scale))[0])
+            raise ValueError(f"body_gravity_scale of body {idx} must be finite, got {body_gravity_scale[idx]}.")
 
         # Validate shape_body references: must be in [-1, body_count-1]
         if self.shape_count > 0:
@@ -16555,7 +16685,7 @@ class ModelBuilder:
             m.particle_max_radius = np.max(self.particle_radius) if len(self.particle_radius) > 0 else 0.0
             m.particle_max_velocity = self.particle_max_velocity
 
-            particle_colors = np.empty(self.particle_count, dtype=int)
+            particle_colors = np.full(self.particle_count, -1, dtype=np.int32)
             for color in range(len(self.particle_color_groups)):
                 particle_colors[self.particle_color_groups[color]] = color
             m.particle_colors = wp.array(particle_colors, dtype=int)
@@ -17509,10 +17639,14 @@ class ModelBuilder:
                 m.tendon_guide_body = wp.array(self.tendon_guide_body, dtype=wp.int32)
                 m.tendon_guide_type = wp.array(self.tendon_guide_type, dtype=wp.int32)
                 m.tendon_guide_radius = wp.array(
-                    self.tendon_guide_radius, dtype=wp.float32, requires_grad=requires_grad
+                    self.tendon_guide_radius,
+                    dtype=wp.float32,
+                    requires_grad=requires_grad,
                 )
                 m.tendon_guide_orientation = wp.array(self.tendon_guide_orientation, dtype=wp.int32)
                 m.tendon_guide_initial_turns = wp.array(self.tendon_guide_initial_turns, dtype=wp.int32)
+                m.tendon_guide_wrap_split_count = wp.array(self.tendon_guide_wrap_split_count, dtype=wp.int32)
+                m.tendon_guide_wrap_split_ratio = wp.array(self.tendon_guide_wrap_split_ratio, dtype=wp.float64)
                 m.tendon_guide_mu = wp.array(self.tendon_guide_mu, dtype=wp.float32, requires_grad=requires_grad)
                 m.tendon_guide_flags = wp.array(self.tendon_guide_flags, dtype=wp.int32)
                 m.tendon_guide_offset = wp.array(self.tendon_guide_offset, dtype=wp.vec3)
@@ -17674,6 +17808,27 @@ class ModelBuilder:
                 exclude=("body_mass", "body_inv_mass", "body_inertia", "body_inv_inertia"),
             )
             m.body_label = self.body_label
+
+            if tendon_count:
+                counts = self.tendon_guide_wrap_split_count
+                if -1 in counts:
+                    from ..solvers.tendon_wrap_layout import (  # noqa: PLC0415
+                        MAX_AUTO_WRAP_PIECES,
+                        resolve_wrap_split_count,
+                    )
+
+                    automatic = np.asarray(counts) < 0
+                    m._tendon_wrap_log_split_ratio = wp.array(
+                        np.log(self.tendon_guide_wrap_split_ratio),
+                        dtype=wp.float64,
+                        device=m.device,
+                    )
+                    counts = resolve_wrap_split_count(m, self.tendon_guide_flags)
+                    m._tendon_wrap_auto = wp.array(automatic, dtype=bool, device=m.device)
+                    counts = np.where(automatic, MAX_AUTO_WRAP_PIECES, counts)
+                counts = np.asarray(counts, dtype=np.int64)
+                m._tendon_wrap_capacity = np.add.reduceat(counts + (counts > 0), self.tendon_start)
+                m._set_tendon_wrap_layout(np.asarray(self.tendon_compliance))
 
             # body colors
             if self.body_color_groups:
@@ -18420,6 +18575,7 @@ _ARRAY_BACKED_ATTRIBUTE_DTYPES: dict[str, Any] = {
     "body_mass": wp.float32,
     "body_inv_mass": wp.float32,
     "body_flags": wp.int32,
+    "body_gravity_scale": wp.float32,
     "body_world": wp.int32,
     "joint_q": wp.float32,
     "joint_qd": wp.float32,

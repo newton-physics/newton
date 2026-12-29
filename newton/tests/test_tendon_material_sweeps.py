@@ -132,7 +132,7 @@ def solve_material_case(
         wp.zeros(count + 1, device=device),
         wp.full(1, wp.vec2i(0, -1), dtype=wp.vec2i, device=device),
     ]
-    inputs.extend([law, floor])
+    inputs.extend([law, floor, None])
     wp.launch(solve_tendon_material, dim=1, inputs=inputs, device=device)
     if capture and wp.get_device(device).is_cuda:
         eager_stretch, eager_rest = stretch.numpy(), rest_gpu.numpy()
@@ -193,10 +193,10 @@ def _run_material_exhaustion_cases(test, device, exhausted):
     for dynamic in (False, True):
         with wp.ScopedDevice(device):
             if dynamic:
-                model, candidate = build_explicit_inactive_dynamic_route(device)
+                model, candidate = build_explicit_inactive_dynamic_route(device, wrap_split_count=0)
                 moved_body = int(model.tendon_guide_body.numpy()[candidate])
             else:
-                model, _ = build_kinematic_rolling_transport(mu=0.2)
+                model, _ = build_kinematic_rolling_transport(mu=0.2, wrap_split_count=0)
                 moved_body = int(model.tendon_guide_body.numpy()[2])
         model.body_color_groups = [wp.array([i], dtype=int, device=device) for i in range(model.body_count)]
         model.tendon_compliance.fill_(0.1)
@@ -264,7 +264,7 @@ def _run_material_exhaustion_cases(test, device, exhausted):
 def test_provisional_wrap_exhaustion(test, device):
     """Verify that exhaustion at a trial pose leaves a feasible accepted pose valid."""
     with wp.ScopedDevice(device):
-        model, _ = build_kinematic_rolling_transport()
+        model, _ = build_kinematic_rolling_transport(wrap_split_count=0)
     solver = newton.solvers.SolverXPBD(model)
     state, trial = model.state(), model.state()
     solver.tendon_segment_material_length.fill_(0.0005)
@@ -565,6 +565,10 @@ def test_material_sweep_tolerances_are_validated(test, device):
                     with test.assertRaisesRegex(ValueError, name):
                         solver_type(model, **{name: value})
         test.assertEqual(solver_type(model, tendon_max_sweeps=4096).tendon_max_sweeps, 4096)
+        solver = solver_type(model)
+        test.assertIsNone(solver.tendon_max_sweeps)
+        solver.tendon_max_sweeps = solver.tendon_max_sweeps
+        test.assertIsNone(solver._tendon_sweep_limit)
         for value in (0, -1, 1.5, 2**31):
             with test.subTest(solver=solver_type.__name__, budget=value):
                 with test.assertRaisesRegex(ValueError, "tendon_max_sweeps"):
@@ -811,7 +815,7 @@ def test_short_segments_transmit_slip(test, device):
             np.testing.assert_allclose(tensions, [target, target[::-1]], rtol=1.0e-4, atol=2.0e-4)
             total = solver.tendon_segment_material_length.numpy().reshape(2, -1).sum(axis=1)
             np.testing.assert_allclose(total, initial.sum(), rtol=0.0, atol=1.0e-7)
-            test.assertTrue(np.all(solver.tendon_cone_sweep_count.numpy() < solver.tendon_max_sweeps))
+            test.assertTrue(np.all(solver.tendon_cone_sweep_count.numpy() < solver._tendon_sweep_budget))
 
 
 add_function_test(

@@ -114,6 +114,7 @@ def test_crba_fill_par_dof_is_batch_invariant(test, device):
         wp.array(np.tile(inertia, (n, 1, 1)), dtype=wp.spatial_matrix, device=device),
         wp.array(np.arange(n, dtype=np.int32), dtype=wp.int32, device=device),
         dof_count,
+        wp.zeros(n * dof_count, dtype=float, device=device),
     ]
 
     reference = None
@@ -886,9 +887,9 @@ def _check_inherited_global_mode(device):
     _, unordered = run(wp.DeterministicMode.NOT_GUARANTEED)
     assert all(finite for _, finite in unordered)
     # Lazy module factories, and explicitly constructed modules, live outside Warp's module registry.
-    _get_tree_fk_kernel(2, "id")
-    _get_tree_fk_kernel(2, "public")
-    _get_tree_tau_kernel(2)
+    _get_tree_fk_kernel("id")
+    _get_tree_fk_kernel("public")
+    _get_tree_tau_kernel()
     modules = [m for m in gc.get_objects() if isinstance(m, Module) and _holds_steel_kernel(m)]
     assert len(modules) > len([m for m in user_modules.values() if _holds_steel_kernel(m)])
     lowered = [m.name for m in modules if m.options["deterministic"] != wp.DeterministicMode.NOT_GUARANTEED]

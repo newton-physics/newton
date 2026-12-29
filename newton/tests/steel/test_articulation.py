@@ -1385,7 +1385,6 @@ class TestPreeliminationKernels(unittest.TestCase):
                 phi,
                 target,
                 inv_norm,
-                wp.zeros(1, dtype=int, device=device),
                 wp.zeros((1, 2), dtype=wp.vec3, device=device),
             ],
             device=device,
@@ -4839,6 +4838,24 @@ def test_world_parent_closure_rows_are_translation_invariant(test, device):
     test.assertGreater(largest_gap, 1.0e-6)  # the closure opened, so the rows compared real gaps
 
 
+def test_second_free_root_preserves_closure_gap(test, device):
+    """Keep coincident anchors together when a secondary root's joint translation cancels its frame offset."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+
+    def at(x):
+        return wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity())
+
+    a, b = (builder.add_link(xform=at(x), mass=1.0, inertia=wp.mat33(np.eye(3))) for x in (8.03125, 8.0))
+    builder.add_articulation([builder.add_joint_free(a), builder.add_joint_free(b, parent_xform=at(2.0**20))])
+    builder.add_joint_ball(a, b, parent_xform=at(-0.03125))
+    model = builder.finalize(device=device)
+    state, out = model.state(), model.state()
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    solver = SolverSteel(model)
+    solver.step(state, out, model.control(), None, 1.0 / 120.0)
+    np.testing.assert_array_equal(out.joint_qd.numpy(), 0.0)
+
+
 def test_second_root_closure_rows_are_translation_invariant(test, device):
     """A closure between the subtrees of two world roots of one articulation steps alike far from the origin.
 
@@ -5223,6 +5240,7 @@ for _name in (
     "test_revolute_loop_from_fixed_root_matches_world_parent",
     "test_closure_rows_are_translation_invariant",
     "test_world_parent_closure_rows_are_translation_invariant",
+    "test_second_free_root_preserves_closure_gap",
     "test_second_root_closure_rows_are_translation_invariant",
     "test_closure_rows_do_not_depend_on_the_launch_shape",
     "test_closure_rows_follow_a_joint_listed_before_its_parent",

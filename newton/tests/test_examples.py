@@ -73,7 +73,6 @@ _ISAACGYM_ASSET_DOWNLOAD_OUTPUT_RE = (
 _NUT_BOLT_DOWNLOAD_START_OUTPUT_RE = r"Downloading nut/bolt assets\.\.\.\n?"
 _NUT_BOLT_DOWNLOAD_DONE_OUTPUT_RE = r"Assets downloaded to: [^\n]+\n?"
 _PYRAMID_BUILD_OUTPUT_RE = r"Built 3 pyramids x 5 rows = 45 boxes\n?"
-_STYLE3D_PRECOMPUTE_OUTPUT_RE = r"^SolverStyle3D::precompute\(\) took [\d.]+ ms$"
 _MATPLOTLIB_FONT_CACHE_OUTPUT_RE = r"Matplotlib is building the font cache; this may take a moment\.\n?"
 _DIFFSIM_BALL_GRADIENT_OUTPUT_RE = r"(?:numeric grad: \[[^\n]+\]\nanalytic grad: \[[^\n]+\]\n?){2}"
 _DIFFSIM_DRONE_LOSS_LINE_RE = r"\[\s*\d{1,3}/360\] loss=-?\d+\.\d{8}\n?"
@@ -651,6 +650,11 @@ add_example_batch(
             "test_options": {"num-frames": 200, "solver": "kamino", "world-count": 4},
             "test_suffix": "kamino",
         },
+        {
+            "devices": test_devices,
+            "test_options": {"num-frames": 200, "solver": "style3d", "world-count": 4},
+            "test_suffix": "style3d",
+        },
     ],
 )
 
@@ -669,6 +673,11 @@ add_example_batch(
             "test_options": {"solver": "kamino"},
             "test_suffix": "kamino",
             "allow_output_regexes": [(_KAMINO_NON_FLOATING_ROOT_WARNING_RE, "stderr")],
+        },
+        {
+            "devices": test_devices,
+            "test_options": {"solver": "style3d"},
+            "test_suffix": "style3d",
         },
     ],
 )
@@ -716,10 +725,7 @@ add_example_batch(
             "devices": test_devices,
             "test_options": {"requires": ("pxr.Usd",), "num-frames": 150, "solver": "style3d"},
             "test_suffix": "style3d",
-            "allow_output_regexes": [
-                (_WARP_SDF_CONSTANT_CONVERSION_WARNING_RE, "stderr"),
-                (_STYLE3D_PRECOMPUTE_OUTPUT_RE, "stdout"),
-            ],
+            "allow_output_regexes": [(_WARP_SDF_CONSTANT_CONVERSION_WARNING_RE, "stderr")],
         },
     ],
 )
@@ -738,7 +744,6 @@ add_basic_example_test(
     use_viewer=True,
     test_options={"num-frames": 120, "solver": "style3d"},
     test_suffix="style3d",
-    allow_output_regexes=[(_STYLE3D_PRECOMPUTE_OUTPUT_RE, "stdout")],
 )
 
 add_basic_example_test(
@@ -762,10 +767,7 @@ add_basic_example_test(
     use_viewer=True,
     test_options={"num-frames": 100, "solver": "style3d"},
     test_suffix="style3d",
-    allow_output_regexes=[
-        (_WARP_SDF_CONSTANT_CONVERSION_WARNING_RE, "stderr"),
-        (_STYLE3D_PRECOMPUTE_OUTPUT_RE, "stdout"),
-    ],
+    allow_output_regexes=[(_WARP_SDF_CONSTANT_CONVERSION_WARNING_RE, "stderr")],
 )
 add_example_batch(
     TestBasicExamples,
@@ -818,7 +820,6 @@ add_example_batch(
             "devices": test_devices,
             "test_options": {"num-frames": 230, "solver": "style3d"},
             "test_suffix": "style3d",
-            "allow_output_regexes": [(_STYLE3D_PRECOMPUTE_OUTPUT_RE, "stdout")],
         },
     ],
 )
@@ -1163,6 +1164,15 @@ class TestRobotExamples(NewtonTestCase):
 
 
 class TestRobotExampleBehavior(unittest.TestCase):
+    def test_style3d_rejects_mujoco_contacts(self):
+        """Reject incompatible contacts before building a model or downloading assets."""
+        for robot in ("anymal_d", "g1", "h1"):
+            with self.subTest(robot=robot), mock.patch.object(newton, "ModelBuilder", side_effect=AssertionError):
+                module = importlib.import_module(f"newton.examples.robot.example_robot_{robot}")
+                args = module.Example.create_parser().parse_args(["--solver", "style3d", "--use-mujoco-contacts"])
+                with self.assertRaisesRegex(ValueError, "--use-mujoco-contacts requires --solver mujoco"):
+                    module.Example(None, args)
+
     def test_g1_kamino_velocity_validation(self):
         """Reject moving bodies even when Warp extracts a lambda from source."""
         from newton.examples.robot.example_robot_g1 import Example  # noqa: PLC0415
@@ -1237,6 +1247,18 @@ add_example_test(
 )
 add_example_test(
     TestRobotExamples,
+    name="robot.example_robot_anymal_c_walk",
+    devices=cuda_test_devices,
+    test_options={
+        "requires": ("pxr.Usd", "git", "onnx", "warp_nn", "trimesh", "collada"),
+        "num-frames": 500,
+        "solver": "style3d",
+    },
+    use_viewer=True,
+    test_suffix="style3d",
+)
+add_example_test(
+    TestRobotExamples,
     name="robot.example_robot_anymal_d",
     devices=test_devices,
     test_options={"requires": ("pxr.Usd", *MUJOCO_MODULES), "num-frames": 500},
@@ -1255,10 +1277,27 @@ add_example_test(
 )
 add_example_test(
     TestRobotExamples,
+    name="robot.example_robot_anymal_d",
+    devices=cuda_test_devices,
+    test_options={"requires": ("pxr.Usd", "git"), "num-frames": 100, "world-count": 1, "solver": "style3d"},
+    allow_output_regexes=[(_material_binding_warning_re("/anymal"), "stderr")],
+    use_viewer=True,
+    test_suffix="style3d",
+)
+add_example_test(
+    TestRobotExamples,
     name="robot.example_robot_g1",
     devices=cuda_test_devices,
     test_options={"requires": ("pxr.Usd", *MUJOCO_MODULES), "num-frames": 500},
     use_viewer=True,
+)
+add_example_test(
+    TestRobotExamples,
+    name="robot.example_robot_g1",
+    devices=cuda_test_devices,
+    test_options={"requires": ("pxr.Usd", "git"), "num-frames": 500, "world-count": 4, "solver": "style3d"},
+    use_viewer=True,
+    test_suffix="style3d",
 )
 add_example_test(
     TestRobotExamples,
@@ -1287,6 +1326,14 @@ add_example_test(
     devices=cuda_test_devices,
     test_options={"requires": ("pxr.Usd", *MUJOCO_MODULES), "num-frames": 500},
     use_viewer=True,
+)
+add_example_test(
+    TestRobotExamples,
+    name="robot.example_robot_h1",
+    devices=cuda_test_devices,
+    test_options={"requires": ("pxr.Usd", "git"), "num-frames": 500, "world-count": 4, "solver": "style3d"},
+    use_viewer=True,
+    test_suffix="style3d",
 )
 add_example_test(
     TestRobotExamples,
@@ -1379,6 +1426,14 @@ add_example_test(
     allow_output_regexes=[(_MUJOCO_SOLVER_LIMIT_OUTPUT_RE, "stdout")],
     use_viewer=True,
 )
+add_example_test(
+    TestRobotExamples,
+    name="robot.example_robot_panda_hydro",
+    devices=cuda_test_devices,
+    test_options={"requires": ("pxr.Usd", "git", "trimesh", "collada"), "num-frames": 720, "solver": "style3d"},
+    use_viewer=True,
+    test_suffix="style3d",
+)
 
 
 class TestRobotPolicyExamples(NewtonTestCase):
@@ -1402,6 +1457,19 @@ add_example_batch(
             ],
             "allow_output_regexes": [(_GRAPH_CAPTURE_OUTPUT_RE, "stdout")],
             "test_suffix": "G1_29dof",
+        },
+        {
+            "devices": cuda_test_devices,
+            "test_options": {
+                "requires": ("onnx", "warp_nn", "pxr.Usd", "git"),
+                "num-frames": 100,
+                "solver": "style3d",
+            },
+            "expect_output_regexes": [
+                (_robot_policy_info_output_re("g1_29dof", "unitree_g1", 43, "mjw_g1_29DOF.onnx"), "stdout")
+            ],
+            "allow_output_regexes": [(_GRAPH_CAPTURE_OUTPUT_RE, "stdout")],
+            "test_suffix": "G1_29dof_style3d",
         },
         {
             "devices": cuda_test_devices,
@@ -1606,6 +1674,14 @@ add_function_test(
 
 add_example_test(
     TestSteelExamples,
+    name="steel.example_steel_cube_pile",
+    devices=cuda_test_devices,
+    test_options={"num-frames": 132, "max-cubes": 1024},
+    use_viewer=True,
+)
+
+add_example_test(
+    TestSteelExamples,
     name="steel.example_steel_determinism_arms",
     devices=cuda_test_devices,
     test_options={"requires": ("git", "trimesh", "collada"), "num-frames": 20},
@@ -1656,6 +1732,14 @@ add_example_test(
     test_options={"requires": ("pxr.Usd",), "num-frames": 100, "world-count": 2, "solver": "kamino"},
     use_viewer=True,
     test_suffix="kamino",
+)
+add_example_test(
+    TestRobotExamples,
+    name="robot.example_robot_cartpole",
+    devices=cuda_test_devices,
+    test_options={"requires": ("pxr.Usd",), "num-frames": 100, "world-count": 2, "solver": "style3d"},
+    use_viewer=True,
+    test_suffix="style3d",
 )
 add_example_test(
     TestSelectionAPIExamples,
@@ -2064,7 +2148,6 @@ for example_name in ("contacts.example_balance_bird", "contacts.example_domino_s
         test_options={"num-frames": 60, "solver": "style3d"},
         use_viewer=True,
         test_suffix="style3d",
-        allow_output_regexes=[(_STYLE3D_PRECOMPUTE_OUTPUT_RE, "stdout")],
     )
 
 
@@ -2157,14 +2240,74 @@ add_contact_example_test(
     use_viewer=True,
     test_suffix="style3d",
     expect_output_regexes=[(_PYRAMID_BUILD_OUTPUT_RE, "stdout")],
-    allow_output_regexes=[(_STYLE3D_PRECOMPUTE_OUTPUT_RE, "stdout")],
 )
 
 
 class TestMultiphysicsExamples(NewtonTestCase):
-    pass
+    def test_parcel_belt_material(self):
+        """The massless belt deck inherits the configured impact stiffness and damping."""
+        from newton.examples.multiphysics import example_parcel_sorting_conveyor as conveyor  # noqa: PLC0415
+
+        builder = newton.ModelBuilder()
+        builder.default_shape_cfg.ke = 1.0e5
+        builder.default_shape_cfg.kd = 700.0
+        sections = [conveyor._straight_section(x, 0.0, conveyor.LOW_Z, 1) for x in (0.0, 1.0)]
+        conveyor._add_belt(builder, [], "return", sections, conveyor.BELT_SPEED, guard_sides=())
+        np.testing.assert_array_equal(builder.shape_material_ke, [1.0e5])
+        np.testing.assert_array_equal(builder.shape_material_kd, [700.0])
+        np.testing.assert_array_equal(builder.body_mass, [0.0])
+
+    def test_parcel_gate_routing(self):
+        """A parcel routed to the second gate passes the first while the second opens."""
+        from newton.examples.multiphysics import example_parcel_sorting_conveyor as conveyor  # noqa: PLC0415
+
+        self.allowOutputRegex(MODULE_LOAD_OUTPUT_RE, stream="stdout")
+        dt = 1.0 / 120.0
+        lead = 0.24 + conveyor.BELT_SPEED * conveyor.GATE_ANGLE / conveyor.GATE_RATE
+        # This position is in the approach zones of both gates.
+        pos = (conveyor.GATE_PIVOTS_X[0], conveyor.UPPER_LANE_Y, conveyor.HIGH_Z + 0.1)
+        with wp.ScopedDevice("cpu"):
+            poses = wp.array([wp.transform(pos, wp.quat_identity())], dtype=wp.transform)
+            parcels = wp.array([0], dtype=int)
+            routes = wp.array([1], dtype=int)
+            hinges = wp.array([0, 1], dtype=int)
+            pivots = wp.array(
+                [wp.transform((x, 0.0, 0.0), wp.quat_identity()) for x in conveyor.GATE_PIVOTS_X[:2]],
+                dtype=wp.transform,
+            )
+            q, qd = wp.zeros(2, dtype=float), wp.zeros(2, dtype=float)
+            next_q, next_qd = wp.zeros_like(q), wp.zeros_like(qd)
+            steps = int(np.ceil(conveyor.GATE_ANGLE / (conveyor.GATE_RATE * dt)))
+            for step in range(steps + 1):
+                wp.launch(
+                    conveyor._drive_gates,
+                    dim=2,
+                    inputs=[poses, parcels, routes, hinges, pivots, hinges, hinges, lead, dt, q],
+                    outputs=[qd, next_q, next_qd],
+                )
+                expected = min((step + 1) * conveyor.GATE_RATE * dt, conveyor.GATE_ANGLE)
+                np.testing.assert_allclose(next_q.numpy(), [0.0, expected], atol=2e-7)
+                np.testing.assert_allclose(q.numpy() + dt * qd.numpy(), next_q.numpy(), atol=1e-7)
+                np.testing.assert_array_equal(next_qd.numpy(), qd.numpy())
+                q, next_q = next_q, q
+                qd, next_qd = next_qd, qd
 
 
+add_example_test(
+    TestMultiphysicsExamples,
+    name="multiphysics.example_g1_trampoline",
+    devices=cuda_test_devices,
+    test_options={"requires": ("pxr.Usd", "git"), "num-frames": 600},
+    use_viewer=True,
+)
+add_example_test(
+    TestMultiphysicsExamples,
+    name="multiphysics.example_g1_trampoline",
+    devices=cuda_test_devices,
+    test_options={"requires": ("pxr.Usd", "git"), "num-frames": 120, "world-count": 2},
+    test_suffix="multi_world",
+    use_viewer=True,
+)
 add_example_test(
     TestMultiphysicsExamples,
     name="multiphysics.example_parcel_sorting_conveyor",
@@ -2172,7 +2315,6 @@ add_example_test(
     use_viewer=True,
     # By frame 8 the flat parcel has contacted the belt and started moving.
     test_options={"num-frames": 8, "seed": 0},
-    allow_output_regexes=[(_STYLE3D_PRECOMPUTE_OUTPUT_RE, "stdout")],
 )
 add_example_test(
     TestMultiphysicsExamples,
@@ -2181,7 +2323,6 @@ add_example_test(
     test_options={"num-frames": 180},
     test_options_cpu={"num-frames": 60},
     use_viewer=True,
-    allow_output_regexes=[(_STYLE3D_PRECOMPUTE_OUTPUT_RE, "stdout")],
 )
 
 

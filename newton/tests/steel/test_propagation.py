@@ -12,6 +12,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.constraint_schedule import get_constraint_coloring_kernel
 from newton._src.solvers.steel._testing import kernel_overrides
 from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
@@ -24,8 +25,9 @@ from newton._src.solvers.steel.kernels import (
     PROPAGATION_UNIT_RING,
 )
 from newton._src.solvers.steel.solver_steel import (
+    _PROPAGATION_TREE_SHARED_BYTES,
+    _PROPAGATION_TREE_WORDS_PER_JOINT,
     _colored_staging_supported,
-    _get_color_propagation_prebuild_kernel,
     _SteelTreePlan,
 )
 from newton.solvers import SolverSteel
@@ -215,6 +217,62 @@ def test_native_tree_kernels_match_generic(test, device):
                 np.testing.assert_allclose(results[0], results[1], rtol=1.0e-4, atol=1.0e-5)
 
 
+def test_uncached_tree_batches(test, device):
+    """Different chain lengths share a sweep with a floating base and match the generic response."""
+    builder = newton.ModelBuilder()
+    _chain(builder, -2.0, 2, 0.2)
+    _chain(builder, -1.0, 3, 0.3)
+    _floating_base(builder, 1.0)
+    builder.add_ground_plane()
+    model = builder.finalize(device=device)
+    results = []
+    for tree_kernel in ("auto", "generic"):
+        with kernel_overrides({"propagation_tree_kernel": tree_kernel}):
+            solver = SolverSteel(model, propagation_cached_response=False, **_response("colored"))
+        state, _ = _step(model, solver)
+        results.append(state.joint_qd.numpy())
+        if tree_kernel == "auto":
+            test.assertEqual(len(solver._propagation_refresh_arts), 1)
+    np.testing.assert_allclose(results[0], results[1], rtol=1.0e-4, atol=1.0e-5)
+
+
+def test_branched_tree_walk_matches_generic(test, device):
+    """A floating base with six two-link legs puts more joints on one level than the walk has lane groups."""
+    builder = newton.ModelBuilder()
+    root = builder.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.3), wp.quat_rpy(0.1, 0.05, 0.0)))
+    builder.add_shape_box(root, hx=0.25, hy=0.15, hz=0.05)
+    joints = [builder.add_joint_free(root)]
+    for leg in range(6):
+        angle = leg * np.pi / 3.0
+        x, y = 0.2 * np.cos(angle), 0.12 * np.sin(angle)
+        parent, parent_xform = root, wp.transform(wp.vec3(x, y, -0.03), wp.quat_identity())
+        for segment in range(2):
+            link = builder.add_link(xform=wp.transform(wp.vec3(x, y, 0.16 - 0.13 * segment), wp.quat_identity()))
+            builder.add_shape_capsule(link, radius=0.03, half_height=0.05)
+            joints.append(
+                builder.add_joint_revolute(
+                    parent,
+                    link,
+                    axis=wp.vec3(-np.sin(angle), np.cos(angle), 0.0),
+                    parent_xform=parent_xform,
+                    child_xform=wp.transform(wp.vec3(0.0, 0.0, 0.065), wp.quat_identity()),
+                )
+            )
+            parent, parent_xform = link, wp.transform(wp.vec3(0.0, 0.0, -0.065), wp.quat_identity())
+    builder.add_articulation(joints)
+    builder.add_ground_plane()
+    model = builder.finalize(device=device)
+    results = []
+    for tree_kernel in ("auto", "generic"):
+        with kernel_overrides({"propagation_tree_kernel": tree_kernel}):
+            solver = SolverSteel(model, iterations=8, propagation_cached_response=False, **_response("colored"))
+        test.assertEqual(any(solver._propagation_native_tree.values()), tree_kernel == "auto")
+        state, contacts = _step(model, solver, steps=4)
+        test.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 6)
+        results.append(state.joint_qd.numpy())
+    np.testing.assert_allclose(results[0], results[1], rtol=1.0e-4, atol=1.0e-5)
+
+
 def test_propagation_row_overflow_is_flagged_and_reset(test, device):
     """Flag a world whose propagation rows exceed their capacity until that world is reset."""
     builder = newton.ModelBuilder()
@@ -274,6 +332,37 @@ def test_captured_steps_match_eager(test, device):
             captured_q, captured_qd = run(True)
             np.testing.assert_allclose(captured_q, eager_q, atol=1.0e-6)
             np.testing.assert_allclose(captured_qd, eager_qd, atol=1.0e-5)
+
+
+def test_largest_native_tree_builds(test, device):
+    """The native tree kernels build and step at the most joints their shared-memory gate admits."""
+    largest = _PROPAGATION_TREE_SHARED_BYTES // (4 * _PROPAGATION_TREE_WORDS_PER_JOINT)
+    for links in (largest, largest + 1):
+        builder = newton.ModelBuilder()
+        builder.add_ground_plane()
+        # One hinged hub carrying hinged leaves: a long serial chain would be too ill-conditioned to step.
+        hub = builder.add_link()
+        builder.add_shape_sphere(hub, radius=0.1)
+        joints = [builder.add_joint_revolute(-1, hub, parent_xform=wp.transform(wp.vec3(0.0, 0.0, 0.1)))]
+        quiet = newton.ModelBuilder.ShapeConfig(has_shape_collision=False, collision_group=0)
+        for i in range(links - 1):
+            leaf = builder.add_link()
+            builder.add_shape_box(leaf, hx=0.05, hy=0.01, hz=0.01, cfg=quiet)
+            xform = wp.transform(wp.vec3(0.0, 0.0, 0.2 + 0.03 * i), wp.quat_identity())
+            joints.append(builder.add_joint_revolute(hub, leaf, axis=wp.vec3(0.0, 0.0, 1.0), parent_xform=xform))
+        builder.add_articulation(joints)
+        model = builder.finalize(device=device)
+        pipeline = newton.CollisionPipeline(model)
+        contacts = pipeline.contacts()
+        solver = SolverSteel(model, articulated_contact_response="propagation")
+        test.assertEqual(any(solver._propagation_native_tree.values()), links == largest)
+        state_0, state_1, control = model.state(), model.state(), model.control()
+        newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+        with wp.ScopedCapture(device=device) as capture:
+            pipeline.collide(state_0, contacts)
+            solver.step(state_0, state_1, control, contacts, 1.0 / 240.0)
+        wp.capture_launch(capture.graph)
+        test.assertTrue(np.all(np.isfinite(state_1.joint_qd.numpy())))
 
 
 def _chains_on_global_floor(device, floor):
@@ -528,11 +617,14 @@ devices = get_cuda_test_devices()
 for _name in (
     "test_contact_effective_mass_matches_dense_response",
     "test_native_tree_kernels_match_generic",
+    "test_uncached_tree_batches",
+    "test_branched_tree_walk_matches_generic",
     "test_propagation_row_overflow_is_flagged_and_reset",
     "test_captured_steps_match_eager",
     "test_global_kinematic_floor_moves_articulated_bodies",
     "test_phased_sweeps_touch_only_their_row_family",
     "test_propagation_matches_immediate_when_converged",
+    "test_largest_native_tree_builds",
 ):
     add_function_test(TestSteelPropagation, _name, globals()[_name], devices=devices)
 
@@ -1344,8 +1436,8 @@ def _quadruped_model(device):
     return builder.finalize(device=device)
 
 
-def _three_foot_slider_model(device):
-    """One prismatic-Z DOF carrying three spheres on fixed-linked bodies above a plane."""
+def _three_foot_slider_model(device, *, extra_center_contact=False):
+    """One prismatic-Z DOF carrying three feet on fixed-linked bodies above a plane."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     builder.default_shape_cfg.mu = 0.0
     slider = builder.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity()))
@@ -1356,6 +1448,8 @@ def _three_foot_slider_model(device):
     for x in (-0.2, 0.0, 0.2):
         foot = builder.add_link(xform=wp.transform(wp.vec3(x, 0.0, 0.05), wp.quat_identity()))
         builder.add_shape_sphere(foot, radius=0.05)
+        if extra_center_contact and x == 0.0:
+            builder.add_shape_sphere(foot, radius=0.05, xform=wp.transform(wp.vec3(0.0, 0.15, 0.0), wp.quat_identity()))
         joints.append(
             builder.add_joint_fixed(
                 slider,
@@ -1463,6 +1557,18 @@ def test_shared_dof_feet_reach_rest(test, device):
                 solver = _coupled_solver(model, response, iterations, baumgarte=0.0, cfm=0.0)
                 (qd,) = _rollout(model, solver, np.array([-1.0], dtype=np.float32), 1)
                 test.assertLess(abs(float(qd[0])), 1.0e-3)
+
+
+def test_temporal_split_tracks_contact_count(test, device):
+    """Two contacts on the center foot should give it half the shared slider mobility budget."""
+    model = _three_foot_slider_model(device, extra_center_contact=True)
+    solver = _coupled_solver(
+        model, "propagation", 3, propagation_same_articulation_rows=True, temporal_iterations=True, contact_hertz=80.0
+    )
+    list(_rollout(model, solver, np.array([-1.0], dtype=np.float32), 1))
+    exact = solver._propagation_body_response.numpy()[1:, 2, 2]
+    split = solver._propagation_body_response_split.numpy()[1:, 2, 2]
+    np.testing.assert_allclose(exact / split, [0.25, 0.5, 0.25], rtol=1.0e-5)
 
 
 def test_shared_dof_feet_split_their_whole_response(test, device):
@@ -1600,6 +1706,7 @@ class TestSteelPropagationCoupledContacts(unittest.TestCase):
 
 
 for _fn in (
+    test_temporal_split_tracks_contact_count,
     test_shared_dof_feet_reach_rest,
     test_shared_dof_feet_split_their_whole_response,
     test_shared_root_split_matches_across_kernels,
@@ -2181,7 +2288,7 @@ def _run_prebuild(device, worlds, max_constraints, max_body_span, longest_first)
     row_order = wp.zeros(count * max_constraints, dtype=wp.int32, device=device)
     offsets = wp.zeros(count * entries, dtype=wp.int32, device=device)
     sorted_contact = wp.zeros(count * max_constraints, dtype=wp.int32, device=device)
-    kernel = _get_color_propagation_prebuild_kernel(
+    kernel = get_constraint_coloring_kernel(
         max_constraints, entries, 256, stride, device.arch, max_body_span=max_body_span, longest_first=longest_first
     )
     wp.launch_tiled(
@@ -2201,6 +2308,7 @@ def _run_prebuild(device, worlds, max_constraints, max_body_span, longest_first)
             row_order,
             offsets,
             sorted_contact,
+            wp.zeros(0, dtype=wp.vec4i, device=device),
         ],
         block_dim=256,
         device=device,
@@ -2914,46 +3022,54 @@ class TestSteelTreePlan(unittest.TestCase):
         self.assertEqual(parameters["parallel_tree"].kind, inspect.Parameter.KEYWORD_ONLY)
 
     def test_complete_finger_levels_and_serial_group(self):
-        """Schedule every finger segment, parents before children, and keep serial trees in one-lane groups."""
+        """Schedule every finger segment, parents before children, and keep serial trees in a one-lane band."""
         model = _build_fingers(include_chain=True)
         plan = _SteelTreePlan.build(model, _tree_ends(model))
         self.assertIsNotNone(plan)
-        self.assertTrue(any(group.lanes > 1 for group in plan.groups))
-        self.assertTrue(any(group.lanes == 1 for group in plan.groups))
+        # Rows are ordered by width; each band starts on a fresh warp and holds only its width.
+        np.testing.assert_array_equal(plan.lanes, np.sort(plan.lanes))
+        self.assertEqual(plan.lanes[0], 1)
+        self.assertGreater(plan.lanes[-1], 1)
+        bands = plan.bands.numpy()
+        widths, counts = np.unique(plan.lanes, return_counts=True)
+        np.testing.assert_array_equal(bands[:, 1], np.cumsum(counts))
+        np.testing.assert_array_equal(bands[:, 2], widths)
+        warps = -(-counts * widths // 32)
+        np.testing.assert_array_equal(bands[:, 0], np.cumsum(warps) - warps)
+        self.assertEqual(plan.warps, int(warps.sum()))
         seen = []
         parents = model.joint_parent.numpy()
         children = model.joint_child.numpy()
         starts = model.articulation_start.numpy()
-        for group in plan.groups:
-            offsets = group.level_offsets.numpy()
-            segment_offsets = group.segment_offsets.numpy()
-            joints = group.segment_joints.numpy()
-            child_offsets = group.child_offsets.numpy()
-            child_segments = group.child_segments.numpy()
-            for row, articulation in enumerate(group.articulations.numpy()):
-                visited = set()
-                for level in range(group.max_levels):
-                    previous_levels = visited.copy()
-                    for segment in range(offsets[row, level], offsets[row, level + 1]):
-                        segment_joints = joints[segment_offsets[segment] : segment_offsets[segment + 1]]
-                        first_parent = int(parents[segment_joints[0]])
-                        if first_parent >= 0:
-                            self.assertIn(first_parent, previous_levels)
-                        for joint in segment_joints:
-                            if parents[joint] >= 0:
-                                self.assertIn(int(parents[joint]), visited)
-                            visited.add(int(children[joint]))
-                            seen.append(int(joint))
-                        child_ids = child_segments[child_offsets[segment] : child_offsets[segment + 1]]
-                        child_starts = [int(joints[segment_offsets[child]]) for child in child_ids]
-                        self.assertEqual(child_starts, sorted(child_starts, reverse=True))
-                        for child in child_starts:
-                            self.assertEqual(int(parents[child]), int(children[segment_joints[-1]]))
-                if articulation < 3:
-                    self.assertEqual([int(offsets[row, level + 1] - offsets[row, level]) for level in range(2)], [1, 4])
-                    first, last = offsets[row, 0], offsets[row, 2]
-                    np.testing.assert_array_equal(np.diff(segment_offsets[first : last + 1]), [1, 4, 4, 4, 4])
-                    self.assertEqual(len(visited), int(starts[articulation + 1] - starts[articulation]))
+        offsets = plan.level_offsets.numpy()
+        segment_offsets = plan.segment_offsets.numpy()
+        joints = plan.segment_joints.numpy()
+        child_offsets = plan.child_offsets.numpy()
+        child_segments = plan.child_segments.numpy()
+        for row, articulation in enumerate(plan.articulations.numpy()):
+            visited = set()
+            for level in range(plan.max_levels):
+                previous_levels = visited.copy()
+                for segment in range(offsets[row, level], offsets[row, level + 1]):
+                    segment_joints = joints[segment_offsets[segment] : segment_offsets[segment + 1]]
+                    first_parent = int(parents[segment_joints[0]])
+                    if first_parent >= 0:
+                        self.assertIn(first_parent, previous_levels)
+                    for joint in segment_joints:
+                        if parents[joint] >= 0:
+                            self.assertIn(int(parents[joint]), visited)
+                        visited.add(int(children[joint]))
+                        seen.append(int(joint))
+                    child_ids = child_segments[child_offsets[segment] : child_offsets[segment + 1]]
+                    child_starts = [int(joints[segment_offsets[child]]) for child in child_ids]
+                    self.assertEqual(child_starts, sorted(child_starts, reverse=True))
+                    for child in child_starts:
+                        self.assertEqual(int(parents[child]), int(children[segment_joints[-1]]))
+            if articulation < 3:
+                self.assertEqual([int(offsets[row, level + 1] - offsets[row, level]) for level in range(2)], [1, 4])
+                first, last = offsets[row, 0], offsets[row, 2]
+                np.testing.assert_array_equal(np.diff(segment_offsets[first : last + 1]), [1, 4, 4, 4, 4])
+                self.assertEqual(len(visited), int(starts[articulation + 1] - starts[articulation]))
         self.assertEqual(sorted(seen), list(range(model.joint_count)))
 
     def test_comb_retains_joint_levels_when_chain_compression_adds_rounds(self):
@@ -2982,15 +3098,12 @@ class TestSteelTreePlan(unittest.TestCase):
 
         plan = _SteelTreePlan.build(model, _tree_ends(model))
         self.assertIsNotNone(plan)
-        self.assertEqual(len(plan.groups), 1)
-        group = plan.groups[0]
-        self.assertEqual(group.lanes, 4)
-        self.assertEqual(group.max_levels, len(joint_widths))
-        np.testing.assert_array_equal(np.diff(group.level_offsets.numpy()[0]), joint_widths)
-        np.testing.assert_array_equal(
-            np.diff(group.segment_offsets.numpy()), np.ones(model.joint_count, dtype=np.int32)
-        )
-        self.assertEqual(sorted(group.segment_joints.numpy().tolist()), list(range(model.joint_count)))
+        np.testing.assert_array_equal(plan.lanes, [4])
+        np.testing.assert_array_equal(plan.bands.numpy(), [[0, 1, 4, len(joint_widths)]])
+        self.assertEqual(plan.max_levels, len(joint_widths))
+        np.testing.assert_array_equal(np.diff(plan.level_offsets.numpy()[0]), joint_widths)
+        np.testing.assert_array_equal(np.diff(plan.segment_offsets.numpy()), np.ones(model.joint_count, dtype=np.int32))
+        self.assertEqual(sorted(plan.segment_joints.numpy().tolist()), list(range(model.joint_count)))
 
     def test_serial_and_unsafe_topologies_fall_back(self):
         """Return no plan for wholly serial, aliased and cross-articulation topologies."""
@@ -3019,7 +3132,7 @@ class TestSteelTreePlan(unittest.TestCase):
         self.assertTrue(np.any(ends < starts[1:]))
         plan = _SteelTreePlan.build(model, ends)
         self.assertIsNotNone(plan)
-        scheduled = np.sort(np.concatenate([group.segment_joints.numpy() for group in plan.groups]))
+        scheduled = np.sort(plan.segment_joints.numpy())
         tree = np.concatenate([np.arange(starts[art], ends[art]) for art in range(model.articulation_count)])
         np.testing.assert_array_equal(scheduled, tree)
         # A loop-trimmed range of a tree also keeps its plan; the trimmed joint is not scheduled.
@@ -3028,7 +3141,7 @@ class TestSteelTreePlan(unittest.TestCase):
         ends[0] -= 1
         plan = _SteelTreePlan.build(model, ends)
         self.assertIsNotNone(plan)
-        scheduled = np.concatenate([group.segment_joints.numpy() for group in plan.groups])
+        scheduled = plan.segment_joints.numpy()
         self.assertNotIn(int(ends[0]), scheduled.tolist())
 
     def test_shared_topologies_match_per_articulation_schedules(self):
@@ -3037,15 +3150,14 @@ class TestSteelTreePlan(unittest.TestCase):
         ends = SolverSteel(model)._articulation_joint_end.numpy()
         plan = _SteelTreePlan.build(model, ends)
         starts = model.articulation_start.numpy()
-        group = plan.groups[0]
-        self.assertEqual(group.articulation_count, model.articulation_count)
-        offsets = group.level_offsets.numpy()
-        segment_offsets = group.segment_offsets.numpy()
-        joints = group.segment_joints.numpy()
-        child_offsets = group.child_offsets.numpy()
-        child_segments = group.child_segments.numpy()
+        self.assertEqual(plan.articulation_count, model.articulation_count)
+        offsets = plan.level_offsets.numpy()
+        segment_offsets = plan.segment_offsets.numpy()
+        joints = plan.segment_joints.numpy()
+        child_offsets = plan.child_offsets.numpy()
+        child_segments = plan.child_segments.numpy()
         first = None
-        for row in range(group.articulation_count):
+        for row in range(plan.articulation_count):
             lo, hi = offsets[row, 0], offsets[row, -1]
             layout = (
                 np.diff(offsets[row]),
@@ -3069,8 +3181,8 @@ def test_serial_selection_skips_tree_setup(test, device):
                 solver = SolverSteel(model, **options)
             build.assert_not_called()
             test.assertIsNone(solver._tree_plan)
-            test.assertEqual(solver._tree_net_wrenches, ())
-            test.assertEqual(solver._tree_composite_launches, ())
+            test.assertIsNone(solver._tree_net_wrench)
+            test.assertIsNone(solver._tree_composite_launch)
             state = model.state()
             solver._prepare_augmented_state(state)
             solver._stage7_update_kinematics(state)
@@ -3086,12 +3198,12 @@ def test_explicit_parallel_preserves_eligibility_fallback(test, device):
         solver = SolverSteel(model, enable_joint_limits=False, parallel_tree=True)
     build.assert_called_once()
     test.assertIsNotNone(solver._tree_plan)
-    test.assertTrue(any(group.lanes > 1 for group in solver._tree_plan.groups))
-    test.assertEqual(len(solver._tree_net_wrenches), len(solver._tree_plan.groups))
+    test.assertTrue(np.any(solver._tree_plan.lanes > 1))
+    test.assertEqual(solver._tree_net_wrench.shape[0], solver._tree_plan.segment_offsets.shape[0] - 1)
     model = _build_model(device, chain=True)[0]
     solver = SolverSteel(model, enable_joint_limits=False, parallel_tree=True)
     test.assertIsNone(solver._tree_plan)
-    test.assertEqual(solver._tree_net_wrenches, ())
+    test.assertIsNone(solver._tree_net_wrench)
 
 
 def test_backward_torques_with_live_forces_and_passive_terms(test, device):
@@ -3121,10 +3233,10 @@ def test_backward_torques_with_live_forces_and_passive_terms(test, device):
                     state.body_f.assign(wrench)
                     controls[index].joint_f.assign(seed * (1.0 + force_phase))
                     solver._joint_tau.fill_(-123.25)
-                    for scratch in solver._tree_net_wrenches:
-                        scratch.fill_(-123.25)
+                    if solver._tree_net_wrench is not None:
+                        solver._tree_net_wrench.fill_(-123.25)
                     solver._stage1_joint_tau(state, solver, following[index], controls[index], 1.0 / 240.0)
-                for name in ("_body_ft_s", "_joint_tau", "_aug_row_counts", "_aug_row_dof_index", "_aug_row_K"):
+                for name in ("_body_ft_s", "_joint_tau", "_drive_dof_K"):
                     np.testing.assert_allclose(
                         getattr(solvers[1], name).numpy(),
                         getattr(solvers[0], name).numpy(),
@@ -3281,9 +3393,8 @@ def test_stage1_matches_serial_on_loop_closures(test, device):
         atol=3e-6,
         err_msg="_joint_tau",
     )
-    # The drive rows depend on the joint state alone, so the cooperative scan reproduces them exactly.
-    for name in ("_aug_row_counts", "_aug_row_dof_index", "_aug_row_K"):
-        np.testing.assert_array_equal(getattr(solvers[1], name).numpy(), getattr(solvers[0], name).numpy(), name)
+    # Each joint computes its own diagonal independently of traversal order.
+    np.testing.assert_array_equal(solvers[1]._drive_dof_K.numpy(), solvers[0]._drive_dof_K.numpy())
 
 
 def test_composite_inertia_and_drive_rows_match_serial_bitwise(test, device):
@@ -3310,7 +3421,7 @@ def test_composite_inertia_and_drive_rows_match_serial_bitwise(test, device):
                 array.assign(np.where(tree_dof, np.linspace(low, high, model.joint_dof_count), 0.0).astype(np.float32))
             solvers = [_solver(model, enabled=value) for value in (False, True)]
             serial, tree = solvers
-            test.assertTrue(tree._tree_composite_launches)
+            test.assertIsNotNone(tree._tree_composite_launch)
             states = [model.state() for _ in solvers]
             outputs = [model.state() for _ in solvers]
             control = model.control()
@@ -3319,9 +3430,11 @@ def test_composite_inertia_and_drive_rows_match_serial_bitwise(test, device):
                 solver._stage1_fk_id(state, solver, following)
                 solver._joint_tau.zero_()
                 solver._stage1_joint_tau(state, solver, following, control, dt)
-            for label in ("_aug_row_counts", "_aug_row_dof_index", "_aug_row_K"):
-                np.testing.assert_array_equal(getattr(tree, label).numpy(), getattr(serial, label).numpy(), label)
-            test.assertGreater(int(np.sum(serial._aug_row_counts.numpy())), 0)
+            diagonal = serial._drive_dof_K.numpy()
+            test.assertEqual(diagonal.shape, (model.joint_dof_count,))
+            np.testing.assert_array_equal(tree._drive_dof_K.numpy(), diagonal)
+            test.assertTrue(np.any(diagonal > 0.0))
+            test.assertFalse(np.any(diagonal[~tree_dof]))
             # The interval-2 refresh re-materializes masked body inertias from each solver's own COM poses and
             # origins, which the tree forward kinematics forms up to summation order: start both from the serial ones.
             for array in ("_joint_S_s", "_body_I_s", "_body_q_com", "_articulation_origin"):
@@ -3333,6 +3446,14 @@ def test_composite_inertia_and_drive_rows_match_serial_bitwise(test, device):
             np.testing.assert_array_equal(tree._body_I_c.numpy(), serial._body_I_c.numpy(), "_body_I_c")
             tree_bodies = model.joint_child.numpy()[model.joint_articulation.numpy() >= 0]
             test.assertFalse(np.any(serial._body_I_c.numpy()[tree_bodies] == -123.25))
+
+            # Removing all drives and damping must clear the previous diagonal.
+            model.joint_target_ke.zero_()
+            model.joint_target_kd.zero_()
+            for solver, state, following in zip(solvers, states, outputs, strict=True):
+                solver._passive_joint_damping.zero_()
+                solver._stage1_joint_tau(state, solver, following, control, dt)
+                test.assertFalse(np.any(solver._drive_dof_K.numpy()))
 
 
 class TestSteelTreeExecution(unittest.TestCase):

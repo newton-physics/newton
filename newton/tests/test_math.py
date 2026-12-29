@@ -9,6 +9,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.math.spatial import material_displacement_sq
 from newton.tests.unittest_utils import get_test_devices
 
 
@@ -33,6 +34,16 @@ def _quat_velocity_kernel(q_now: wp.array[wp.quat], q_prev: wp.array[wp.quat], d
     """Evaluate finite-difference angular velocity on a Warp device."""
     i = wp.tid()
     result[i] = newton.math.quat_velocity(q_now[i], q_prev[i], dt)
+
+
+class TestMaterialDisplacement(unittest.TestCase):
+    def test_material_displacement(self):
+        # Two unit masses at x=0 and x=2 swap places about a stationary center.
+        start = wp.transform(wp.vec3(0.0), wp.quat_identity())
+        end = wp.transform(wp.vec3(2.0, 0.0, 0.0), wp.quat(0.0, 0.0, 1.0, 0.0))
+        com = wp.vec3(1.0, 0.0, 0.0)
+        inertia = wp.diag(wp.vec3(0.0, 2.0, 2.0))
+        self.assertAlmostEqual(material_displacement_sq(start, end, com, inertia, 0.5), 4.0)
 
 
 class TestMathVectorPredicates(unittest.TestCase):
