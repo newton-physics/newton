@@ -13,11 +13,12 @@ into those blocks, while the gather kernels launch over them directly.
 A kernel belongs here, rather than in one controller family's own ``_common.py``,
 once a second family needs the identical operation: joint-space PD and
 compact-vector accumulation, the block-matrix-vector multiply, the
-view-safe port-plumbing helpers, pose error, a tool-point Jacobian shift,
-the null-space projector, and a batched small-SPD-matrix inverse (plus two
-task-space matrix-vector/matrix-Jacobian products built on it) are all used
-by more than one of the joint-space, operational-space, and
-differential-kinematics controller families.
+view-safe port-plumbing helpers, the conversions between quaternions and
+rotation vectors, pose error, a tool-point Jacobian shift, the null-space
+projector, and a batched small-SPD-matrix inverse (plus two task-space
+matrix-vector/matrix-Jacobian products built on it) are all used by more
+than one of the joint-space, operational-space, differential-kinematics,
+and admittance controller families.
 """
 
 from __future__ import annotations
@@ -35,6 +36,45 @@ from ...math import velocity_at_point
 # magnitude, so float32 cancellation noise on a near-singular matrix can't
 # drive a pivot negative (which would make the square root below NaN).
 _FLOAT32_EPS = wp.constant(wp.float32(np.finfo(np.float32).eps))
+
+
+@wp.func
+def _quat_to_rotation_vector(q: wp.quat) -> wp.vec3:
+    """Rotation vector (axis times angle, angle in [0, pi]) of a unit quaternion.
+
+    Inlines Warp's own ``quat_to_axis_angle`` formula
+    (``newton/native/quat.h``) rather than calling it, because that builtin
+    divides by the quaternion's vector-part norm with no guard — it returns
+    NaN once the rotation is small enough that the norm underflows, which is
+    exactly the common steady-state case for a controller. The small-angle
+    branch below is the first-order Taylor expansion instead: for a unit
+    quaternion near identity, ``q ~= (1, half_angle * axis)``, so ``2 *
+    vector_part ~= angle * axis`` directly, with no division at all.
+    """
+    # Every unit quaternion has two equally valid representations, q and -q;
+    # picking the one with a non-negative scalar part is what keeps the
+    # extracted angle in [0, pi] (the shorter of the two possible rotations)
+    # instead of occasionally reporting the longer way around.
+    q_short = q
+    if q[3] < 0.0:
+        q_short = -q
+
+    vector_part = wp.vec3(q_short[0], q_short[1], q_short[2])
+    vector_part_norm = wp.length(vector_part)
+    if vector_part_norm > 1.0e-8:
+        angle = 2.0 * wp.atan2(vector_part_norm, q_short[3])
+        return (vector_part / vector_part_norm) * angle
+    return 2.0 * vector_part
+
+
+@wp.func
+def _rotation_vector_to_quat(rotation_vector: wp.vec3) -> wp.quat:
+    """Unit quaternion of a rotation vector, the inverse of :func:`_quat_to_rotation_vector`."""
+    angle = wp.length(rotation_vector)
+    if angle > 1.0e-8:
+        return wp.quat_from_axis_angle(rotation_vector / angle, angle)
+    half = 0.5 * rotation_vector
+    return wp.normalize(wp.quat(half[0], half[1], half[2], 1.0))
 
 
 @wp.kernel
@@ -60,16 +100,8 @@ def _pose_error_kernel(
     Derivation: with quaternions written so ``q * p`` composes like Warp's
     ``transform *`` (apply ``p`` first, then ``q``), the rotation that "undoes
     current, then applies desired" is ``quat_error = q_desired * q_current^-1``.
-    Its axis-angle form is exactly that carrying rotation. Extracting it
-    inlines Warp's own ``quat_to_axis_angle`` formula
-    (``newton/native/quat.h``) rather than calling it directly, because that
-    builtin divides by the quaternion's vector-part norm with no guard — it
-    returns NaN once the two orientations are close enough that the norm
-    underflows, which is exactly the common steady-state case for a pose
-    tracker. The small-angle branch below is quat_error's first-order Taylor
-    expansion instead: for a unit quaternion near identity,
-    ``quat_error ~= (1, half_angle * axis)``, so ``2 * vector_part ~= angle *
-    axis`` directly, with no division at all.
+    Its axis-angle form (:func:`_quat_to_rotation_vector`) is exactly that
+    carrying rotation, the shorter way around.
     """
     robot_idx = wp.tid()
 
@@ -79,22 +111,8 @@ def _pose_error_kernel(
     quat_current = wp.transform_get_rotation(current)
     quat_desired = wp.transform_get_rotation(desired_pose[robot_idx])
     quat_error = quat_desired * wp.quat_inverse(quat_current)
-    # Every unit quaternion has two equally valid representations, q and -q;
-    # picking the one with a non-negative scalar part is what keeps the
-    # extracted angle in [0, pi] (the shorter of the two possible rotations)
-    # instead of occasionally reporting the longer way around.
-    if quat_error[3] < 0.0:
-        quat_error = -quat_error
 
-    quat_error_vector = wp.vec3(quat_error[0], quat_error[1], quat_error[2])
-    quat_error_vector_norm = wp.length(quat_error_vector)
-    if quat_error_vector_norm > 1.0e-8:
-        angle = 2.0 * wp.atan2(quat_error_vector_norm, quat_error[3])
-        orientation_error = (quat_error_vector / quat_error_vector_norm) * angle
-    else:
-        orientation_error = 2.0 * quat_error_vector
-
-    pose_error[robot_idx] = wp.spatial_vector(position_error, orientation_error)
+    pose_error[robot_idx] = wp.spatial_vector(position_error, _quat_to_rotation_vector(quat_error))
 
 
 @wp.kernel
@@ -532,6 +550,7 @@ _GATHER_KERNELS_BY_DTYPE_AND_RANK = {
 for _dtype, _kernels in _GATHER_KERNELS_BY_DTYPE_AND_RANK.items():
     if 1 in _kernels:
         wp.overload(_gather_rank1_port_kernel, {"port": wp.indexedarray(dtype=_dtype), "out": wp.array[_dtype]})
+        wp.overload(_scatter_port_kernel, {"values": wp.array[_dtype], "port": wp.indexedarray(dtype=_dtype)})
 
 
 def _port_source(

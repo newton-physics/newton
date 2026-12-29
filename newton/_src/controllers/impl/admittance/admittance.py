@@ -13,7 +13,7 @@ no model-based/model-free pair, unlike the other controller families.
 Admittance law, per axis of the operational frame (terms enabled at
 construction):
 
-    M · ë + D · ė + K · e = [desired_wrench if use_desired_wrench else 0] - measured_wrench
+    M · ë + D · ė + K · e = [reference_wrench if use_reference_wrench else 0] - measured_wrench
 
 ``e`` is the compliant tool pose's displacement from the reference tool pose:
 a position offset added to the reference position, and a rotation vector
@@ -21,22 +21,45 @@ whose rotation is applied to the reference orientation about the
 operational frame's axes. ``ė`` is its twist. ``M``/``D``/``K`` are diagonal,
 per-axis in the operational frame, and may change every step.
 
-Each step advances ``(e, ė)`` by one backward-Euler step, solving the spring
-and damper implicitly, axis by axis:
+Every reference input is given in the operational frame. ``measured_wrench``
+is given in world coordinates (e.g. a force/torque sensor's reading) and
+rotated into the operational frame before anything else happens. The
+operational frame is treated as constant for the duration of one :meth:`step`
+call (no correction for its own linear or angular velocity, if it has any) —
+a locally-constant-frame approximation, not an exact moving-reference-frame
+treatment.
+
+Each step solves for the new twist, axis by axis, with the damper acting on
+that new twist and the spring on the displacement it leads to,
+``e + dt · ė⁺``. It then advances the displacement by it:
 
     ė⁺ = (M · ė + dt · (w - K · e)) / (M + dt · D + dt² · K)
     e⁺ = e ⊞ dt · ė⁺
 
 where ``w`` is the right-hand side above and ``⊞`` adds the position half
-and composes the rotation half on the rotation group. For constant
-non-negative gains this step never increases the virtual energy
-``½ ėᵀ M ė + ½ eᵀ K e`` when ``w = 0``, for any ``dt``, so gains may be
-changed every step — e.g. by a learned policy — without the integration
-going unstable.
+and composes the rotation half on the rotation group. For the position half
+this is exactly a backward-Euler step. For the rotation half it is only an
+approximation of one, because rotation vectors do not add: the composed
+``e⁺`` equals the ``e + dt · ė⁺`` the spring was solved for only if the two
+rotations share an axis.
+
+For constant non-negative gains and ``w = 0``, a step never increases the
+virtual energy ``½ ėᵀ M ė + ½ eᵀ K e``, for any ``dt``, provided the three
+rotational stiffnesses are equal. The composed rotation vector is never
+longer than the one the spring was solved for, and with equal stiffnesses
+its length alone sets the spring energy. With unequal ones, the rotation
+half can gain energy.
+
+Changing the gains between steps voids that guarantee, even if every set of
+gains is stable on its own. Raising ``K`` while displaced or ``M`` while
+moving adds up to ``½ ΔK e² + ½ ΔM ė²`` per axis, so a gain schedule or
+learned policy that keeps doing so can make the motion grow without bound.
+Changing ``D``, or lowering ``K`` or ``M``, adds none.
 """
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import numpy as np
@@ -44,39 +67,17 @@ import warp as wp
 
 from ...controller import ControllerBase
 from ...utils import _validate_array
-from .._common import _port_destination, _port_source, _write_port
+from .._common import (
+    _port_destination,
+    _port_source,
+    _quat_to_rotation_vector,
+    _rotation_vector_to_quat,
+    _write_port,
+)
 from ..operational_space._common import _rotate_spatial_vector
 from ..operational_space.model_free import _validate_gain_argument, _validate_transform_argument
 
 _IDENTITY_TRANSFORM = wp.transform()
-
-
-@wp.func
-def _quat_to_rotation_vector(q: wp.quat) -> wp.vec3:
-    """Rotation vector (axis times angle, angle in [0, pi]) of a unit quaternion.
-
-    Same small-angle treatment as :func:`_pose_error_kernel`: Warp's
-    ``quat_to_axis_angle`` divides by the vector-part norm unguarded, which
-    is NaN at the rest state, the most common state of all.
-    """
-    sign = 1.0
-    if q[3] < 0.0:
-        sign = -1.0
-    vector_part = sign * wp.vec3(q[0], q[1], q[2])
-    vector_part_norm = wp.length(vector_part)
-    if vector_part_norm > 1.0e-8:
-        return vector_part * (2.0 * wp.atan2(vector_part_norm, sign * q[3]) / vector_part_norm)
-    return 2.0 * vector_part
-
-
-@wp.func
-def _rotation_vector_to_quat(rotation_vector: wp.vec3) -> wp.quat:
-    """Unit quaternion of a rotation vector (axis times angle)."""
-    angle = wp.length(rotation_vector)
-    if angle > 1.0e-8:
-        return wp.quat_from_axis_angle(rotation_vector / angle, angle)
-    half = 0.5 * rotation_vector
-    return wp.normalize(wp.quat(half[0], half[1], half[2], 1.0))
 
 
 @wp.kernel
@@ -84,8 +85,8 @@ def _admittance_step_kernel(
     operational_frame_pose_world: wp.array[wp.transform],  # (robot_count,)
     reference_tool_pose_operational: wp.array[wp.transform],  # (robot_count,)
     reference_twist_operational: wp.array[wp.spatial_vector],  # (robot_count,)
+    reference_wrench_operational: wp.array[wp.spatial_vector],  # (robot_count,) zeros when disabled
     measured_wrench_world: wp.array[wp.spatial_vector],  # (robot_count,) tool on environment
-    desired_wrench_world: wp.array[wp.spatial_vector],  # (robot_count,) zeros when disabled
     virtual_stiffness: wp.array[wp.spatial_vector],  # (robot_count,) operational-frame-local
     virtual_damping: wp.array[wp.spatial_vector],  # (robot_count,) operational-frame-local
     virtual_mass: wp.array[wp.spatial_vector],  # (robot_count,) operational-frame-local
@@ -105,61 +106,63 @@ def _admittance_step_kernel(
     robot = wp.tid()
     h = dt[0]
 
-    operational_frame = operational_frame_pose_world[robot]
-    reference_pose = reference_tool_pose_operational[robot]
-    reference_twist = reference_twist_operational[robot]
-    displacement = displacement_operational[robot]
-    displacement_twist = displacement_twist_operational[robot]
-    stiffness = virtual_stiffness[robot]
-    damping = virtual_damping[robot]
-    mass = virtual_mass[robot]
+    coordinate_change_world_from_operational = operational_frame_pose_world[robot]
+    reference_pose_operational = reference_tool_pose_operational[robot]
+    reference_velocity_operational = wp.spatial_top(reference_twist_operational[robot])
+    reference_angular_velocity_operational = wp.spatial_bottom(reference_twist_operational[robot])
+    offset_operational = displacement_operational[robot]
+    offset_twist_operational = displacement_twist_operational[robot]
+    stiffness_operational = virtual_stiffness[robot]
+    damping_operational = virtual_damping[robot]
+    mass_operational = virtual_mass[robot]
 
-    quat_operational_from_world = wp.quat_inverse(wp.transform_get_rotation(operational_frame))
-    wrench = _rotate_spatial_vector(
-        quat_operational_from_world, desired_wrench_world[robot] - measured_wrench_world[robot]
+    quat_operational_from_world = wp.quat_inverse(wp.transform_get_rotation(coordinate_change_world_from_operational))
+    wrench_error_operational = reference_wrench_operational[robot] - _rotate_spatial_vector(
+        quat_operational_from_world, measured_wrench_world[robot]
     )
 
-    # Backward Euler, one decoupled axis at a time: the spring is evaluated at
-    # the end-of-step displacement e + h * ė⁺, which is what puts the dt² K
-    # term in the denominator. An axis with no positive gain has no defined
-    # response, so it is held still rather than divided by zero.
-    displacement_twist_next = wp.spatial_vector()
+    # Solve one decoupled axis at a time. The spring acts on the displacement
+    # e + h * ė⁺ this twist leads to, which is what puts the h² K term in the
+    # denominator. An axis with no positive gain has no defined response, so
+    # it is held still rather than divided by zero.
+    offset_twist_next_operational = wp.spatial_vector()
     for axis in range(6):
-        k = wp.max(stiffness[axis], 0.0)
-        d = wp.max(damping[axis], 0.0)
-        m = wp.max(mass[axis], 0.0)
+        k = wp.max(stiffness_operational[axis], 0.0)
+        d = wp.max(damping_operational[axis], 0.0)
+        m = wp.max(mass_operational[axis], 0.0)
         denominator = m + h * d + h * h * k
         if denominator > 0.0:
-            displacement_twist_next[axis] = (
-                m * displacement_twist[axis] + h * (wrench[axis] - k * displacement[axis])
+            offset_twist_next_operational[axis] = (
+                m * offset_twist_operational[axis] + h * (wrench_error_operational[axis] - k * offset_operational[axis])
             ) / denominator
 
-    position_offset_next = wp.spatial_top(displacement) + h * wp.spatial_top(displacement_twist_next)
+    position_offset_next_operational = wp.spatial_top(offset_operational) + h * wp.spatial_top(
+        offset_twist_next_operational
+    )
     # The angular twist is about the operational frame's fixed axes, so its
     # increment composes on the left of the current rotation offset.
-    rotation_offset_next = wp.normalize(
-        _rotation_vector_to_quat(h * wp.spatial_bottom(displacement_twist_next))
-        * _rotation_vector_to_quat(wp.spatial_bottom(displacement))
+    rotation_offset_next_operational = wp.normalize(
+        _rotation_vector_to_quat(h * wp.spatial_bottom(offset_twist_next_operational))
+        * _rotation_vector_to_quat(wp.spatial_bottom(offset_operational))
     )
 
-    compliant_pose = wp.transform(
-        wp.transform_get_translation(reference_pose) + position_offset_next,
-        wp.normalize(rotation_offset_next * wp.transform_get_rotation(reference_pose)),
+    compliant_pose_operational = wp.transform(
+        wp.transform_get_translation(reference_pose_operational) + position_offset_next_operational,
+        wp.normalize(rotation_offset_next_operational * wp.transform_get_rotation(reference_pose_operational)),
     )
+
+    compliant_tool_pose_operational[robot] = compliant_pose_operational
+    compliant_tool_pose_world[robot] = coordinate_change_world_from_operational * compliant_pose_operational
     # d/dt (q_offset * q_reference) = ½ (ω_offset + R_offset ω_reference) * (q_offset * q_reference).
-    compliant_twist = wp.spatial_vector(
-        wp.spatial_top(reference_twist) + wp.spatial_top(displacement_twist_next),
-        wp.spatial_bottom(displacement_twist_next)
-        + wp.quat_rotate(rotation_offset_next, wp.spatial_bottom(reference_twist)),
+    compliant_twist_operational[robot] = wp.spatial_vector(
+        reference_velocity_operational + wp.spatial_top(offset_twist_next_operational),
+        wp.spatial_bottom(offset_twist_next_operational)
+        + wp.quat_rotate(rotation_offset_next_operational, reference_angular_velocity_operational),
     )
-
-    compliant_tool_pose_operational[robot] = compliant_pose
-    compliant_tool_pose_world[robot] = operational_frame * compliant_pose
-    compliant_twist_operational[robot] = compliant_twist
     displacement_operational_out[robot] = wp.spatial_vector(
-        position_offset_next, _quat_to_rotation_vector(rotation_offset_next)
+        position_offset_next_operational, _quat_to_rotation_vector(rotation_offset_next_operational)
     )
-    displacement_twist_operational_out[robot] = displacement_twist_next
+    displacement_twist_operational_out[robot] = offset_twist_next_operational
 
 
 def _validate_non_negative_gain(value: Any, name: str) -> np.ndarray | None:
@@ -196,20 +199,34 @@ class ControllerAdmittance(ControllerBase):
 
     .. math::
 
-        M \\ddot{e} + D \\dot{e} + K e = w_{des} - w_{meas},
+        M \\ddot{e} + D \\dot{e} + K e = w_{ref} - w_{meas},
 
     where :math:`e` is the compliant pose's displacement from the reference
-    pose (a position offset and a rotation vector) and :math:`w_{meas}` the
-    measured wrench the tool exerts on its environment. Each :meth:`step`
-    advances the displacement by one backward-Euler step, which stays stable
-    for any non-negative gains and any ``dt``. Gains passed as ``None`` are
-    read from the input struct every step, so they can be varied
-    online — variable admittance — e.g. stiff in free space and compliant in
-    contact, or output by a learned policy.
+    pose (a position offset and a rotation vector), :math:`w_{meas}` the
+    measured wrench the tool exerts on its environment, and :math:`w_{ref}`
+    an optional setpoint for it.
 
-    With ``virtual_stiffness`` zero on an axis and ``use_desired_wrench``
-    enabled, the steady state on that axis is ``measured = desired``: the
-    controller then performs explicit force tracking, moving the reference
+    Each :meth:`step` solves for the new twist of the displacement, with the
+    spring and damper implicit, and then advances the displacement by it.
+    With constant non-negative gains, and equal stiffness on the three
+    orientation axes, a step of any ``dt`` adds no energy to the virtual
+    mass-spring-damper beyond the work done by :math:`w_{ref} - w_{meas}`.
+    The force loop closed through the robot and its environment is a separate
+    matter: against a stiff contact, it needs enough virtual damping to stay
+    stable.
+
+    Gains passed as ``None`` are read from the input struct every step, so
+    they can be varied online — variable admittance — e.g. stiff in free
+    space and compliant in contact, or output by a learned policy. Varying
+    them is not unconditionally stable, even among gains that are each stable
+    when held constant: raising the stiffness while displaced, or the mass
+    while moving, adds energy, and a schedule that keeps doing so can make
+    the motion grow without bound. Changing the damping, or lowering the
+    stiffness or mass, adds none.
+
+    With ``virtual_stiffness`` zero on an axis and ``use_reference_wrench``
+    enabled, the steady state on that axis is ``measured = reference``: the
+    controller then performs explicit force tracking, displacing the tool
     along that axis until the contact wrench matches the setpoint (e.g.
     pressing a tool onto a surface of unknown height).
 
@@ -269,12 +286,15 @@ class ControllerAdmittance(ControllerBase):
             ``wp.transform`` to apply the same fixed pose to every robot, an
             array of shape [controlled_robot_count] to set them individually,
             or ``None`` to read ``inputs.operational_frame_pose_world`` each
-            step for a time-varying frame. Defaults to identity (coincides
-            with world frame).
-        use_desired_wrench: Add a desired contact wrench setpoint,
-            ``inputs.desired_wrench_world``, to the right-hand side, so the
-            controller regulates the measured wrench toward it rather than
-            toward zero.
+            step for a time-varying frame. There is no input for the frame's
+            own twist: each step treats the frame as constant, so with a
+            time-varying one the results are approximate, and more accurate
+            the slower it moves. Defaults to identity (coincides with world
+            frame).
+        use_reference_wrench: Add a reference contact wrench,
+            ``inputs.reference_wrench_operational``, to the right-hand side,
+            so the controller regulates the measured wrench toward it rather
+            than toward zero.
         device: Warp device.
         requires_grad: Not supported at this time; must be ``False``.
     """
@@ -291,10 +311,10 @@ class ControllerAdmittance(ControllerBase):
         """Reference (nominal, contact-free) tool pose, relative to the operational frame [m, unitless quaternion], shape [controlled_robot_count]."""
         reference_twist_operational: wp.array[wp.spatial_vector] | wp.indexedarray[wp.spatial_vector]
         """Reference tool twist (linear, angular), components expressed in the operational frame [m/s, rad/s], shape [controlled_robot_count]."""
+        reference_wrench_operational: wp.array[wp.spatial_vector] | wp.indexedarray[wp.spatial_vector] | None
+        """Reference contact wrench (force, moment about the tool point) the tool should exert on its environment, components expressed in the operational frame [N, N·m], shape [controlled_robot_count]. ``None`` unless ``use_reference_wrench=True``."""
         measured_wrench_world: wp.array[wp.spatial_vector] | wp.indexedarray[wp.spatial_vector]
         """Measured contact wrench (force, moment about the tool point) the tool exerts on its environment, in world coordinates [N, N·m], shape [controlled_robot_count]."""
-        desired_wrench_world: wp.array[wp.spatial_vector] | wp.indexedarray[wp.spatial_vector] | None
-        """Desired contact wrench (force, moment about the tool point) the tool exerts on its environment, in world coordinates [N, N·m], shape [controlled_robot_count]. ``None`` unless ``use_desired_wrench=True``."""
         displacement_operational: wp.array[wp.spatial_vector] | wp.indexedarray[wp.spatial_vector]
         """Compliant pose's displacement from the reference pose at the start of the step (position offset, rotation vector), operational frame [m, rad], shape [controlled_robot_count]. Zero is the rest state."""
         displacement_twist_operational: wp.array[wp.spatial_vector] | wp.indexedarray[wp.spatial_vector]
@@ -330,7 +350,7 @@ class ControllerAdmittance(ControllerBase):
         virtual_damping: wp.array[wp.spatial_vector] | wp.spatial_vector | float | None,
         virtual_mass: wp.array[wp.spatial_vector] | wp.spatial_vector | float | None,
         operational_frame_pose_world: wp.array[wp.transform] | wp.transform | None = _IDENTITY_TRANSFORM,
-        use_desired_wrench: bool = False,
+        use_reference_wrench: bool = False,
         device: Any = None,
         requires_grad: bool = False,
     ):
@@ -367,7 +387,7 @@ class ControllerAdmittance(ControllerBase):
         )
 
         self._controlled_robot_count = controlled_robot_count
-        self._use_desired_wrench = bool(use_desired_wrench)
+        self._use_reference_wrench = bool(use_reference_wrench)
         self._requires_grad = requires_grad
 
         self._stiffness_baked = self._bake(virtual_stiffness, wp.spatial_vector)
@@ -384,8 +404,8 @@ class ControllerAdmittance(ControllerBase):
         self._input_bufs = {
             "reference_tool_pose_operational": _buf(wp.transform),
             "reference_twist_operational": _buf(wp.spatial_vector),
+            "reference_wrench_operational": _buf(wp.spatial_vector),
             "measured_wrench_world": _buf(wp.spatial_vector),
-            "desired_wrench_world": _buf(wp.spatial_vector),
             "displacement_operational": _buf(wp.spatial_vector),
             "displacement_twist_operational": _buf(wp.spatial_vector),
             "operational_frame_pose_world": _buf(wp.transform),
@@ -400,7 +420,7 @@ class ControllerAdmittance(ControllerBase):
             "displacement_operational": _buf(wp.spatial_vector),
             "displacement_twist_operational": _buf(wp.spatial_vector),
         }
-        # Stands in for desired_wrench_world when use_desired_wrench=False.
+        # Stands in for reference_wrench_operational when use_reference_wrench=False.
         self._zero_wrench = _buf(wp.spatial_vector)
         self._dt_buf = wp.zeros(1, dtype=wp.float32, device=self._device)
 
@@ -452,8 +472,8 @@ class ControllerAdmittance(ControllerBase):
         inputs = ControllerAdmittance.Inputs()
         inputs.reference_tool_pose_operational = _port(wp.transform)
         inputs.reference_twist_operational = _port(wp.spatial_vector)
+        inputs.reference_wrench_operational = _port(wp.spatial_vector, self._use_reference_wrench)
         inputs.measured_wrench_world = _port(wp.spatial_vector)
-        inputs.desired_wrench_world = _port(wp.spatial_vector, self._use_desired_wrench)
         inputs.displacement_operational = _port(wp.spatial_vector)
         inputs.displacement_twist_operational = _port(wp.spatial_vector)
         inputs.operational_frame_pose_world = _port(wp.transform, self._operational_frame_baked is None)
@@ -486,16 +506,17 @@ class ControllerAdmittance(ControllerBase):
             inputs: Populated :class:`Inputs` struct.
             outputs: :class:`Outputs` struct to write into. Its displacement
                 fields may be bound to the same arrays as the inputs'.
-            dt: Step duration [s], a positive float or a ``wp.array`` of
-                shape (1,) so a captured graph can be replayed with a
-                different step.
+            dt: Step duration [s], a positive, finite float or a
+                ``wp.array`` of shape (1,) so a captured graph can be
+                replayed with a different step. The value in an array is not
+                checked.
         """
         n = self._controlled_robot_count
 
         # Every check runs before the first launch, so a rejected call leaves
         # the outputs -- possibly aliased to the inputs -- untouched.
         live = {
-            "desired_wrench_world": (self._use_desired_wrench, "use_desired_wrench"),
+            "reference_wrench_operational": (self._use_reference_wrench, "use_reference_wrench"),
             "operational_frame_pose_world": (
                 self._operational_frame_baked is None,
                 "a live operational_frame_pose_world",
@@ -546,8 +567,8 @@ class ControllerAdmittance(ControllerBase):
             )
         if isinstance(dt, wp.array):
             _validate_array(array=dt, name="dt", dtype=wp.float32, shape=(1,), device=self._device)
-        elif isinstance(dt, bool) or not isinstance(dt, (int, float)) or not dt > 0.0:
-            raise ValueError(f"dt must be a positive float or a wp.array of shape (1,), got {dt!r}.")
+        elif isinstance(dt, bool) or not isinstance(dt, (int, float)) or not (dt > 0.0 and math.isfinite(dt)):
+            raise ValueError(f"dt must be a positive, finite float or a wp.array of shape (1,), got {dt!r}.")
 
         sources = {
             name: _port_source(getattr(inputs, name), self._input_bufs[name], n, self._device)
@@ -569,8 +590,8 @@ class ControllerAdmittance(ControllerBase):
                 sources.get("operational_frame_pose_world", self._operational_frame_baked),
                 sources["reference_tool_pose_operational"],
                 sources["reference_twist_operational"],
+                sources.get("reference_wrench_operational", self._zero_wrench),
                 sources["measured_wrench_world"],
-                sources.get("desired_wrench_world", self._zero_wrench),
                 sources.get("virtual_stiffness", self._stiffness_baked),
                 sources.get("virtual_damping", self._damping_baked),
                 sources.get("virtual_mass", self._mass_baked),

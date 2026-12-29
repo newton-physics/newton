@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import math
 import unittest
 
 import numpy as np
@@ -26,7 +27,7 @@ def _make_ctrl(
     damping=20.0,
     mass=1.0,
     operational_frame_pose_world=None,
-    use_desired_wrench=False,
+    use_reference_wrench=False,
 ):
     kwargs = {}
     if operational_frame_pose_world is not None:
@@ -36,7 +37,7 @@ def _make_ctrl(
         virtual_stiffness=stiffness,
         virtual_damping=damping,
         virtual_mass=mass,
-        use_desired_wrench=use_desired_wrench,
+        use_reference_wrench=use_reference_wrench,
         device=device,
         **kwargs,
     )
@@ -80,7 +81,7 @@ def test_zero_wrench_at_rest_tracks_reference(test, device):
 
 
 def test_single_step_matches_backward_euler(test, device):
-    """Advance every axis by exactly one backward-Euler step of M ë + D ė + K e = w_des - w_meas.
+    """Advance every axis by exactly one backward-Euler step of M ë + D ė + K e = w_ref - w_meas.
 
     Gains, displacement, and twist differ per axis, so an axis permutation
     would be caught. The rotation stays about one axis, where composing on
@@ -94,28 +95,52 @@ def test_single_step_matches_backward_euler(test, device):
         stiffness=wp.spatial_vector(*stiffness),
         damping=wp.spatial_vector(*damping),
         mass=wp.spatial_vector(*mass),
-        use_desired_wrench=True,
+        use_reference_wrench=True,
     )
     inputs, outputs = _ports_at_rest(ctrl)
     displacement = np.array([0.01, -0.02, 0.005, 0.0, 0.0, 0.3], dtype=np.float32)
     displacement_twist = np.array([0.1, 0.2, -0.3, 0.0, 0.0, -0.4], dtype=np.float32)
     measured = np.array([1.0, -2.0, 3.0, 0.0, 0.0, -0.5], dtype=np.float32)
-    desired = np.array([0.5, 0.5, -1.0, 0.0, 0.0, 0.25], dtype=np.float32)
+    reference = np.array([0.5, 0.5, -1.0, 0.0, 0.0, 0.25], dtype=np.float32)
     inputs.displacement_operational.assign(displacement[None])
     inputs.displacement_twist_operational.assign(displacement_twist[None])
     inputs.measured_wrench_world.assign(measured[None])
-    inputs.desired_wrench_world.assign(desired[None])
+    inputs.reference_wrench_operational.assign(reference[None])
     dt = 0.01
 
     ctrl.step(inputs=inputs, outputs=outputs, dt=dt)
 
-    wrench = desired - measured
+    wrench = reference - measured
     expected_twist = (mass * displacement_twist + dt * (wrench - stiffness * displacement)) / (
         mass + dt * damping + dt * dt * stiffness
     )
     expected_displacement = displacement + dt * expected_twist
     np.testing.assert_allclose(outputs.displacement_twist_operational.numpy()[0], expected_twist, rtol=1e-5, atol=1e-6)
     np.testing.assert_allclose(outputs.displacement_operational.numpy()[0], expected_displacement, rtol=1e-5, atol=1e-6)
+
+
+def test_rotation_increment_composes_about_operational_axes(test, device):
+    """Turn the current rotation offset about the operational frame's axes, not the offset's own.
+
+    From a 90 degree offset about z, turning at 1 rad/s about operational x
+    for 0.1 s must give Rx(0.1) * Rz(90 deg). The reversed product would turn
+    about the offset's own x axis instead, leaving the tool's x axis at (0, 1, 0).
+    """
+    ctrl = _make_ctrl(device, stiffness=0.0, damping=0.0, mass=1.0)
+    inputs, outputs = _ports_at_rest(ctrl)
+    inputs.displacement_operational.assign(np.array([[0.0, 0.0, 0.0, 0.0, 0.0, 0.5 * np.pi]], dtype=np.float32))
+    inputs.displacement_twist_operational.assign(np.array([[0.0, 0.0, 0.0, 1.0, 0.0, 0.0]], dtype=np.float32))
+
+    ctrl.step(inputs=inputs, outputs=outputs, dt=0.1)
+
+    orientation = wp.quat(*outputs.compliant_tool_pose_operational.numpy()[0, 3:].tolist())
+    c, s = np.cos(0.1), np.sin(0.1)
+    # The columns are the tool's axes: x along (0, c, s), y along (-1, 0, 0), z along (0, -s, c).
+    np.testing.assert_allclose(
+        np.array(wp.quat_to_matrix(orientation)).reshape(3, 3),
+        [[0.0, -1.0, 0.0], [c, 0.0, -s], [s, 0.0, c]],
+        atol=1e-6,
+    )
 
 
 def test_static_wrench_settles_at_wrench_over_stiffness(test, device):
@@ -144,26 +169,28 @@ def test_static_wrench_settles_at_wrench_over_stiffness(test, device):
     np.testing.assert_allclose(compliant_pose[3:], [0.0, 0.0, np.sin(half_angle), np.cos(half_angle)], atol=1e-5)
 
 
-def test_zero_stiffness_tracks_desired_force_on_unknown_surface(test, device):
+def test_zero_stiffness_tracks_reference_force_on_unknown_surface(test, device):
     """Press until the contact force matches the setpoint, wherever the surface turns out to be.
 
     Closed loop against a stiff spring wall 20 mm below the reference, unknown
     to the controller: with zero virtual stiffness on z, the only steady state
-    is measured == desired, reached 10 N / 5000 N/m = 2 mm into the wall.
+    is measured == reference, reached 10 N / 5000 N/m = 2 mm into the wall.
     """
     wall_height = -0.02
     wall_stiffness = 5000.0
-    desired_force = 10.0
+    reference_force = 10.0
     ctrl = _make_ctrl(
         device,
         stiffness=wp.spatial_vector(500.0, 500.0, 0.0, 50.0, 50.0, 50.0),
         damping=wp.spatial_vector(50.0, 50.0, 400.0, 5.0, 5.0, 5.0),
         mass=wp.spatial_vector(1.0, 1.0, 1.0, 0.1, 0.1, 0.1),
-        use_desired_wrench=True,
+        use_reference_wrench=True,
     )
     inputs, outputs = _ports_at_rest(ctrl)
     # Pressing down: the tool exerts -z force on the wall.
-    inputs.desired_wrench_world.assign(np.array([[0.0, 0.0, -desired_force, 0.0, 0.0, 0.0]], dtype=np.float32))
+    inputs.reference_wrench_operational.assign(
+        np.array([[0.0, 0.0, -reference_force, 0.0, 0.0, 0.0]], dtype=np.float32)
+    )
 
     measured = np.zeros((1, 6), dtype=np.float32)
     for _ in range(1500):
@@ -172,7 +199,7 @@ def test_zero_stiffness_tracks_desired_force_on_unknown_surface(test, device):
         tool_height = outputs.compliant_tool_pose_world.numpy()[0, 2]
         measured[0, 2] = -wall_stiffness * max(0.0, wall_height - tool_height)
 
-    test.assertAlmostEqual(-measured[0, 2], desired_force, delta=0.05)
+    test.assertAlmostEqual(-measured[0, 2], reference_force, delta=0.05)
     test.assertAlmostEqual(float(outputs.compliant_tool_pose_world.numpy()[0, 2]), wall_height - 0.002, delta=1e-5)
 
 
@@ -180,7 +207,9 @@ def test_energy_never_increases_for_stiff_gains_and_large_dt(test, device):
     """Dissipate virtual energy every step even where explicit integration would diverge.
 
     With K / M = 1e8 and dt = 0.01, sqrt(K / M) * dt = 100, far past the
-    stability bound of 2 that explicit and semi-implicit Euler share.
+    stability bound of 2 that explicit and semi-implicit Euler share. The
+    gains are constant and the rotational stiffnesses equal: only then is a
+    step guaranteed not to add energy.
     """
     stiffness = np.full(6, 1.0e6)
     mass = np.full(6, 1.0e-2)
@@ -206,11 +235,13 @@ def test_energy_never_increases_for_stiff_gains_and_large_dt(test, device):
 
 
 def test_operational_frame_rotates_wrench_and_composes_world_pose(test, device):
-    """Read gains in the operational frame, and express the world-frame wrench there first.
+    """Rotate only the measured wrench into the operational frame, where the gains and reference wrench already are.
 
     The operational frame is rotated +90 degrees about world z, so world +x
-    is operational -y. A wrench along world x must deflect the operational
-    y axis by its own stiffness, and the world pose must deflect along x.
+    is operational -y, and operational +x is world +y. A measured wrench
+    along world x must deflect the operational y axis by its own stiffness,
+    and a reference wrench along operational x the operational x axis by
+    its own. The world pose must deflect along x and y, respectively.
     """
     frame = wp.transform(wp.vec3(0.5, 0.0, 0.2), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.5 * np.pi))
     ctrl = _make_ctrl(
@@ -219,16 +250,20 @@ def test_operational_frame_rotates_wrench_and_composes_world_pose(test, device):
         damping=wp.spatial_vector(400.0, 40.0, 400.0, 4.0, 4.0, 4.0),
         mass=0.0,
         operational_frame_pose_world=frame,
+        use_reference_wrench=True,
     )
     inputs, outputs = _ports_at_rest(ctrl)
     # The environment pushes the tool along world +x with 2 N.
     inputs.measured_wrench_world.assign(np.array([[-2.0, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32))
+    inputs.reference_wrench_operational.assign(np.array([[5.0, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32))
 
     _run(ctrl, inputs, outputs, dt=0.01, steps=1000)
 
-    np.testing.assert_allclose(inputs.displacement_operational.numpy()[0], [0.0, -0.02, 0.0, 0.0, 0.0, 0.0], atol=1e-5)
+    np.testing.assert_allclose(
+        inputs.displacement_operational.numpy()[0], [0.005, -0.02, 0.0, 0.0, 0.0, 0.0], atol=1e-5
+    )
     world_pose = outputs.compliant_tool_pose_world.numpy()[0]
-    np.testing.assert_allclose(world_pose[:3], [0.52, 0.0, 0.2], atol=1e-5)
+    np.testing.assert_allclose(world_pose[:3], [0.52, 0.005, 0.2], atol=1e-5)
 
 
 def test_compliant_twist_rotates_reference_angular_twist_by_offset(test, device):
@@ -247,21 +282,35 @@ def test_compliant_twist_rotates_reference_angular_twist_by_offset(test, device)
     )
 
 
-def test_live_gains_change_the_equilibrium(test, device):
-    """Read live gains every step, so switching stiffness mid-run moves the equilibrium."""
+def test_live_gains_take_effect_on_the_next_step(test, device):
+    """Read every live gain on every step, so changing any one of them alone changes the very next twist.
+
+    Each case restarts the same controller from zero displacement at 1 m/s
+    and takes one 0.1 s step without any wrench, after which the speed must
+    be M / (M + dt D + dt² K).
+    """
     ctrl = _make_ctrl(device, stiffness=None, damping=None, mass=None)
     inputs, outputs = _ports_at_rest(ctrl)
-    inputs.virtual_damping.fill_(wp.spatial_vector(60.0, 60.0, 60.0, 6.0, 6.0, 6.0))
-    inputs.virtual_mass.fill_(wp.spatial_vector(1.0, 1.0, 1.0, 0.1, 0.1, 0.1))
-    inputs.measured_wrench_world.assign(np.array([[-10.0, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32))
+    for changed, mass, damping, stiffness, expected_speed in (
+        ("nothing", 1.0, 10.0, 0.0, 1.0 / 2.0),
+        ("virtual_mass", 2.0, 10.0, 0.0, 2.0 / 3.0),
+        ("virtual_damping", 1.0, 20.0, 0.0, 1.0 / 3.0),
+        ("virtual_stiffness", 1.0, 10.0, 200.0, 1.0 / 4.0),
+    ):
+        with test.subTest(changed=changed):
+            inputs.virtual_mass.fill_(wp.spatial_vector(mass, mass, mass, mass, mass, mass))
+            inputs.virtual_damping.fill_(wp.spatial_vector(damping, damping, damping, damping, damping, damping))
+            inputs.virtual_stiffness.fill_(
+                wp.spatial_vector(stiffness, stiffness, stiffness, stiffness, stiffness, stiffness)
+            )
+            inputs.displacement_operational.zero_()
+            inputs.displacement_twist_operational.fill_(wp.spatial_vector(1.0, 0.0, 0.0, 0.0, 0.0, 0.0))
 
-    inputs.virtual_stiffness.fill_(wp.spatial_vector(1000.0, 1000.0, 1000.0, 10.0, 10.0, 10.0))
-    _run(ctrl, inputs, outputs, dt=0.005, steps=1000)
-    test.assertAlmostEqual(float(inputs.displacement_operational.numpy()[0, 0]), 0.01, delta=1e-5)
+            ctrl.step(inputs=inputs, outputs=outputs, dt=0.1)
 
-    inputs.virtual_stiffness.fill_(wp.spatial_vector(250.0, 1000.0, 1000.0, 10.0, 10.0, 10.0))
-    _run(ctrl, inputs, outputs, dt=0.005, steps=1000)
-    test.assertAlmostEqual(float(inputs.displacement_operational.numpy()[0, 0]), 0.04, delta=1e-5)
+            test.assertAlmostEqual(
+                float(outputs.displacement_twist_operational.numpy()[0, 0]), expected_speed, delta=1e-6
+            )
 
 
 def test_live_axis_without_positive_gain_is_held_still(test, device):
@@ -462,22 +511,22 @@ class TestControllerAdmittance(unittest.TestCase):
         """Reject a port that a baked gain or disabled feature would silently ignore."""
         ctrl = _make_ctrl(None)
         inputs, outputs = _ports_at_rest(ctrl)
-        inputs.desired_wrench_world = wp.zeros(1, dtype=wp.spatial_vector)
-        with self.assertRaisesRegex(ValueError, "use_desired_wrench"):
+        inputs.reference_wrench_operational = wp.zeros(1, dtype=wp.spatial_vector)
+        with self.assertRaisesRegex(ValueError, "use_reference_wrench"):
             ctrl.step(inputs=inputs, outputs=outputs, dt=0.01)
-        inputs.desired_wrench_world = None
+        inputs.reference_wrench_operational = None
         inputs.virtual_stiffness = wp.zeros(1, dtype=wp.spatial_vector)
         with self.assertRaisesRegex(ValueError, "virtual_stiffness"):
             ctrl.step(inputs=inputs, outputs=outputs, dt=0.01)
 
-    def test_non_positive_dt_raises_before_writing_outputs(self):
-        """Reject dt <= 0 without touching the (aliased) displacement."""
+    def test_invalid_dt_raises_before_writing_outputs(self):
+        """Reject a dt that is not positive and finite, without touching the (aliased) displacement."""
         ctrl = _make_ctrl(None)
         inputs, outputs = _ports_at_rest(ctrl)
         inputs.displacement_operational.assign(np.array([[0.1, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32))
         inputs.measured_wrench_world.assign(np.array([[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32))
-        for dt in (0.0, -0.01):
-            with self.assertRaises(ValueError):
+        for dt in (0.0, -0.01, math.inf, math.nan):
+            with self.subTest(dt=dt), self.assertRaisesRegex(ValueError, "dt must be a positive, finite float"):
                 ctrl.step(inputs=inputs, outputs=outputs, dt=dt)
         np.testing.assert_array_equal(
             inputs.displacement_operational.numpy()[0], np.array([0.1, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
@@ -514,14 +563,20 @@ add_function_test(
 )
 add_function_test(
     TestControllerAdmittance,
+    "test_rotation_increment_composes_about_operational_axes",
+    test_rotation_increment_composes_about_operational_axes,
+    devices=devices,
+)
+add_function_test(
+    TestControllerAdmittance,
     "test_static_wrench_settles_at_wrench_over_stiffness",
     test_static_wrench_settles_at_wrench_over_stiffness,
     devices=devices,
 )
 add_function_test(
     TestControllerAdmittance,
-    "test_zero_stiffness_tracks_desired_force_on_unknown_surface",
-    test_zero_stiffness_tracks_desired_force_on_unknown_surface,
+    "test_zero_stiffness_tracks_reference_force_on_unknown_surface",
+    test_zero_stiffness_tracks_reference_force_on_unknown_surface,
     devices=devices,
 )
 add_function_test(
@@ -544,8 +599,8 @@ add_function_test(
 )
 add_function_test(
     TestControllerAdmittance,
-    "test_live_gains_change_the_equilibrium",
-    test_live_gains_change_the_equilibrium,
+    "test_live_gains_take_effect_on_the_next_step",
+    test_live_gains_take_effect_on_the_next_step,
     devices=devices,
 )
 add_function_test(
