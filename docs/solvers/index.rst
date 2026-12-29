@@ -156,7 +156,7 @@ Supported Features
      - ✅
      - ✅
      - ✅
-     - ❌
+     - 🟨 :ref:`particles without contact <vbd-particle-gradients>`
      - ✅
    * - :class:`~newton.solvers.SolverXPBD`
      - Implicit

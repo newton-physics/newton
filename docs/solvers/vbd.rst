@@ -647,6 +647,111 @@ unfinished solve is not discarded: whatever position the last iteration leaves
 becomes the new velocity through :math:`\mathbf{v} = (\mathbf{x}_{\text{new}} -
 \mathbf{x}_{\text{old}})/h`.
 
+.. _vbd-particle-gradients:
+
+Differentiating particle motion
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For particles without contact, VBD supports first-order gradients of
+positions and velocities on CPU and CUDA. A :ref:`Warp tape <Differentiability>`
+differentiates through each solver iteration. Changing the number of
+iterations or the colour order can change both the motion and its gradient.
+
+With ``iterations=0``, VBD only predicts particle motion, so stiffness has
+no effect. For ``iterations>0``, the model must contain springs, triangles,
+bending edges or tetrahedra.
+
+Pass ``contacts=None``, omit ``observables`` and leave self-contact and
+rigid-soft DAT disabled. Recording gradients with any of these features
+raises ``NotImplementedError``. The same restriction applies to rigid bodies,
+tendons, particle-body attachments and solver-owned collision pipelines.
+
+Allocate a fresh output state for each recorded step. Swapping two states
+as in the forward loop above would overwrite data needed for the backward
+pass. VBD raises ``ValueError`` if the particle outputs overlap inputs or
+earlier outputs on the tape.
+
+For example, hang a 1 kg mass from a spring and let it fall for two steps.
+To find how the final height varies with spring stiffness, seed the vertical
+component of the free end's position with 1.
+
+.. testcode::
+
+    import newton
+    import warp as wp
+
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -10.0))
+    builder.add_particle(pos=(0.0, 0.0, 1.0), vel=wp.vec3(0.0), mass=0.0)
+    builder.add_particle(pos=(0.0, 0.0, 0.0), vel=wp.vec3(0.0), mass=1.0)
+    builder.add_spring(0, 1, ke=100.0, kd=0.0, control=0.0)
+    builder.color()
+    model = builder.finalize(requires_grad=True)
+    solver = newton.solvers.SolverVBD(model, iterations=1)
+    states = [model.state() for _ in range(3)]
+    control = model.control()
+
+    with wp.Tape() as tape:
+        for i in range(2):
+            solver.step(states[i], states[i + 1], control, None, 0.1)
+
+    seed = wp.array([wp.vec3(0.0), wp.vec3(0.0, 0.0, 1.0)], dtype=wp.vec3, device=model.device)
+    tape.backward(grads={states[-1].particle_q: seed})
+    dz_dk = model.spring_stiffness.grad.numpy()[0]
+    assert abs(dz_dk - 7.5e-4) < 1.0e-7
+    tape.zero()
+
+Increasing the stiffness from 100 to 101 N/m raises the mass by about
+0.75 mm after the second step. To fit Young's modulus from the motion of
+a loaded beam, run ``python -m newton.examples diffsim_vbd_beam --verbose``.
+
+.. list-table:: Differentiable inputs
+   :header-rows: 1
+   :widths: 24 76
+
+   * - Term
+     - Inputs
+   * - Particle motion
+     - Initial positions and velocities, applied forces, kinematic targets
+       (:attr:`~newton.Control.particle_target_q`), gravity, mass and inverse mass
+   * - Springs
+     - Rest length, stiffness and damping
+   * - Triangles
+     - Rest pose, rest area, ``tri_ke``, ``tri_ka`` and ``tri_kd``
+   * - Bending edges
+     - Rest angle, rest length, stiffness and damping
+   * - Tetrahedra
+     - Rest pose, Lamé parameters and damping
+
+The tape treats the finalized model arrays as independent inputs.
+Prediction reads :attr:`~newton.Model.particle_inv_mass` and the local
+solve reads :attr:`~newton.Model.particle_mass`. To fit a mass, compute
+both arrays from the same parameter on the tape. The time step,
+connectivity, flags and colour groups have no gradients. On CUDA, rebuild
+the tiled solver after changing triangle or edge stiffness.
+
+The backward pass visits steps, iterations and colours in reverse order.
+For particle :math:`i`, the Newton step above solves
+:math:`\mathbf{H}_i \Delta \mathbf{x}_i = \mathbf{f}_i`, where
+:math:`\mathbf{f}_i = -\mathbf{g}_i`. An overbar denotes a loss gradient.
+The local adjoint solve propagates the gradient from the correction
+:math:`\Delta \mathbf{x}_i` to the force and the Hessian
+(`Shu et al., 2026 <https://arxiv.org/abs/2608.08559>`_).
+
+.. math::
+
+   \mathbf{H}_i^{\mathsf T} \mathbf{z}_i = \overline{\Delta \mathbf{x}_i}, \qquad
+   \bar{\mathbf{f}}_i \mathrel{+}= \mathbf{z}_i, \qquad
+   \bar{\mathbf{H}}_i \mathrel{-}= \mathbf{z}_i (\Delta \mathbf{x}_i)^{\mathsf T}.
+
+Since VBD adds :math:`\Delta \mathbf{x}_i` to the current position, the
+position gradient also passes directly to the position before the update.
+If :math:`|\det \mathbf{H}_i| \le 10^{-8}`, VBD skips the correction and
+only this direct contribution remains.
+
+To reconstruct each local solve, the tape saves the particle positions
+at the start of each iteration. For models with springs, it also saves
+each particle's total spring force and Hessian for that iteration.
+
 .. _vbd-rigid-joints:
 
 Rigid bodies and joints
