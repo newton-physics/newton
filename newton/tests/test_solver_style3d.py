@@ -727,6 +727,36 @@ def test_global_particles_use_global_gravity(test, device):
     test.assertTrue(np.all(state_1.particle_qd.numpy()[:, 2] < -1.0e-6))
 
 
+def test_rejects_cloth_without_style3d_attributes(test, device):
+    """Reject cloth from ``ModelBuilder.add_cloth_grid``, with or without bending stiffness."""
+    solver_type = newton.solvers.SolverStyle3D
+    cloth = {
+        "pos": wp.vec3(0.0, 0.0, 1.0),
+        "rot": wp.quat_identity(),
+        "vel": wp.vec3(0.0, 0.0, 0.0),
+        "dim_x": 2,
+        "dim_y": 2,
+        "cell_x": 0.1,
+        "cell_y": 0.1,
+        "mass": 0.1,
+    }
+    for edge_ke in (100.0, 0.0):
+        with test.subTest(edge_ke=edge_ke):
+            builder = newton.ModelBuilder()
+            solver_type.register_custom_attributes(builder)
+            newton.solvers.style3d.add_cloth_grid(builder, **cloth)
+            valid_edge_count = builder.edge_count
+            builder.add_cloth_grid(**cloth, edge_ke=edge_ke)
+            invalid_edge_count = builder.edge_count - valid_edge_count
+            model = builder.finalize(device=device)
+
+            with test.assertRaisesRegex(ValueError, f"{invalid_edge_count} of {builder.edge_count} cloth edges"):
+                solver_type(model)
+
+            # The cloth is not part of a solve that only advances rigid bodies.
+            solver_type(model, dynamics=solver_type.Dynamics.AFFINE_BODY)
+
+
 def test_dynamics_with_empty_ranges(test, device):
     """Advance the selected entities even when a solver range is empty."""
     solver_type = newton.solvers.SolverStyle3D
@@ -3305,6 +3335,14 @@ add_function_test(
     TestSolverStyle3D,
     "test_global_particles_use_global_gravity",
     test_global_particles_use_global_gravity,
+    devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestSolverStyle3D,
+    "test_rejects_cloth_without_style3d_attributes",
+    test_rejects_cloth_without_style3d_attributes,
     devices=devices,
     check_output=False,
 )
