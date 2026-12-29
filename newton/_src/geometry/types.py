@@ -3072,6 +3072,7 @@ class Gaussian:
                     float(self._min_response),
                     int(self._sorting_mode),
                     int(self._sh_color_space),
+                    int(self._sh_degree),
                 )
             )
         return self._cached_hash
@@ -3089,4 +3090,5 @@ class Gaussian:
             and self._min_response == other._min_response
             and self._sorting_mode == other._sorting_mode
             and self._sh_color_space == other._sh_color_space
+            and self._sh_degree == other._sh_degree
         )

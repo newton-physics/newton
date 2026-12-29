@@ -263,6 +263,7 @@ def create_kernel(
             trace_origin_world,
             ray_dir_world,
             camera_forward,
+            ray_origin_world,
             blend_srgb,
         )
         splats = closest_hit.gaussians

@@ -502,6 +502,20 @@ class TestGaussian(unittest.TestCase):
         self.assertNotEqual(srgb, linear)
         self.assertNotEqual(hash(srgb), hash(linear))
 
+    def test_gaussian_sh_degree_is_part_of_identity(self):
+        """Upload assets that differ only in their requested SH degree separately."""
+        builder = ModelBuilder()
+        for sh_degree in (0, 3):
+            gaussian = newton.Gaussian(
+                positions=np.zeros((1, 3), dtype=np.float32),
+                sh_coeffs=np.ones((1, 48), dtype=np.float32),
+                sh_degree=sh_degree,
+            )
+            builder.add_shape_gaussian(body=-1, gaussian=gaussian)
+        model = builder.finalize(device="cpu")
+        assets = model.shape_source_ptr.numpy()
+        assert_np_equal(model.gaussians_data.numpy()["sh_degree"][assets], np.array([0, 3]))
+
     def test_gaussian_create_from_ply(self):
         """Read a 3DGS PLY: reorder wxyz rotations, exponentiate scales, squash opacities, group SH by basis."""
         names = ["x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2", *(f"f_rest_{i}" for i in range(9))]

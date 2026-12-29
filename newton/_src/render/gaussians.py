@@ -199,6 +199,7 @@ def create_shade_function(config: RenderConfig, state: RenderState) -> wp.Functi
         ray_origin: wp.vec3f,
         ray_direction: wp.vec3f,
         camera_forward: wp.vec3f,
+        view_origin: wp.vec3f,
         max_distance: wp.float32,
         result: GaussianHit,
     ) -> GaussianHit:
@@ -256,7 +257,7 @@ def create_shade_function(config: RenderConfig, state: RenderState) -> wp.Functi
                 color = SH_C0 * sh_coefficient(gaussian_data.sh_coeffs, hit_index, 0) + wp.vec3f(0.5)
                 if wp.static(state.gaussians_sh_degree > 0):
                     origin, _direction = map_ray_to_local(
-                        shape_transforms[si], ray_origin, ray_direction, shape_sizes[si]
+                        shape_transforms[si], view_origin, ray_direction, shape_sizes[si]
                     )
                     center = wp.transform_get_translation(gaussian_data.transforms[hit_index])
                     color += view_dependent_radiance(

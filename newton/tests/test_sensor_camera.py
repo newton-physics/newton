@@ -2548,6 +2548,25 @@ class TestSensorCamera(unittest.TestCase):
                     expected = 0.5 + np.asarray(basis[:used]) @ coefficients[:used]
                     np.testing.assert_allclose(color, expected, atol=1e-5)
 
+    def test_gaussian_color_ignores_near_clip(self):
+        """Keep the view-dependent color of a visible splat when the near clip plane moves toward it."""
+        coefficients = np.random.default_rng(7).uniform(-0.2, 0.2, (1, 48)).astype(np.float32)
+        gaussian = self._gaussian(newton.utils.ColorSpace.LINEAR, [[0.3, 0.1, -2.0]], [1.0], coefficients)
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        builder.add_camera(-1, fov=math.radians(45.0), label="pinhole")
+        builder.add_shape_gaussian(body=-1, gaussian=gaussian)
+        model = builder.finalize(device="cpu")
+
+        def render(near):
+            camera = SensorCamera(model, cameras="pinhole", width=1, height=1, clipping_range=(near, 10.0))
+            color = camera.allocate_image_color_hdr()
+            camera.update(model.state(), hdr_color_image=color)
+            return color.numpy().reshape(3)
+
+        unclipped = render(0.0)
+        self.assertGreater(unclipped.min(), 0.05)
+        np.testing.assert_allclose(render(1.2), unclipped, atol=1e-5)
+
     def test_gaussian_srgb_overlapping_splats_blend_in_encoded_space(self):
         """Blend overlapping sRGB splats in encoded space and decode the result once."""
         # Two coincident-axis splats with alpha 0.5 each: the near one (0.8) is blended over the far one (0.2).

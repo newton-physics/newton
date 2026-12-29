@@ -231,6 +231,7 @@ def create_closest_hit_function(
         ray_origin_world: wp.vec3f,
         ray_dir_world: wp.vec3f,
         camera_forward: wp.vec3f,
+        view_origin_world: wp.vec3f,
     ) -> ClosestHit:
         if bvh_shapes_size:
             gaussians_hit = wp.vector(length=wp.static(state.num_gaussian_shapes), dtype=wp.uint32)
@@ -263,6 +264,7 @@ def create_closest_hit_function(
                 ray_origin_world,
                 ray_dir_world,
                 camera_forward,
+                view_origin_world,
                 closest_hit.distance,
                 closest_hit.gaussians,
             )
@@ -391,6 +393,7 @@ def create_closest_hit_function(
         ray_origin_world: wp.vec3f,
         ray_dir_world: wp.vec3f,
         camera_forward: wp.vec3f,
+        view_origin_world: wp.vec3f,
         blend_srgb: wp.bool,
     ) -> ClosestHit:
         closest_hit = create_no_hit(max_distance, blend_srgb)
@@ -448,6 +451,7 @@ def create_closest_hit_function(
                 ray_origin_world,
                 ray_dir_world,
                 camera_forward,
+                view_origin_world,
             )
 
         return closest_hit
