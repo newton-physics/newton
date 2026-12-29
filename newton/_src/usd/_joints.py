@@ -198,6 +198,7 @@ def parse_joint(
     joint_properties: _UsdJointProperties,
     path_body_map: dict[str, int],
     path_joint_map: dict[str, int],
+    path_d6_dof_axes: dict[str, list[str]],
     builder_custom_attr_joint: list[ModelBuilder.CustomAttribute],
     physics_scene_prim: Usd.Prim | None,
     usd_axis_to_axis: dict[UsdPhysics.Axis, Axis],
@@ -583,6 +584,7 @@ def parse_joint(
                 logger.info("Set %s joint %s velocity to %s %s", joint_type_str, joint_index, initial_velocity, unit)
     elif key == UsdPhysics.ObjectType.D6Joint:
         # Apply D6 joint initial state
+        path_d6_dof_axes[joint_path] = d6_dof_axes
         q_start = builder.joint_q_start[joint_index]
         qd_start = builder.joint_qd_start[joint_index]
 

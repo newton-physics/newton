@@ -30,6 +30,69 @@ from newton.tests.unittest_utils import requires
 class TestUSDDeformableAttachments(unittest.TestCase):
     """Verify proposal attachment and element-collision-filter import."""
 
+    def test_cable_root_extends_mimic_coupled_rigid_articulation(self):
+        from pxr import Sdf, UsdGeom, UsdPhysics
+
+        stage = _deformable_stage()
+        for name in ("Robot", "Separate"):
+            robot = UsdGeom.Xform.Define(stage, f"/World/{name}")
+            UsdPhysics.ArticulationRootAPI.Apply(robot.GetPrim())
+            for suffix in ("Base", "Link"):
+                body = UsdGeom.Cube.Define(stage, f"/World/{name}/{suffix}")
+                UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+                UsdPhysics.CollisionAPI.Apply(body.GetPrim())
+                UsdPhysics.MassAPI.Apply(body.GetPrim()).CreateMassAttr().Set(1.0)
+            root = UsdPhysics.FixedJoint.Define(stage, f"/World/{name}/Root")
+            root.CreateBody1Rel().SetTargets([f"/World/{name}/Base"])
+            inside = UsdPhysics.RevoluteJoint.Define(stage, f"/World/{name}/Inside")
+            inside.CreateBody0Rel().SetTargets([f"/World/{name}/Base"])
+            inside.CreateBody1Rel().SetTargets([f"/World/{name}/Link"])
+
+        external = UsdGeom.Cube.Define(stage, "/World/External")
+        UsdPhysics.RigidBodyAPI.Apply(external.GetPrim())
+        UsdPhysics.CollisionAPI.Apply(external.GetPrim())
+        UsdPhysics.MassAPI.Apply(external.GetPrim()).CreateMassAttr().Set(1.0)
+        outside = UsdPhysics.RevoluteJoint.Define(stage, "/World/Outside")
+        outside.CreateBody1Rel().SetTargets([external.GetPath()])
+        follower = outside.GetPrim()
+        follower.SetMetadata("apiSchemas", Sdf.TokenListOp.Create(prependedItems=["NewtonMimicAPI"]))
+        follower.CreateRelationship("newton:mimicJoint").SetTargets(["/World/Robot/Inside"])
+
+        _add_cable_curve(stage, "/World/Cable", [(0.0, 0.0, 1.0), (0.1, 0.0, 1.0), (0.2, 0.0, 1.0)])
+        _add_physics_attachment(
+            stage,
+            "/World/Anchor",
+            src0="/World/Cable",
+            type0="point",
+            indices0=[0],
+            src1="/World/External",
+            coords1=[(0.0, 0.0, 1.0)],
+        )
+
+        builder = newton.ModelBuilder()
+        result = builder.add_usd(
+            stage, load_visual_shapes=False, return_deformable_results=True, enable_self_collisions=False
+        )
+        model = builder.finalize()
+        arts = model.joint_articulation.numpy()
+        outside_art = arts[result["path_joint_map"]["/World/Outside"]]
+        cable_bodies, cable_joints = result["path_cable_map"]["/World/Cable"]
+        self.assertEqual(model.articulation_count, 2)
+        self.assertEqual(arts[result["path_joint_map"]["/World/Robot/Inside"]], outside_art)
+        for joint_id in cable_joints + list(result["path_attachment_map"]["/World/Anchor"]):
+            self.assertEqual(arts[joint_id], outside_art)
+
+        shapes = result["path_shape_map"]
+        filters = set(builder.shape_collision_filter_pairs)
+        robot_shapes = (shapes["/World/Robot/Base"], shapes["/World/Robot/Link"])
+        cable_shapes = [builder.body_shapes[body][0] for body in cable_bodies]
+        outside_shape = shapes["/World/External"]
+        self.assertIn(tuple(sorted(robot_shapes)), filters)
+        self.assertIn(tuple(sorted((outside_shape, cable_shapes[0]))), filters)
+        for robot_shape in robot_shapes:
+            for cable_scope_shape in [outside_shape, *cable_shapes]:
+                self.assertNotIn(tuple(sorted((robot_shape, cable_scope_shape))), filters)
+
     def test_result_maps_stay_valid_after_collapse(self):
         """With collapse_fixed_joints=True, the returned cable and attachment indices
         are remapped to valid, correctly-labelled entries (the documented contract),
