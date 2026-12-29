@@ -352,7 +352,15 @@ class Example:
         """
         joint_count_before = builder.joint_count
         body_count_before = builder.body_count
+        shape_count_before = builder.shape_count
         builder.add_urdf(urdf_path, xform=wp.transform_identity(), floating=False)
+
+        # Only the ball added below touches anything, so leave out the robot's
+        # own collision shapes. Each further pair of shape types that can
+        # collide needs another large solver kernel, and together these would
+        # more than double the time a first run on a GPU spends compiling.
+        for shape in range(shape_count_before, builder.shape_count):
+            builder.shape_flags[shape] &= ~newton.ShapeFlags.COLLIDE_SHAPES
 
         # fr3_joint1..7 follow the URDF's two fixed base/mount joints.
         arm_joints = [joint_count_before + 2 + i for i in range(FRANKA_ARM_DOFS)]
