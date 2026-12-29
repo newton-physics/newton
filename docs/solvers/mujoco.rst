@@ -865,7 +865,10 @@ array; slot layout depends on the constraint type.
      - Notes
    * - :attr:`~newton.solvers.SolverMuJoCo.EqType.CONNECT`
      - ``mjEQ_CONNECT``
-     - Anchor forwarded in ``data[0:3]``.
+     - Anchor forwarded in ``data[0:3]``. An MJCF ``<connect>`` between two
+       sites that do not coincide at the reference pose is imported as a
+       ``WELD`` row with zero torque scale, which pins the two points together
+       and leaves rotation free.
    * - :attr:`~newton.solvers.SolverMuJoCo.EqType.WELD`
      - ``mjEQ_WELD``
      - Anchor forwarded in ``data[0:3]``, relative pose in ``data[3:10]``,

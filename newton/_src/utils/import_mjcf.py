@@ -3842,11 +3842,12 @@ def parse_mjcf(
         return wp.transform(pos, parse_orientation({"quat": " ".join(values[3:7])}))
 
     def parse_equality_constraints(equality):
-        def get_site_body_and_anchor(site_name: str) -> tuple[int, wp.vec3] | None:
-            """Look up a site by name and return its body index and position (anchor).
+        def get_site_body_and_xform(site_name: str) -> tuple[int, wp.transform] | None:
+            """Look up a site by name and return its body index and pose in that body's frame.
 
             Returns:
-                Tuple of (body_idx, anchor_position) or None if site not found or not a site.
+                Tuple of (body_idx, site_xform) or None if site not found or not a site. The pose of a
+                world site is in builder coordinates, with the import transform already applied.
             """
             site_key = sanitize_name(site_name)
             if site_key not in site_name_to_idx:
@@ -3858,10 +3859,21 @@ def parse_mjcf(
                 if verbose:
                     logger.warning("Shape '%s' is not a site", site_name)
                 return None
-            body_idx = builder.shape_body[site_idx]
-            site_xform = builder.shape_transform[site_idx]
-            anchor = wp.vec3(site_xform[0], site_xform[1], site_xform[2])
-            return (body_idx, anchor)
+            return builder.shape_body[site_idx], wp.transform(*builder.shape_transform[site_idx])
+
+        def site_relpose(site1_xform: wp.transform, site2_xform: wp.transform) -> wp.transform:
+            """Return the weld relpose that puts site2, whose position is the weld anchor, on site1."""
+            rotation = wp.transform_get_rotation(site1_xform) * wp.quat_inverse(wp.transform_get_rotation(site2_xform))
+            return wp.transform(wp.transform_get_translation(site1_xform), rotation)
+
+        def sites_meet(body1: int, site1_xform: wp.transform, body2: int, site2_xform: wp.transform) -> bool:
+            """Return whether two sites coincide at the imported reference pose."""
+            points = [
+                np.array(wp.transform_get_translation(builder.body_q[body] * site if body >= 0 else site))
+                for body, site in ((body1, site1_xform), (body2, site2_xform))
+            ]
+            # Allow for single-precision body poses, whose error grows with the distance from the origin.
+            return bool(np.linalg.norm(points[0] - points[1]) <= 1e-6 * (1.0 + np.abs(points).max()))
 
         def add_converted_loop_joint(
             eq_type: EqType,
@@ -3873,6 +3885,7 @@ def parse_mjcf(
             common: dict[str, Any],
             custom_attrs: dict[str, Any],
             world_xform: wp.transform | None = None,
+            log_torquescale: bool = True,
         ) -> None:
             try:
                 mjc_add_equality_loop_joint(
@@ -3887,6 +3900,7 @@ def parse_mjcf(
                     common["active"],
                     custom_attrs,
                     world_xform=world_xform,
+                    log_torquescale=log_torquescale,
                 )
             except ValueError:
                 if verbose:
@@ -3937,39 +3951,53 @@ def parse_mjcf(
             elif site1:
                 if site2:
                     # Site-based connect: both site1 and site2 must be specified
-                    site1_info = get_site_body_and_anchor(site1)
-                    site2_info = get_site_body_and_anchor(site2)
+                    site1_info = get_site_body_and_xform(site1)
+                    site2_info = get_site_body_and_xform(site2)
                     if site1_info is None or site2_info is None:
                         if verbose:
                             logger.warning("Connect constraint '%s' failed.", common["name"])
                         continue
-                    body1_idx, anchor_vec = site1_info
-                    body2_idx, _ = site2_info
+                    body1_idx, site1_xform = site1_info
+                    body2_idx, site2_xform = site2_info
                     if verbose:
                         logger.info(
-                            "Connect constraint (site-based): site '%s' on body %s to body %s",
+                            "Connect constraint (site-based): site '%s' on body %s to site '%s' on body %s",
                             site1,
                             body1_idx,
+                            site2,
                             body2_idx,
                         )
+                    if sites_meet(body1_idx, site1_xform, body2_idx, site2_xform):
+                        eq_type = EqType.CONNECT
+                        anchor_vec = wp.transform_get_translation(site1_xform)
+                        relpose_transform = None
+                    else:
+                        # A CONNECT row stores one anchor and keeps the bodies' reference offset there. Separate
+                        # sites need two points, which a WELD row with torquescale 0 holds together the same way.
+                        eq_type = EqType.WELD
+                        anchor_vec = wp.transform_get_translation(site2_xform)
+                        relpose_transform = site_relpose(site1_xform, site2_xform)
                     if convert_mjc_equality_constraints:
                         add_converted_loop_joint(
-                            EqType.CONNECT,
+                            eq_type,
                             body1_idx,
                             body2_idx,
                             anchor_vec,
-                            None,
+                            relpose_transform,
                             0.0,
                             common,
                             custom_attrs,
+                            log_torquescale=False,
                         )
                     else:
                         _add_equality_constraint(
                             builder,
-                            constraint_type=EqType.CONNECT,
+                            constraint_type=eq_type,
                             body1=body1_idx,
                             body2=body2_idx,
                             anchor=anchor_vec,
+                            relpose=relpose_transform,
+                            torquescale=0.0,
                             label=equality_label(common),
                             enabled=common["active"],
                             custom_attributes=custom_attrs,
@@ -4034,19 +4062,20 @@ def parse_mjcf(
             elif site1:
                 if site2:
                     # Site-based weld: both site1 and site2 must be specified
-                    site1_info = get_site_body_and_anchor(site1)
-                    site2_info = get_site_body_and_anchor(site2)
+                    site1_info = get_site_body_and_xform(site1)
+                    site2_info = get_site_body_and_xform(site2)
                     if site1_info is None or site2_info is None:
                         if verbose:
                             logger.warning("Weld constraint '%s' failed.", common["name"])
                         continue
-                    body1_idx, _ = site1_info
-                    body2_idx, anchor_vec = site2_info
-                    relpose_transform = parse_weld_relpose(relpose)
+                    body1_idx, site1_xform = site1_info
+                    body2_idx, site2_xform = site2_info
+                    anchor_vec = wp.transform_get_translation(site2_xform)
+                    relpose_transform = site_relpose(site1_xform, site2_xform)
                     if verbose:
                         logger.info("Weld constraint (site-based): body %s to body %s", body1_idx, body2_idx)
                     if convert_mjc_equality_constraints:
-                        # A world site's anchor is already in builder coordinates; a world-side relpose is not.
+                        # Both frames come from the sites, so a world side is already in builder coordinates.
                         add_converted_loop_joint(
                             EqType.WELD,
                             body1_idx,
@@ -4056,7 +4085,6 @@ def parse_mjcf(
                             torquescale,
                             common,
                             custom_attrs,
-                            world_xform=xform if body1_idx < 0 else None,
                         )
                     else:
                         _add_equality_constraint(
