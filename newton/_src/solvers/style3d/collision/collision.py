@@ -10,6 +10,7 @@ from newton._src.solvers.style3d.collision.kernels import (
     handle_edge_edge_contacts_kernel,
     handle_vertex_triangle_contacts_kernel,
     hessian_multiply_kernel,
+    self_friction_multiply_kernel,
     solve_untangling_kernel,
 )
 
@@ -54,9 +55,41 @@ class Collision:
         )
 
         self.contact_hessian_diags = wp.zeros(model.particle_count, dtype=wp.mat33, device=self.model.device)
+        self._friction_normals = None
+        self._friction_params = None
+        self._untangling_faces = None
+        self._untangling_edges = None
+        self._self_friction_mu = 0.0
+        self._self_friction_epsilon = 1.0e-2
 
         self.edge_bvh.build(model.particle_q, self.model.edge_indices, self.radius)
         self.tri_bvh.build(model.particle_q, self.model.tri_indices, self.radius)
+
+    def configure_self_friction(self, mu: float, epsilon: float, suppress_during_untangling: bool) -> None:
+        """Allocate tangential data only for enabled self-friction."""
+        model = self.model
+        normals, params = self._friction_normals, self._friction_params
+        faces, edges = self._untangling_faces, self._untangling_edges
+        if mu == 0.0:
+            normals = params = None
+        elif params is None:
+            # VF and EE share candidate rows, with vertex columns followed by edge columns.
+            shape = (self._BROAD_PHASE_BUFFER_ROWS - 1, model.particle_count + model.edge_count)
+            normals = wp.empty(shape, dtype=wp.vec3, device=model.device)
+            # Two interpolation coordinates and the frozen tangential stiffness.
+            params = wp.empty_like(normals)
+
+        if not (mu > 0.0 and suppress_during_untangling and self.stiff_ef > 0.0):
+            faces = edges = None
+        elif faces is None:
+            faces = wp.empty(model.tri_count, dtype=int, device=model.device)
+            edges = wp.empty(model.edge_count, dtype=int, device=model.device)
+
+        # Keep the previous configuration usable if any allocation fails.
+        self._friction_normals, self._friction_params = normals, params
+        self._untangling_faces, self._untangling_edges = faces, edges
+        self._self_friction_mu = mu
+        self._self_friction_epsilon = epsilon
 
     def rebuild_bvh(self, pos: wp.array[wp.vec3]):
         """
@@ -164,6 +197,12 @@ class Collision:
         thickness = 2.0 * self.radius
         self.contact_hessian_diags.zero_()
 
+        # Only suppression needs the active intersections before the normal contact passes.
+        if self._untangling_faces is not None:
+            self._untangling_faces.zero_()
+            self._untangling_edges.zero_()
+            self._solve_untangling(thickness, particle_q, particle_stiff, particle_forces)
+
         if self.stiff_vf > 0:
             wp.launch(
                 handle_vertex_triangle_contacts_kernel,
@@ -173,10 +212,15 @@ class Collision:
                     self.stiff_vf,
                     particle_q,
                     self.model.tri_indices,
+                    self.model.particle_world,
                     self.broad_phase_vf,
                     particle_stiff,
+                    particle_q_prev,
+                    self._self_friction_mu,
+                    self._self_friction_epsilon * dt,
+                    self._untangling_faces,
                 ],
-                outputs=[particle_forces, self.contact_hessian_diags],
+                outputs=[particle_forces, self.contact_hessian_diags, self._friction_normals, self._friction_params],
                 device=self.model.device,
             )
 
@@ -189,29 +233,20 @@ class Collision:
                     self.stiff_ee,
                     particle_q,
                     self.model.edge_indices,
+                    self.model.particle_world,
                     self.broad_phase_ee,
                     particle_stiff,
+                    particle_q_prev,
+                    self._self_friction_mu,
+                    self._self_friction_epsilon * dt,
+                    self._untangling_edges,
                 ],
-                outputs=[particle_forces, self.contact_hessian_diags],
+                outputs=[particle_forces, self.contact_hessian_diags, self._friction_normals, self._friction_params],
                 device=self.model.device,
             )
 
-        if self.stiff_ef > 0:
-            wp.launch(
-                solve_untangling_kernel,
-                dim=self.model.edge_indices.shape[0],
-                inputs=[
-                    thickness,
-                    self.stiff_ef,
-                    particle_q,
-                    self.model.tri_indices,
-                    self.model.edge_indices,
-                    self.broad_phase_ef,
-                    particle_stiff,
-                ],
-                outputs=[particle_forces, self.contact_hessian_diags],
-                device=self.model.device,
-            )
+        if self.stiff_ef > 0 and self._untangling_faces is None:
+            self._solve_untangling(thickness, particle_q, particle_stiff, particle_forces)
 
         if not include_body_contacts or contacts is None:
             return
@@ -226,6 +261,29 @@ class Collision:
             particle_q_prev,
             particle_forces,
             self.contact_hessian_diags,
+        )
+
+    def _solve_untangling(self, thickness, particle_q, particle_stiff, particle_forces):
+        wp.launch(
+            solve_untangling_kernel,
+            dim=self.model.edge_count,
+            inputs=[
+                thickness,
+                self.stiff_ef,
+                particle_q,
+                self.model.tri_indices,
+                self.model.edge_indices,
+                self.model.particle_world,
+                self.broad_phase_ef,
+                particle_stiff,
+            ],
+            outputs=[
+                particle_forces,
+                self.contact_hessian_diags,
+                self._untangling_faces,
+                self._untangling_edges,
+            ],
+            device=self.model.device,
         )
 
     def eval_body_contacts(
@@ -296,6 +354,22 @@ class Collision:
             outputs=[Hx],
             device=self.model.device,
         )
+        if self._friction_params is not None:
+            wp.launch(
+                self_friction_multiply_kernel,
+                dim=self._friction_params.shape[1],
+                inputs=[
+                    self._friction_normals,
+                    self._friction_params,
+                    self.broad_phase_vf if self.stiff_vf > 0 else None,
+                    self.broad_phase_ee if self.stiff_ee > 0 else None,
+                    self.model.tri_indices,
+                    self.model.edge_indices,
+                    x,
+                ],
+                outputs=[Hx],
+                device=self.model.device,
+            )
 
     def linear_iteration_end(self, dx: wp.array[wp.vec3]):
         """Displacement constraints"""
