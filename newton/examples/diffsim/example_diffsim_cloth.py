@@ -1,19 +1,26 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-###########################################################################
-# Example Diffsim Cloth
-#
-# Shows how to use Newton to optimize the initial velocities of a piece of
-# cloth such that its center of mass hits a target after a specified time.
-#
-# This example uses the built-in wp.Tape() object to compute gradients of
-# the distance to target (loss) w.r.t the initial velocity, followed by
-# a simple gradient-descent optimization step.
-#
-# Command: python -m newton.examples diffsim_cloth
-#
-###########################################################################
+"""Example Diffsim Cloth
+
+Shows how to use Newton to optimize the initial velocities of a piece of
+cloth such that its center of mass hits a target after a specified time.
+
+This example uses the built-in wp.Tape() object to compute gradients of
+the distance to target (loss) w.r.t the initial velocity, followed by
+a simple gradient-descent optimization step.
+
+Success criteria:
+- A piece of cloth is thrown and tries to reach a floating target (red box).
+- Previously displayed rollout trajectories remain visible while newer trajectories are added.
+- The cloth is becoming increasingly good at reaching the target.
+
+Runs:
+- `python -m newton.examples diffsim_cloth`
+"""
+
+import logging
+
 import numpy as np
 import warp as wp
 
@@ -21,6 +28,8 @@ import newton
 import newton.examples
 from newton.tests.unittest_utils import most
 from newton.utils import bourke_color_map
+
+logger = logging.getLogger(__name__)
 
 
 @wp.kernel
@@ -61,6 +70,7 @@ class Example:
 
         # setup training parameters
         self.train_iter = 0
+        self.rendered_iter = 0
         self.train_rate = 5.0
         self.target = (0.0, 8.0, 0.0)
         self.com = wp.zeros(1, dtype=wp.vec3, requires_grad=True)
@@ -153,10 +163,17 @@ class Example:
         x = self.states[0].particle_qd
 
         if self.verbose:
-            print(f"Train iter: {self.train_iter} Loss: {self.loss}")
             x_np = x.flatten().numpy()
             x_grad_np = x.grad.flatten().numpy()
-            print(f"    x_min: {x_np.min()} x_max: {x_np.max()} g_min: {x_grad_np.min()} g_max: {x_grad_np.max()}")
+            logger.info(
+                "Train iter: %s Loss: %s\n    x_min: %s x_max: %s g_min: %s g_max: %s",
+                self.train_iter,
+                str(self.loss),  # formatted now: a buffering handler would see a later iteration's loss
+                x_np.min(),
+                x_np.max(),
+                x_grad_np.min(),
+                x_grad_np.max(),
+            )
 
         # gradient descent step
         wp.launch(step_kernel, dim=len(x), inputs=[x, x.grad, self.train_rate])
@@ -172,12 +189,16 @@ class Example:
         assert most(np.diff(self.loss_history[:-1]) < -1.0)
 
     def render(self):
-        if self.viewer.is_paused():
-            self.viewer.begin_frame(self.viewer.time)
-            self.viewer.end_frame()
-            return
+        # A single step while paused trains an iteration that is not shown yet.
+        stepped = self.train_iter != self.rendered_iter
+        self.rendered_iter = self.train_iter
 
-        if self.frame > 0 and self.train_iter % 4 != 0:
+        if self.viewer.is_paused():
+            if not stepped:
+                self.viewer.begin_frame(self.viewer.time)
+                self.viewer.end_frame()
+                return
+        elif self.frame > 0 and self.train_iter % 4 != 0:
             return
 
         # draw trajectory

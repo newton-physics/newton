@@ -25,69 +25,102 @@ Minimum Requirements
      - Minimum
      - Notes
    * - Python
-     - 3.10
-     - 3.11+ recommended
+     - 3.11
+     -
    * - OS
-     - Linux (x86-64, aarch64), Windows (x86-64), or macOS (CPU only)
-     - macOS has no GPU acceleration
+     - Linux (x86-64, aarch64), Windows (x86-64, ARM64), or macOS (CPU only)
+     - macOS has no GPU acceleration; Windows ARM64 support is experimental
+   * - NVIDIA GPU
+     - Compute capability 7.5+ (Turing)
+     - Any GeForce RTX 20xx or newer
+   * - NVIDIA Driver
+     - R580 or newer (CUDA 13)
+     -
+   * - CUDA
+     - 13
+     - No local CUDA Toolkit required; `Warp <https://github.com/NVIDIA/warp>`__ bundles its own runtime. See :ref:`cuda-compatibility` for version-specific notes.
 
-GPU requirements depend on the installed `Warp
-<https://nvidia.github.io/warp/stable/user_guide/compatibility.html>`__ wheel:
+GPU Memory
+^^^^^^^^^^
+
+Newton has no fixed GPU memory requirement: memory use depends on the scene
+and grows roughly linearly with the number of worlds. Each process also needs
+a fixed amount for the CUDA context and compiled kernels, typically under
+1 GiB. The table below gives rough figures for typical scenes. Treat them as
+orders of magnitude; they change with solver settings and between versions.
 
 .. list-table::
-   :widths: 20 25 25 30
+   :widths: 46 14 14 26
    :header-rows: 1
 
-   * - Warp wheel
-     - NVIDIA GPU
-     - NVIDIA driver
-     - CUDA support
-   * - 1.18+ (fresh installs)
-     - 1.18: compute capability 7.5+ (Turing)
-     - 1.18: R580 or newer
-     - Standard 1.18 wheel uses CUDA 13.4; check Warp's requirements for later releases
-   * - 1.17
-     - Compute capability 5.2+ (Maxwell) on x86-64; see the ARM64 limitation below
-     - 545 or newer (Newton 1.7 requirement)
-     - Standard wheel uses CUDA 12.9
+   * - Scene
+     - Fixed
+     - Per world
+     - Example total
+   * - Rigid humanoid: Unitree G1 with :class:`~solvers.SolverMuJoCo`
+       (``robot_g1``)
+     - ~0.7 GiB
+     - ~0.4 MiB
+     - 16,384 worlds: ~6.5 GiB
+   * - Cloth and robot: Franka arm and a 6.4k-vertex T-shirt with
+       :class:`~solvers.SolverVBD` (the single-world ``cloth_franka`` scene,
+       copied with :meth:`ModelBuilder.replicate`)
+     - ~0.7 GiB
+     - ~55 MiB
+     - 256 worlds: ~14 GiB
+   * - SDF contact (``nut_bolt_sdf``)
+     - ~0.9 GiB
+     - ~0.25 MiB
+     - 4,096 worlds: ~1.8 GiB
+   * - Hydroelastic contact (``nut_bolt_hydro``)
+     - ~0.6 GiB
+     - ~50 MiB
+     - 256 worlds: ~14 GiB
 
-Newton 1.7 deprecates CUDA 12 GPU support, while retaining it with a Warp
-wheel built with CUDA 12 throughout the 1.7 release line. To use the standard
-Warp 1.17 wheel on an R545–R579 driver or an older supported GPU, install both
-packages in one request::
+Much of the per-world memory goes to preallocated contact and constraint
+buffers rather than to the model itself:
 
-    python -m pip install "newton" "warp-lang==1.17.0"
+- **Cloth** cost grows with mesh resolution. By default, the soft-contact
+  buffer holds a slot for every particle against every shape it can collide
+  with, including shapes shared by all worlds such as the ground, so each robot
+  collision shape adds to it. Sizing ``soft_contact_max`` for the
+  measured peak reduces this; see :ref:`performance-buffer-capacity`.
+- **SDFs** are built once per unique shape and shared by copies made with
+  :meth:`ModelBuilder.replicate`, so they mostly raise the fixed cost.
+- **Hydroelastic contact** allocates large per-world buffers. See
+  :ref:`hydroelastic-memory` to reduce them.
 
-Keep the Warp pin in your application's requirements or constraints file for
-later installs. A local CUDA Toolkit is not needed for standard Warp wheels.
-See :ref:`cuda-compatibility` for version-specific notes.
+To measure your own scene at several world counts, see
+:ref:`performance-multiple-worlds`.
 
 Platform-Specific Requirements
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-**Linux aarch64 (ARM64)**
+**Linux**
 
-The standard Warp 1.17 wheel omits ``sm_52``, ``sm_60``, ``sm_61``, and
-``sm_70`` targets on Linux ARM64. The installation command above does not
-enable these GPUs. They need a Warp wheel built with an earlier CUDA 12
-toolkit; see `Warp's CUDA 12.9 ARM64 limitation
-<https://nvidia.github.io/warp/v1.17/user_guide/installation.html#cuda-12-9-limitation-on-linux-arm-platforms>`__.
+On Linux, the ``remesh`` and ``dev`` extras require GLIBC 2.35 or newer, e.g.
+Ubuntu 22.04+. On Linux ARM64, ``importers`` and the extras that include it,
+such as ``examples``, require it too. RHEL 9 and Amazon Linux 2023 ship GLIBC
+2.34, so on x86-64 they can install ``importers`` and ``examples`` but not
+``remesh`` or ``dev``.
 
-On ARM64 Linux, the ``importers`` extra requires GLIBC 2.35 or newer because
-`usd-exchange <https://pypi.org/project/usd-exchange/>`__ publishes its Linux
-ARM64 wheels for ``manylinux_2_35``. This also applies to extras that include
-``importers``, such as ``examples`` and ``dev``. Distributions with an older
-GLIBC, including RHEL 9 with GLIBC 2.34, can install the base Newton package but
-cannot install these extras from the published wheels.
+**Python 3.14**
 
-Installing the ``examples`` extra on ARM64 Linux systems such as NVIDIA Jetson
-Thor and DGX Spark also requires X11 development libraries to build
-``imgui_bundle`` from source:
+Python 3.14 supports the simulation, importers, examples, and notebook extras
+on Linux x86-64 and ARM64, Windows x86-64, and macOS ARM64. On Linux ARM64,
+Newton uses USD Core 26.11 for Python 3.14; earlier Python versions use USD
+Exchange. Windows ARM64 retains the optional-feature limitations below.
 
-.. code-block:: console
+**Windows ARM64 (experimental)**
 
-    sudo apt-get update
-    sudo apt-get install -y libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libgl1-mesa-dev
+Several optional dependencies do not publish Windows ARM64 packages, so the
+extras skip them on this platform. Most notably,
+:class:`~newton.solvers.SolverMuJoCo` and USD import and export are unavailable
+because ``mujoco-core`` and ``usd-core`` cannot be installed. The platform
+markers in ``pyproject.toml`` list all skipped packages. The ``torch-cu12``,
+``torch-cu13``, ``rtx``, ``docs``, and ``notebook`` extras cannot be installed
+because PyTorch provides no CUDA builds and OVRTX, ``pypandoc-binary``, and
+``rerun-sdk`` provide no packages for Windows ARM64.
 
 For tested configurations and CUDA version-specific notes, see
 :doc:`compatibility`.
@@ -139,12 +172,6 @@ with other packages:
             python -m venv .venv
             .venv\Scripts\Activate.ps1
             pip install "newton[examples]"
-
-.. note::
-
-    Users on Python 3.10 may experience issues when installing ``imgui_bundle`` (a dependency of the
-    ``examples`` extra). If you encounter installation errors, we recommend upgrading to a later
-    Python version, or follow the :doc:`development` guide to install Newton using ``uv``.
 
 .. _running-examples:
 
@@ -230,8 +257,8 @@ simultaneously on the GPU:
 
     # Replicate into parallel worlds
     builder = newton.ModelBuilder()
-    builder.replicate(template, world_count=1024)
     builder.add_ground_plane()
+    builder.replicate(template, copy_count=1024)
     model = builder.finalize()
 
     # The solver steps all 1024 worlds in parallel
@@ -267,16 +294,14 @@ Additional optional dependency sets are defined in ``pyproject.toml``:
      - Dependencies for running examples, including visualization and ONNX policy inference (includes ``sim`` + ``importers`` + ``onnx``)
    * - ``torch-cu12``
      - PyTorch (CUDA 12.8+) for workflows that explicitly need PyTorch, such as
-       training or running Torch ``.pt2`` / ``.pt`` / ``.pth`` policies (includes
-       ``examples``). On an R545–R579 driver, install with
-       ``python -m pip install "newton[torch-cu12]" "warp-lang==1.17.0"``; the extra
-       does not select Warp 1.17 by itself.
+       training or running deprecated Torch ``.pt2`` / ``.pt`` / ``.pth`` policies
+       (includes ``examples``)
    * - ``torch-cu13``
-     - PyTorch (CUDA 13) for workflows that explicitly need PyTorch, such as training or running Torch ``.pt2`` / ``.pt`` / ``.pth`` policies (includes ``examples``)
+     - PyTorch (CUDA 13) for workflows that explicitly need PyTorch, such as training or running deprecated Torch ``.pt2`` / ``.pt`` / ``.pth`` policies (includes ``examples``)
    * - ``notebook``
      - Jupyter notebook support with Rerun visualization (includes ``examples``)
    * - ``dev``
-     - Dependencies for development and testing (includes ``examples``)
+     - Dependencies for development and testing (includes ``examples`` + ``remesh``)
    * - ``docs``
      - Dependencies for building the documentation
 

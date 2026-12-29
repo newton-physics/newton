@@ -983,6 +983,115 @@ def test_cloth_bending(test, device, solver):
     test.assertTrue((example.init_pos != final_pos).any())
 
 
+def _hinge_angle(positions):
+    """Evaluate the signed angle without using the solver's gradient formula."""
+    a, b, c, d = positions
+    n1 = np.cross(c - a, d - a)
+    n2 = np.cross(d - b, c - b)
+    edge = d - c
+    return np.arctan2(np.dot(np.cross(n1, n2), edge / np.linalg.norm(edge)), np.dot(n1, n2))
+
+
+def _hinge_angle_gradient(positions):
+    """Differentiate the angle by centered differences in float64."""
+    h = np.linalg.norm(positions[3] - positions[2]) * 1.0e-5
+    gradient = np.empty_like(positions)
+    for vertex in range(4):
+        for axis in range(3):
+            offset = np.zeros_like(positions)
+            offset[vertex, axis] = h
+            gradient[vertex, axis] = (_hinge_angle(positions + offset) - _hinge_angle(positions - offset)) / (2 * h)
+    return gradient
+
+
+def test_cloth_bending_matches_angle_derivative(test, device, solver):
+    """Match one bending step to finite-difference angle derivatives at several scales."""
+    # Existing cloth scenes check stability, but do not check the magnitude of
+    # bending forces or projections. One four-particle hinge isolates that law.
+    for scale, asymmetric in ((1.0, False), (0.01, False), (0.0005, False), (0.03, True)):
+        with test.subTest(scale=scale, asymmetric=asymmetric):
+            fold = -0.4 if asymmetric else np.pi / 6
+            positions = scale * np.array(
+                [[0.2, np.cos(fold), np.sin(fold)], [0.3, -1.7 if asymmetric else -1.0, 0], [0, 0, 0], [1, 0, 0]]
+            )
+            velocities = np.zeros((4, 3))
+            masses = np.ones(4)
+            rest, kd = 0.0, 0.0
+            if asymmetric:
+                # Unequal triangle areas require a different normalization on
+                # each face. Include damping, nonzero rest angle and a pin.
+                velocities = scale * np.array([[0.1, 0.2, -0.3], [-0.2, 0.1, 0.4], [0, 0, 0], [0.3, -0.2, 0.1]])
+                masses = np.array([1.0, 2.0, 0.0, 4.0])
+                rest, kd = -0.1, 0.2
+            ke = 10.0 if asymmetric else (1.0e12 if solver == "xpbd" else 1.0)
+            dt = 1.0e-3
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            for position, velocity, mass in zip(positions, velocities, masses, strict=True):
+                builder.add_particle(wp.vec3(*position), wp.vec3(*velocity), mass, radius=0.0)
+            builder.add_edge(0, 1, 2, 3, rest=rest, edge_ke=ke, edge_kd=kd)
+            model = builder.finalize(device=device)
+            state_in, state_out = model.state(), model.state()
+            positions = state_in.particle_q.numpy().astype(np.float64)
+            velocities = state_in.particle_qd.numpy().astype(np.float64)
+            weights = model.particle_inv_mass.numpy().astype(np.float64)
+            if solver == "xpbd":
+                integrator = newton.solvers.SolverXPBD(model, iterations=1)
+                predicted = (positions + dt * velocities).astype(np.float32).astype(np.float64)
+                gradient = _hinge_angle_gradient(predicted)
+                alpha = 1.0 / (ke * dt * dt)
+                gamma = kd / (ke * dt)
+                multiplier = -(_hinge_angle(predicted) - rest + gamma * dt * np.sum(gradient * velocities)) / (
+                    (1.0 + gamma) * np.sum(weights[:, None] * gradient**2) + alpha
+                )
+                expected = weights[:, None] * multiplier * gradient
+                integrator.step(state_in, state_out, None, None, dt)
+                actual = state_out.particle_q.numpy().astype(np.float64) - predicted
+            else:
+                integrator = newton.solvers.SolverSemiImplicit(model)
+                gradient = _hinge_angle_gradient(positions)
+                force = (
+                    -np.linalg.norm(positions[3] - positions[2])
+                    * (ke * (_hinge_angle(positions) - rest) + kd * np.sum(gradient * velocities))
+                    * gradient
+                )
+                expected = dt * weights[:, None] * force
+                integrator.step(state_in, state_out, None, None, dt)
+                actual = state_out.particle_qd.numpy().astype(np.float64) - velocities
+            tolerance = 3.0e-5 * np.max(np.abs(expected))
+            np.testing.assert_allclose(actual, expected, rtol=3.0e-5, atol=tolerance)
+            if not asymmetric:
+                # Internal bending cannot add net momentum or torque.
+                np.testing.assert_allclose(actual.sum(axis=0), 0.0, atol=4 * tolerance)
+                np.testing.assert_allclose(np.cross(positions, actual).sum(axis=0), 0.0, atol=4 * scale * tolerance)
+
+
+def test_cloth_bending_degenerate_hinges(test, device, solver):
+    """Keep singular, thin and incomplete hinges finite and inactive."""
+    for scale in (1.0, 0.0005):
+        for case in ("collinear", "thin", "zero_edge", "boundary"):
+            with test.subTest(scale=scale, case=case):
+                positions = scale * np.array([[0.2, 0.0, 0.0], [0.3, -1.0, 0.0], [0, 0, 0], [1, 0, 0]])
+                if case == "thin":
+                    positions[0, 2] = scale * 1.0e-7
+                elif case == "zero_edge":
+                    positions[3] = positions[2]
+                builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                for position in positions:
+                    builder.add_particle(wp.vec3(*position), wp.vec3(0.0), 1.0, radius=0.0)
+                builder.add_edge(-1 if case == "boundary" else 0, 1, 2, 3, rest=0.5, edge_ke=10.0, edge_kd=0.1)
+                model = builder.finalize(device=device)
+                state_in, state_out = model.state(), model.state()
+                before = state_in.particle_q.numpy().copy()
+                integrator = (
+                    newton.solvers.SolverXPBD(model, iterations=1)
+                    if solver == "xpbd"
+                    else newton.solvers.SolverSemiImplicit(model)
+                )
+                integrator.step(state_in, state_out, None, None, 1.0e-3)
+                np.testing.assert_array_equal(state_out.particle_q.numpy(), before)
+                np.testing.assert_array_equal(state_out.particle_qd.numpy(), np.zeros((4, 3)))
+
+
 def test_cloth_bending_non_zero_rest_angle_bending(test, device, solver):
     example = ClothSim(device, solver, use_graph=True)
     example.set_up_non_zero_rest_angle_bending_experiment()
@@ -1204,6 +1313,8 @@ class TestCloth(unittest.TestCase):
 
 tests_to_run = {
     "xpbd": [
+        test_cloth_bending_matches_angle_derivative,
+        test_cloth_bending_degenerate_hinges,
         test_cloth_free_fall,
         test_cloth_sagging,
         test_cloth_bending,
@@ -1215,6 +1326,8 @@ tests_to_run = {
         test_cloth_stitching,
     ],
     "semi_implicit": [
+        test_cloth_bending_matches_angle_derivative,
+        test_cloth_bending_degenerate_hinges,
         test_cloth_free_fall,
         test_cloth_sagging,
         test_cloth_bending,
@@ -1307,6 +1420,278 @@ for solver, tests in collision_pipeline_tests_to_run.items():
             devices=devices,
             check_output=False,
         )
+
+
+# ============================================================================
+# Kinematic particle targets (ParticleFlags.KINEMATIC + Control.particle_target_q)
+# ============================================================================
+
+
+class TestClothKinematicParticles(unittest.TestCase):
+    pass
+
+
+@wp.kernel
+def _kinematic_offset_target_kernel(
+    particle: int,
+    q0: wp.array[wp.vec3],
+    offset: wp.vec3,
+    target_q: wp.array[wp.vec3],
+):
+    target_q[particle] = q0[particle] + offset
+
+
+def _kinematic_corner_model(device, max_velocity=None):
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -10.0))
+    builder.add_cloth_grid(
+        pos=wp.vec3(0.0, 0.0, 1.0),
+        rot=wp.quat_identity(),
+        vel=wp.vec3(0.0),
+        dim_x=2,
+        dim_y=2,
+        cell_x=0.1,
+        cell_y=0.1,
+        mass=0.1,
+        tri_ke=1.0e3,
+        tri_ka=1.0e3,
+        tri_kd=1.0e-3,
+        particle_radius=0.01,
+    )
+    builder.particle_flags[0] |= int(ParticleFlags.KINEMATIC)
+    builder.color()
+    model = builder.finalize(device=device)
+    if max_velocity is not None:
+        model.particle_max_velocity = max_velocity
+    return model
+
+
+def test_kinematic_particle_parity(test, device):
+    """Every supported solver lands a massive KINEMATIC particle exactly on its target with qd = delta / dt."""
+    dt = 1.0e-3
+    step_offset = np.array((0.002, 0.0, 0.001), dtype=np.float32)
+    cases = (
+        ("vbd", lambda m: newton.solvers.SolverVBD(m, iterations=4), None),
+        ("semi_implicit", newton.solvers.SolverSemiImplicit, None),
+        ("featherstone", newton.solvers.SolverFeatherstone, None),
+        ("xpbd", lambda m: newton.solvers.SolverXPBD(m, iterations=3), 0.1),
+    )
+    for name, make_solver, max_velocity in cases:
+        with test.subTest(solver=name):
+            model = _kinematic_corner_model(device, max_velocity)
+            solver = make_solver(model)
+            state_0, state_1 = model.state(), model.state()
+            control = model.control()
+            q_rest = wp.clone(model.particle_q)
+            for k in range(5):
+                wp.launch(
+                    _kinematic_offset_target_kernel,
+                    dim=1,
+                    inputs=[0, q_rest, wp.vec3(step_offset * float(k + 1))],
+                    outputs=[control.particle_target_q],
+                    device=device,
+                )
+                if k == 4:
+                    q_in = state_0.particle_q.numpy()[0].copy()
+                state_0.clear_forces()
+                solver.step(state_0, state_1, control, None, dt)
+                state_0, state_1 = state_1, state_0
+            target = control.particle_target_q.numpy()[0]
+            np.testing.assert_array_equal(state_0.particle_q.numpy()[0], target)
+            np.testing.assert_allclose(state_0.particle_qd.numpy()[0], (target - q_in) / dt, rtol=1.0e-3, atol=1.0e-3)
+            np.testing.assert_allclose(target, q_rest.numpy()[0] + 5.0 * step_offset, atol=1.0e-6)
+
+    for name, make_solver in (
+        ("semi_implicit_in_place", newton.solvers.SolverSemiImplicit),
+        ("featherstone_in_place", newton.solvers.SolverFeatherstone),
+    ):
+        with test.subTest(solver=name):
+            model = _kinematic_corner_model(device)
+            solver = make_solver(model)
+            state = model.state()
+            control = model.control()
+            wp.launch(
+                _kinematic_offset_target_kernel,
+                dim=1,
+                inputs=[0, model.particle_q, wp.vec3(step_offset)],
+                outputs=[control.particle_target_q],
+                device=device,
+            )
+            solver.step(state, state, control, None, dt)
+            np.testing.assert_allclose(state.particle_qd.numpy()[0], step_offset / dt, rtol=1.0e-3)
+
+
+def test_kinematic_particle_xpbd_spring_neighbor(test, device):
+    """XPBD moves only the dynamic neighbor of a KINEMATIC particle to satisfy a stiff spring."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    builder.add_particle(pos=wp.vec3(0.0, 0.0, 0.0), vel=wp.vec3(0.0), mass=1.0, radius=1.0e-3)
+    builder.add_particle(pos=wp.vec3(0.1, 0.0, 0.0), vel=wp.vec3(0.0), mass=1.0, radius=1.0e-3)
+    builder.add_spring(0, 1, ke=1.0e9, kd=0.0, control=0.0)
+    builder.particle_flags[0] |= int(ParticleFlags.KINEMATIC)
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverXPBD(model, iterations=1)
+    state_0, state_1 = model.state(), model.state()
+    control = model.control()
+    offset = 5.0e-4
+    wp.launch(
+        _kinematic_offset_target_kernel,
+        dim=1,
+        inputs=[0, model.particle_q, wp.vec3(offset, 0.0, 0.0)],
+        outputs=[control.particle_target_q],
+        device=device,
+    )
+    solver.step(state_0, state_1, control, None, 1.0e-3)
+    q = state_1.particle_q.numpy()
+    np.testing.assert_allclose(q[0], (offset, 0.0, 0.0), atol=1.0e-7)
+    test.assertLess(abs(np.linalg.norm(q[1] - q[0]) - 0.1), 1.0e-5)
+
+
+def test_kinematic_particle_explicit_damper_neighbor(test, device):
+    """Explicit solvers apply a KINEMATIC particle's damping to its neighbors on the step it moves."""
+    dt = 1.0e-2
+    kd = 10.0
+    for name, make_solver in (
+        ("semi_implicit", newton.solvers.SolverSemiImplicit),
+        ("featherstone", newton.solvers.SolverFeatherstone),
+    ):
+        with test.subTest(solver=name):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            builder.add_particle(pos=wp.vec3(0.0, 0.0, 0.0), vel=wp.vec3(0.0), mass=1.0)
+            builder.add_particle(pos=wp.vec3(1.0, 0.0, 0.0), vel=wp.vec3(0.0), mass=1.0)
+            builder.add_spring(0, 1, ke=0.0, kd=kd, control=0.0)
+            builder.particle_flags[0] |= int(ParticleFlags.KINEMATIC)
+            model = builder.finalize(device=device)
+            solver = make_solver(model)
+            state_0, state_1 = model.state(), model.state()
+            control = model.control()
+            offset = 0.01
+            wp.launch(
+                _kinematic_offset_target_kernel,
+                dim=1,
+                inputs=[0, model.particle_q, wp.vec3(offset, 0.0, 0.0)],
+                outputs=[control.particle_target_q],
+                device=device,
+            )
+            driver_speed = offset / dt
+
+            # The driver moves: its neighbor feels the damper on the same step.
+            qd_in = state_0.particle_qd.numpy().copy()
+            solver.step(state_0, state_1, control, None, dt)
+            np.testing.assert_array_equal(state_0.particle_qd.numpy(), qd_in)
+            qd = state_1.particle_qd.numpy()
+            np.testing.assert_allclose(qd[0], (driver_speed, 0.0, 0.0), rtol=1.0e-5)
+            neighbor_speed = kd * driver_speed * dt
+            np.testing.assert_allclose(qd[1], (neighbor_speed, 0.0, 0.0), rtol=1.0e-4, atol=1.0e-7)
+            state_0, state_1 = state_1, state_0
+
+            # The driver holds: the damper now only slows the neighbor down.
+            solver.step(state_0, state_1, control, None, dt)
+            qd = state_1.particle_qd.numpy()
+            np.testing.assert_allclose(qd[0], (0.0, 0.0, 0.0), atol=1.0e-6)
+            np.testing.assert_allclose(qd[1], (neighbor_speed * (1.0 - kd * dt), 0.0, 0.0), rtol=1.0e-4, atol=1.0e-7)
+
+    for name, make_solver in (
+        ("semi_implicit_no_target", newton.solvers.SolverSemiImplicit),
+        ("featherstone_no_target", newton.solvers.SolverFeatherstone),
+    ):
+        with test.subTest(solver=name):
+            # Without a target the driver holds still, so a stale velocity must not push its neighbor.
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            builder.add_particle(pos=wp.vec3(0.0, 0.0, 0.0), vel=wp.vec3(1.0, 0.0, 0.0), mass=1.0)
+            builder.add_particle(pos=wp.vec3(1.0, 0.0, 0.0), vel=wp.vec3(0.0), mass=1.0)
+            builder.add_spring(0, 1, ke=0.0, kd=kd, control=0.0)
+            builder.particle_flags[0] |= int(ParticleFlags.KINEMATIC)
+            model = builder.finalize(device=device)
+            solver = make_solver(model)
+            state_0, state_1 = model.state(), model.state()
+            solver.step(state_0, state_1, None, None, dt)
+            np.testing.assert_allclose(state_1.particle_qd.numpy(), np.zeros((2, 3)), atol=1.0e-7)
+
+
+def test_kinematic_particle_vbd_hard_attachment(test, device):
+    """A light KINEMATIC particle drags a heavy body through a hard VBD attachment."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    body = builder.add_body(
+        mass=1.0,
+        inertia=wp.mat33(0.1, 0.0, 0.0, 0.0, 0.1, 0.0, 0.0, 0.0, 0.1),
+        lock_inertia=True,
+    )
+    particle = builder.add_particle(pos=wp.vec3(0.0), vel=wp.vec3(0.0), mass=1.0e-3)
+    builder.particle_flags[particle] |= int(ParticleFlags.KINEMATIC)
+    builder.add_attachment_particle_body(particle, body, stiffness=float("inf"))
+    builder.color()
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverVBD(model, iterations=10)
+    state_0, state_1 = model.state(), model.state()
+    control = model.control()
+    dt = 2.0e-3
+    speed = 0.5
+    for k in range(50):
+        wp.launch(
+            _kinematic_offset_target_kernel,
+            dim=1,
+            inputs=[particle, model.particle_q, wp.vec3(speed * dt * float(k + 1), 0.0, 0.0)],
+            outputs=[control.particle_target_q],
+            device=device,
+        )
+        state_0.clear_forces()
+        solver.step(state_0, state_1, control, None, dt)
+        state_0, state_1 = state_1, state_0
+    gap = np.linalg.norm(state_0.particle_q.numpy()[particle] - state_0.body_q.numpy()[body][:3])
+    test.assertLess(gap, 1.0e-3)
+
+
+def test_kinematic_particle_control_defaults(test, device):
+    """Model.control() seeds particle_target_q from particle_q; clear() never zeroes it."""
+    model = _kinematic_corner_model(device)
+    control = model.control()
+    np.testing.assert_array_equal(control.particle_target_q.numpy(), model.particle_q.numpy())
+    test.assertIsNot(control.particle_target_q, model.particle_q)
+    test.assertEqual(control.get_attribute_frequency("particle_target_q"), newton.Model.AttributeFrequency.PARTICLE)
+    test.assertIsNone(model.control(clone_variables=False).particle_target_q)
+
+    control.particle_target_q.fill_(wp.vec3(1.0, 2.0, 3.0))
+    control.clear()
+    np.testing.assert_array_equal(
+        control.particle_target_q.numpy(), np.tile((1.0, 2.0, 3.0), (model.particle_count, 1))
+    )
+    control.clear(model)
+    np.testing.assert_array_equal(control.particle_target_q.numpy(), model.particle_q.numpy())
+
+    rigid = newton.ModelBuilder()
+    rigid.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    test.assertIsNone(rigid.finalize(device=device).control().particle_target_q)
+
+    solver = newton.solvers.SolverVBD(model, iterations=2)
+    state_0, state_1 = model.state(), model.state()
+    solver.step(state_0, state_1, None, None, 1.0e-3)
+    np.testing.assert_array_equal(state_1.particle_q.numpy()[0], model.particle_q.numpy()[0])
+
+
+def test_kinematic_particle_unsupported_solvers(test, device):
+    """Solvers without kinematic particle support refuse models that set the flag."""
+    model = _kinematic_corner_model(device)
+    with test.assertRaises(NotImplementedError):
+        newton.solvers.SolverStyle3D(model)
+    with test.assertRaises(NotImplementedError):
+        newton.solvers.SolverImplicitMPM(model, newton.solvers.SolverImplicitMPM.Config())
+    with test.assertRaises(NotImplementedError):
+        newton.solvers.SolverMuJoCo(model)
+
+
+for _test in (
+    test_kinematic_particle_parity,
+    test_kinematic_particle_xpbd_spring_neighbor,
+    test_kinematic_particle_explicit_damper_neighbor,
+    test_kinematic_particle_vbd_hard_attachment,
+    test_kinematic_particle_control_defaults,
+):
+    add_function_test(TestClothKinematicParticles, _test.__name__, _test, devices=devices)
+add_function_test(
+    TestClothKinematicParticles,
+    "test_kinematic_particle_unsupported_solvers",
+    test_kinematic_particle_unsupported_solvers,
+    devices=devices[:1],
+)
 
 
 if __name__ == "__main__":

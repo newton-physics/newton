@@ -8,6 +8,8 @@ from typing import Literal
 import numpy as np
 import warp as wp
 
+from ..exceptions import NewtonWarning
+
 
 class ColoringAlgorithm(Enum):
     MCS = 0
@@ -104,16 +106,21 @@ def construct_trimesh_graph_edges(
     return_wp_array=True,
 ):
     """
-    A function that generates vertex coloring for a trimesh, which is represented by the number of vertices and edges of the mesh.
-    It will convert the trimesh to a graph and then apply coloring.
-    It returns a list of `np.array` with `dtype`=`int`. The length of the list is the number of colors
-    and each `np.array` contains the indices of vertices with this color.
+    Build the vertex graph edges of a triangle mesh for graph coloring.
+
+    Each triangle contributes its three edges. Each bending edge (o1, o2, v1, v2) contributes all pairs of
+    its four vertices, skipping negative indices, so vertices coupled by bending get different colors.
 
     Args:
-        num_nodes: The number of the nodes in the graph
-        trimesh_edge_indices: A `wp.array` with of shape (number_edges, 4), each row is (o1, o2, v1, v2), see `sim.Model`'s definition of `edge_indices`.
-        include_bending_energy: whether to consider bending energy in the coloring process. If set to `True`, the generated
-            graph will contain all the edges connecting o1 and o2; otherwise, the graph will be equivalent to the trimesh.
+        tri_indices: Triangle vertex indices of shape (num_tris, 3), as a `wp.array` or a numpy array.
+        tri_active_mask: Optional boolean mask over the triangles, or a scalar that applies to all of them.
+        bending_edge_indices: Optional array of shape (num_edges, 4), each row is (o1, o2, v1, v2),
+            see `Model`'s definition of `edge_indices`.
+        bending_edge_active_mask: Optional boolean mask over the bending edges, or a scalar that applies to all of them.
+        return_wp_array: If `True`, return a `wp.array` on CPU; otherwise return a numpy array.
+
+    Returns:
+        Canonicalized graph edges (N_edges x 2), where each row [i, j] represents an edge with i < j.
     """
     edges_np_list = []
 
@@ -303,6 +310,7 @@ def color_graph(
                 f"Color balancing terminated early: max/min ratio {max_min_ratio:.3f} "
                 f"exceeds target {target_max_min_color_ratio:.3f}. "
                 "The graph may not be further optimizable.",
+                NewtonWarning,
                 stacklevel=2,
             )
 
@@ -410,27 +418,6 @@ def combine_independent_coloring_plan(sized_groups_1, sized_groups_2) -> list:
     return combined
 
 
-def combine_independent_particle_coloring(color_groups_1, color_groups_2) -> list:
-    """
-    A function that combines 2 independent coloring groups. Note that color_groups_1 and color_groups_2 must be from 2 independent
-    graphs so that there is no connection between them. This algorithm will sort color_groups_1 in ascending order and
-    sort color_groups_2 in descending order, and combine each group with the same index, this way we are always combining
-    the smaller group with the larger group.
-
-    Args:
-        color_groups_1: A list of `np.array` with `dtype`=`int`. The length of the list is the number of colors
-            and each `np.array` contains the indices of vertices with this color.
-        color_groups_2: A list of `np.array` with `dtype`=`int`. The length of the list is the number of colors
-            and each `np.array` contains the indices of vertices with this color.
-
-    """
-    plan = combine_independent_coloring_plan(
-        [(len(group), [group]) for group in color_groups_1],
-        [(len(group), [group]) for group in color_groups_2],
-    )
-    return [chunks[0] if len(chunks) == 1 else np.concatenate(chunks) for _, chunks in plan]
-
-
 def color_rigid_bodies(
     num_bodies: int,
     joint_parent: list[int],
@@ -438,13 +425,14 @@ def color_rigid_bodies(
     balance_colors: bool = True,
     target_max_min_color_ratio: float = 1.1,
     algorithm: ColoringAlgorithm = ColoringAlgorithm.MCS,
+    additional_edges: list[tuple[int, int]] | None = None,
 ):
     """
-    Generate a graph coloring for rigid bodies from joint connectivity.
+    Generate a graph coloring for rigid bodies from force-element connectivity.
 
-    Bodies connected by a joint are treated as adjacent in the graph and cannot share
-    the same color. The result can be used to schedule per-color parallel processing
-    (e.g. in the VBD solver) without conflicts.
+    Bodies connected by a joint or an additional force-element edge are treated as
+    adjacent in the graph and cannot share the same color. The result can be used to
+    schedule per-color parallel processing (e.g. in the VBD solver) without conflicts.
 
     Returns a list of ``np.ndarray`` with ``dtype=int``. The list length is the number
     of colors, and each array contains the body indices of that color. This mirrors the
@@ -457,6 +445,7 @@ def color_rigid_bodies(
         balance_colors: Whether to balance color group sizes.
         target_max_min_color_ratio: Stop balancing when max/min group size ratio reaches this value.
         algorithm: Coloring algorithm to use.
+        additional_edges: Additional pairs of connected body indices.
     """
     if num_bodies == 0:
         return []
@@ -472,6 +461,11 @@ def color_rigid_bodies(
     for parent, child in zip(joint_parent, joint_child, strict=True):
         if parent != -1 and child != -1 and parent != child:
             edge_list.append([parent, child])
+
+    if additional_edges is not None:
+        for body_0, body_1 in additional_edges:
+            if body_0 != -1 and body_1 != -1 and body_0 != body_1:
+                edge_list.append([body_0, body_1])
 
     if not edge_list:
         # No joints between bodies, all can have same color

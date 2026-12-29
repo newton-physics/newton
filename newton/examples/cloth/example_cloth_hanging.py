@@ -1,15 +1,23 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-###########################################################################
-# Example Sim Cloth Hanging
-#
-# This simulation demonstrates a simple cloth hanging behavior. A planar cloth
-# mesh is fixed on one side and hangs under gravity, colliding with the ground.
-#
-# Command: python -m newton.examples cloth_hanging (--solver [semi_implicit, style3d, xpbd, vbd])
-#
-###########################################################################
+"""Example Sim Cloth Hanging
+
+This simulation demonstrates a simple cloth hanging behavior. A planar cloth
+mesh is fixed on one side and hangs under gravity, colliding with the ground.
+
+Success criteria:
+- For each solver variant, a hanging piece of cloth appears and drops to the ground plane.
+- The cloth is much longer than wide.
+- The cloth is moving until reaching a stable state.
+- It is expected that the behavior is slightly different with every solver.
+
+Runs:
+- `python -m newton.examples cloth_hanging --width 16 --height 128 --solver semi_implicit`
+- `python -m newton.examples cloth_hanging --width 16 --height 128 --solver style3d`
+- `python -m newton.examples cloth_hanging --width 16 --height 128 --solver xpbd`
+- `python -m newton.examples cloth_hanging --width 16 --height 128 --solver vbd`
+"""
 
 import warp as wp
 
@@ -20,6 +28,7 @@ from newton.solvers import style3d
 
 class Example:
     def __init__(self, viewer, args):
+        """Build the hanging cloth scene with the selected solver."""
         self.args = args
 
         # setup simulation parameters first
@@ -63,8 +72,10 @@ class Example:
             "pos": wp.vec3(0.0, 0.0, 4.0),
             "rot": wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), wp.pi * 0.5),
             "vel": wp.vec3(0.0, 0.0, 0.0),
-            "dim_x": self.sim_width,
-            "dim_y": self.sim_height,
+            # The grid is rotated 90 degrees about z, so dim_x runs along the cloth
+            # from the pinned edge to the free edge, and dim_y runs across the pinned edge.
+            "dim_x": self.sim_height,
+            "dim_y": self.sim_width,
             "cell_x": 0.1,
             "cell_y": 0.1,
             "mass": 0.1,
@@ -121,7 +132,7 @@ class Example:
         elif self.solver_type == "style3d":
             self.solver = newton.solvers.SolverStyle3D(
                 model=self.model,
-                iterations=self.iterations,
+                config=newton.solvers.SolverStyle3D.Config(iterations=self.iterations),
             )
         elif self.solver_type == "xpbd":
             self.solver = newton.solvers.SolverXPBD(
@@ -187,8 +198,9 @@ class Example:
             )
 
         min_x = -float(self.sim_width) * 0.11
+        max_y = float(self.sim_height) * 0.11
         p_lower = wp.vec3(min_x, -4.0, -1.8)
-        p_upper = wp.vec3(0.1, 7.0, 4.0)
+        p_upper = wp.vec3(0.1, max_y, 4.0)
         newton.examples.test_particle_state(
             self.state_0,
             "particles are within a reasonable volume",
@@ -211,8 +223,10 @@ class Example:
             choices=["semi_implicit", "style3d", "xpbd", "vbd"],
             default="vbd",
         )
-        parser.add_argument("--width", type=int, default=64, help="Cloth resolution in x.")
-        parser.add_argument("--height", type=int, default=32, help="Cloth resolution in y.")
+        parser.add_argument("--width", type=int, default=32, help="Cloth resolution across the pinned edge.")
+        parser.add_argument(
+            "--height", type=int, default=64, help="Cloth resolution from the pinned edge to the free edge."
+        )
         return parser
 
 

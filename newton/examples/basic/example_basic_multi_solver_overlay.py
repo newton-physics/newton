@@ -1,30 +1,36 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-###########################################################################
-# Example Basic Multi-Solver Overlay
-#
-# Demonstrates the viewer "layer" system by running four simulations of
-# the same quadruple-pendulum chain in a single viewer window, each driven
-# by a different solver (XPBD, Featherstone, MuJoCo Warp, Kamino DVI). By default the
-# layers overlay exactly so the per-solver divergence is obvious; bumping
-# the ``spacing`` constant lays them out side-by-side along the world
-# X-axis via ``viewer.set_layer_transform``. Layers can also be toggled
-# independently via the "Layers" group in the viewer sidebar.
-#
-# Layers are created via ``viewer.activate(layer_id)``. Each layer owns its
-# own model, state, and shape batches; the viewer accumulates the render
-# objects from all layers and draws them together every frame. Each layer
-# also captures its own CUDA graph so per-solver stepping stays fast.
-# The per-layer transform applied via ``set_layer_transform`` is a pure
-# render-time displacement: it shifts every drawn object in the layer
-# without changing the underlying physics state, so passing
-# ``wp.transform_identity()`` (or a zero-translation transform) makes the
-# layers overlay exactly.
-#
-# Command: python -m newton.examples basic_multi_solver_overlay
-#
-###########################################################################
+"""Example Basic Multi-Solver Overlay
+
+Demonstrates the viewer "layer" system by running five simulations of
+the same quadruple-pendulum chain in a single viewer window, each driven
+by a different solver (XPBD, Featherstone, MuJoCo Warp, Style3D, Kamino SCC). By default the
+layers overlay exactly so the per-solver divergence is obvious; bumping
+the ``spacing`` constant lays them out side-by-side along the world
+X-axis via ``viewer.set_layer_transform``. Layers can also be toggled
+independently via the "Layers" group in the viewer sidebar.
+
+Layers are created via ``viewer.activate(layer_id)``. Each layer owns its
+own model, state, and shape batches; the viewer accumulates the render
+objects from all layers and draws them together every frame. Each layer
+also captures its own CUDA graph so per-solver stepping stays fast.
+The per-layer transform applied via ``set_layer_transform`` is a pure
+render-time displacement: it shifts every drawn object in the layer
+without changing the underlying physics state, so passing
+``wp.transform_identity()`` (or a zero-translation transform) makes the
+layers overlay exactly.
+
+Success criteria:
+- Five solver layers show connected four-link pendulum chains initially overlaid in the same view.
+- The chains swing; solver-dependent trajectories can diverge while links remain connected and
+  within their pendulum planes.
+- Toggling a layer in the Layers panel hides or shows only that solver layer without removing the
+  others.
+
+Runs:
+- `python -m newton.examples basic_multi_solver_overlay`
+"""
 
 import warnings
 
@@ -90,13 +96,19 @@ def _build_pendulum_model(num_links: int = 4, register_solver_attributes=None) -
 
 def _create_kamino_solver(model: newton.Model) -> newton.solvers.SolverKamino:
     config = newton.solvers.SolverKamino.Config.from_model(
-        model, dynamics_solver="dvi", sparse_dynamics=True, sparse_jacobian=True
+        model, dynamics_solver="scc", sparse_dynamics=True, sparse_jacobian=True
     )
-    config.use_collision_detector = True
     config.integrator = "moreau"
-    config.dvi.max_alternating_iterations = 8
-    config.dvi.use_schur_complement = True
-    return newton.solvers.SolverKamino(model, config=config)
+    config.scc.max_alternating_iterations = 8
+    config.scc.use_schur_complement = True
+    return newton.solvers.SolverKamino(model, config=config, collision_pipeline=newton.CollisionPipeline(model))
+
+
+def _create_style3d_solver(model: newton.Model) -> newton.solvers.SolverStyle3D:
+    return newton.solvers.SolverStyle3D(
+        model,
+        dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
+    )
 
 
 class _SolverLayer:
@@ -135,17 +147,17 @@ class _SolverLayer:
         self.state_1 = self.model.state()
         self.control = self.model.control()
         newton.eval_fk(self.model, self.model.joint_q, self.model.joint_qd, self.state_0)
-        if native_contacts:
+        if self.solver.collision_pipeline is not None:
             self.collision_pipeline = None
-            self.contacts = newton.Contacts(
-                self.model.rigid_contact_max,
-                0,
-                device=self.model.device,
-                requested_attributes=self.model.get_requested_contact_attributes(),
-            )
+            self.contacts = self.solver.contacts
         else:
             self.collision_pipeline = newton.CollisionPipeline(self.model)
             self.contacts = self.collision_pipeline.contacts()
+        self.solver_observables = (
+            self.solver.observables(contacts=self.contacts, kinds={self.solver.ObservableKind.CONTACT_F})
+            if native_contacts
+            else None
+        )
 
         self._viewer = viewer
         self._sim_substeps = sim_substeps
@@ -154,13 +166,19 @@ class _SolverLayer:
 
     def _simulate(self) -> None:
         self._viewer.activate(self.layer_id)
-        contacts = None if self.native_contacts else self.contacts
-        for _ in range(self._sim_substeps):
+        for substep in range(self._sim_substeps):
             self.state_0.clear_forces()
             self._viewer.apply_forces(self.state_0)
-            if self.collision_pipeline is not None:
+            if self.collision_pipeline is not None and not self.native_contacts:
                 self.collision_pipeline.collide(self.state_0, self.contacts)
-            self.solver.step(self.state_0, self.state_1, self.control, contacts, self._sim_dt)
+            self.solver.step(
+                self.state_0,
+                self.state_1,
+                self.control,
+                None if self.collision_pipeline is None else self.contacts,
+                self._sim_dt,
+                observables=self.solver_observables if substep == self._sim_substeps - 1 else None,
+            )
             self.state_0, self.state_1 = self.state_1, self.state_0
 
     def _capture(self) -> wp.Graph | None:
@@ -202,8 +220,9 @@ class Example:
             ("XPBD", (0.95, 0.45, 0.10), newton.solvers.SolverXPBD, None, False),
             ("Featherstone", (0.20, 0.70, 0.95), newton.solvers.SolverFeatherstone, None, False),
             ("MuJoCo Warp", (0.50, 0.85, 0.30), newton.solvers.SolverMuJoCo, None, False),
+            ("Style3D", (1.00, 1.00, 1.00), _create_style3d_solver, None, False),
             (
-                "Kamino DVI",
+                "Kamino SCC",
                 (0.75, 0.35, 0.90),
                 _create_kamino_solver,
                 newton.solvers.SolverKamino.register_custom_attributes,
@@ -226,7 +245,7 @@ class Example:
 
         # Bind each layer to the viewer. Activating then calling ``set_model``
         # is all the per-solver wiring needed — the viewer auto-prefixes object
-        # names so all four pendulums coexist in the same scene.
+        # names so all pendulums coexist in the same scene.
         # ``set_layer_transform`` positions each layer relative to the others.
         # The default ``spacing = 0`` overlays them so per-solver divergence
         # is obvious; raise ``spacing`` (each link is 2 m long, so ~9 m gives
@@ -245,6 +264,8 @@ class Example:
             # Capture after binding the model so viewer-force kernels use
             # this layer's picking state, including picks made after capture.
             layer.graph = layer._capture()
+        # Leave room for the chain to swing to either side of the anchor.
+        self.viewer.set_camera(wp.vec3(22.0, 0.0, 2.0), pitch=0.0, yaw=-180.0)
 
     def step(self):
         for layer in self.layers:
@@ -271,9 +292,7 @@ class Example:
             self.viewer.activate(layer.layer_id)
             self.viewer.log_state(layer.state_0)
             if layer.contacts is not None:
-                if layer.native_contacts and self.viewer.show_contacts:
-                    layer.solver.update_contacts(layer.contacts, layer.state_0)
-                self.viewer.log_contacts(layer.contacts, layer.state_0)
+                self.viewer.log_contacts(layer.contacts, layer.state_1, observables=layer.solver_observables)
         self.viewer.end_frame()
 
 

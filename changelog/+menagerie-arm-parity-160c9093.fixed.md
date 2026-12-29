@@ -1,0 +1,1 @@
+Import the joint frames of nested MJCF bodies from their authored `pos` and `quat` instead of differencing single-precision world poses, which drifted by up to a few times 1e-7 deep in a kinematic chain.

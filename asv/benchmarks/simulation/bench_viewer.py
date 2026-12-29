@@ -42,6 +42,8 @@ class KpiViewerGL:
         # Setting up the renderer
         self.renderer = ViewerGL(headless=True)
         self.renderer.set_model(self._model)
+        # Render once so the timed frame is a steady one.
+        self.time_rendering_frame(robot, world_count)
 
     @skip_benchmark_if(wp.get_cuda_device_count() == 0)
     def time_rendering_frame(self, robot, world_count):
@@ -62,8 +64,9 @@ class FastViewerGL:
     params = (["g1"], [256])
     param_names = ["robot", "world_count"]
 
-    rounds = 1
-    repeat = 3
+    # Viewer timings vary more between processes than between samples in one process.
+    rounds = 2
+    repeat = 2
     number = 1
     min_run_count = 1
 
@@ -78,6 +81,8 @@ class FastViewerGL:
         # Setting up the renderer
         self.renderer = ViewerGL(headless=True)
         self.renderer.set_model(self._model)
+        # Render once so the timed frame is a steady one.
+        self.time_rendering_frame(robot, world_count)
 
     @skip_benchmark_if(wp.get_cuda_device_count() == 0)
     def time_rendering_frame(self, robot, world_count):

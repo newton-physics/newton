@@ -142,8 +142,6 @@ class PADMMConfigStruct:
             Must be greater than zero. Defaults to `1e-6`.
         dual_tolerance: The target tolerance on the total dual residual `r_dual`.
             Must be greater than zero. Defaults to `1e-6`.
-        compl_tolerance: The target tolerance on the complementarity residual `r_compl`.
-            Must be greater than zero. Defaults to `1e-6`.
         restart_tolerance: The tolerance on the total combined primal-dual
             residual `r_comb`, for determining when gradient acceleration should be restarted.
             Must be greater than zero. Defaults to `0.999`.
@@ -178,12 +176,6 @@ class PADMMConfigStruct:
     dual_tolerance: wp.float32
     """
     The target tolerance on the total dual residual `r_dual` (`r_d`).
-    Must be greater than zero. Defaults to `1e-6`.
-    """
-
-    compl_tolerance: wp.float32
-    """
-    The target tolerance on the complementarity residual `r_compl` (`r_c`).
     Must be greater than zero. Defaults to `1e-6`.
     """
 
@@ -273,6 +265,9 @@ class PADMMConfigStruct:
     warmstart_scale: wp.float32
     """Scale applied to cached constraint forces during warm-starting. Defaults to `0.9`."""
 
+    joint_rho_scale: wp.float32
+    """Scale of the ALM penalty on the bilateral joint constraints, `0.0` if they are unpenalized and `1.0` otherwise."""
+
 
 @wp.struct
 class PADMMStatus:
@@ -292,14 +287,8 @@ class PADMMStatus:
         r_p: The total primal residual.
             Computed using the L-inf norm as `r_primal := || x - y ||_inf`.
         r_d: The total dual residual.
-            Computed using the L-inf norm as `r_dual := || eta * (x - x_p) + rho * (y - y_p) ||_inf`.
-        r_c: The complementarity residual used by the convergence test.
-            For each bounded-multiplier row `b`, the residual is the directional
-            box complementarity between its velocity and lower/upper box faces,
-            `(x_b - lower_b) * max(z_b, 0) + (upper_b - x_b) * max(-z_b, 0)`.
-            For each limit or contact entity `k`, it is the complementarity inner
-            product `x_k.T @ z_k`. `r_c` is the maximum absolute value over these
-            entity residuals.
+            Computed using the L-inf norm as `r_dual := || eta * (x - x_p) + rho * (y - y_p) ||_inf`,
+            or as `r_dual := || P^{-1} D (x - x_p) ||_inf` with the Delassus-weighted dual residual.
         r_dx: The total primal iterate residual.
             Computed as the L2-norm `r_dx := || x - x_p ||_2`.
         r_dy: The total slack iterate residual.
@@ -340,17 +329,6 @@ class PADMMStatus:
     """
     The total dual residual.
     Computed using the L-inf norm as `r_dual := || eta * (x - x_p) + rho * (y - y_p) ||_inf`.
-    """
-
-    r_c: wp.float32
-    """
-    The complementarity residual used by the convergence test.
-    For each bounded-multiplier row `b`, the residual is the directional
-    box complementarity between its velocity and lower/upper box faces,
-    `(x_b - lower_b) * max(z_b, 0) + (upper_b - x_b) * max(-z_b, 0)`.
-    For each limit or contact entity `k`, it is the complementarity inner
-    product `x_k.T @ z_k`. `r_c` is the maximum absolute value over these
-    entity residuals.
     """
 
     r_dx: wp.float32
@@ -455,6 +433,8 @@ class PADMMState:
             Its value is initialized to ``num_worlds`` at the beginning of each
             solve, and decremented by one for each world that has converged.
             Shape of ``(1,)``.
+        active_dim: The per-world dimension passed to direct linear solves, zero once the world stopped.
+            Shape of ``(num_worlds,)``.
         s: The De Saxce correction velocities `s = Gamma(v_plus)`.
             Shape of ``(sum_of_max_total_cts,)``.
         v: The total bias velocity vector serving as the right-hand-side of the PADMM linear system.
@@ -462,6 +442,8 @@ class PADMMState:
         x: The current PADMM primal variables.
             Shape of ``(sum_of_max_total_cts,)``.
         x_p: The previous PADMM primal variables.
+            Shape of ``(sum_of_max_total_cts,)``.
+        Dx_p: The product of the (preconditioned) Delassus matrix with the previous PADMM primal variables.
             Shape of ``(sum_of_max_total_cts,)``.
         y: The current PADMM slack variables.
             Shape of ``(sum_of_max_total_cts,)``.
@@ -501,6 +483,12 @@ class PADMMState:
         Shape of ``(1,)``.
         """
 
+        self.active_dim: wp.array[wp.int32] | None = None
+        """
+        The per-world dimension passed to direct linear solves, zero once the world stopped.
+        Shape of ``(num_worlds,)``.
+        """
+
         self.sigma: wp.array[wp.vec2f] | None = None
         """
         The scalar diagonal regularization applied uniformly across constraint dimensions.
@@ -513,6 +501,12 @@ class PADMMState:
         the prior regularization when the ALM penalty parameter `rho` is updated.
 
         Shape of ``(num_worlds,)``.
+        """
+
+        self.rho_scale: wp.array[wp.float32] | None = None
+        """
+        The per-row scale of the ALM penalty `rho`, which differs from one only on bilateral joint constraints.
+        Shape of ``(sum_of_max_total_cts,)``.
         """
 
         self.s: wp.array[wp.float32] | None = None
@@ -537,6 +531,13 @@ class PADMMState:
         self.x_p: wp.array[wp.float32] | None = None
         """
         The previous PADMM primal variables.
+        Shape of ``(sum_of_max_total_cts,)``.
+        """
+
+        self.Dx_p: wp.array[wp.float32] | None = None
+        """
+        The product of the (preconditioned) Delassus matrix with the previous PADMM primal variables.
+        Used by the Delassus-weighted dual residual.
         Shape of ``(sum_of_max_total_cts,)``.
         """
 
@@ -612,13 +613,16 @@ class PADMMState:
         """
         # Allocate per-world solver done flags
         self.done = wp.zeros(1, dtype=wp.int32)
+        self.active_dim = wp.zeros(size.num_worlds, dtype=wp.int32)
 
         # Allocate primary state variables
         self.sigma = wp.zeros(size.num_worlds, dtype=wp.vec2f)
+        self.rho_scale = wp.ones(size.sum_of_max_total_cts, dtype=wp.float32)
         self.s = wp.zeros(size.sum_of_max_total_cts, dtype=wp.float32)
         self.v = wp.zeros(size.sum_of_max_total_cts, dtype=wp.float32)
         self.x = wp.zeros(size.sum_of_max_total_cts, dtype=wp.float32)
         self.x_p = wp.zeros(size.sum_of_max_total_cts, dtype=wp.float32)
+        self.Dx_p = wp.zeros(size.sum_of_max_total_cts, dtype=wp.float32)
         self.y = wp.zeros(size.sum_of_max_total_cts, dtype=wp.float32)
         self.y_p = wp.zeros(size.sum_of_max_total_cts, dtype=wp.float32)
         self.z = wp.zeros(size.sum_of_max_total_cts, dtype=wp.float32)
@@ -652,6 +656,7 @@ class PADMMState:
         self.v.zero_()
         self.x.zero_()
         self.x_p.zero_()
+        self.Dx_p.zero_()
         self.y.zero_()
         self.y_p.zero_()
         self.z.zero_()
@@ -677,10 +682,6 @@ class PADMMResiduals:
             Shape of ``(sum_of_max_total_cts,)``.
         r_dual: The PADMM dual residual vector, computed as `r_dual := eta * (x - x_p) + rho * (y - y_p)`.
             Shape of ``(sum_of_max_total_cts,)``.
-        r_compl: The PADMM complementarity residual vector. Per-inequality entries are directional
-            box-complementarity products for bounded multipliers and inner products
-            `x_j.dot(z_j)` for limit and contact constraints.
-            Shape of ``(sum_of_max_inequalities,)``.
         r_dx: The PADMM primal iterate residual vector, computed as `r_dx := x - x_p`.
             Shape of ``(sum_of_max_total_cts,)``.
         r_dy: The PADMM slack iterate residual vector, computed as `r_dy := y - y_p`.
@@ -709,14 +710,6 @@ class PADMMResiduals:
         """
         The PADMM dual residual vector, computed as `r_dual := eta * (x - x_p) + rho * (y - y_p)`.
         Shape of ``(sum_of_max_total_cts,)``.
-        """
-
-        self.r_compl: wp.array[wp.float32] | None = None
-        """
-        The PADMM complementarity residual vector. Per-inequality entries are directional
-        box-complementarity products for bounded multipliers and inner products `x_j.dot(z_j)`
-        for limit and contact constraints.
-        Shape of ``(sum_of_max_inequalities,)``.
         """
 
         self.r_dx: wp.array[wp.float32] | None = None
@@ -755,7 +748,6 @@ class PADMMResiduals:
         # Allocate the main residuals arrays
         self.r_primal = wp.zeros(size.sum_of_max_total_cts, dtype=wp.float32)
         self.r_dual = wp.zeros(size.sum_of_max_total_cts, dtype=wp.float32)
-        self.r_compl = wp.zeros(size.sum_of_max_inequalities, dtype=wp.float32)
 
         # Optionally allocate iterate residuals used when acceleration is enabled
         if use_acceleration:
@@ -769,7 +761,6 @@ class PADMMResiduals:
         """
         self.r_primal.zero_()
         self.r_dual.zero_()
-        self.r_compl.zero_()
         if use_acceleration:
             self.r_dx.zero_()
             self.r_dy.zero_()
@@ -825,8 +816,6 @@ class PADMMInfo:
         r_primal: History of the total primal residual.
             Shape of ``(num_worlds * max_iters,)``.
         r_dual: History of the total dual residual.
-            Shape of ``(num_worlds * max_iters,)``.
-        r_compl: History of the complementarity residual.
             Shape of ``(num_worlds * max_iters,)``.
         r_comb: History of the total combined primal-dual residual.
             Shape of ``(num_worlds * max_iters,)``.
@@ -982,12 +971,6 @@ class PADMMInfo:
         Shape of ``(num_worlds * max_iters,)``.
         """
 
-        self.r_compl: wp.array[wp.float32] | None = None
-        """
-        History of the PADMM complementarity residuals.
-        Shape of ``(num_worlds * max_iters,)``.
-        """
-
         self.r_pd: wp.array[wp.float32] | None = None
         """
         History of PADMM primal-dual residual ratio.
@@ -1084,7 +1067,6 @@ class PADMMInfo:
         self.f_ncp = wp.zeros(maxsize, dtype=wp.float32)
         self.r_primal = wp.zeros(maxsize, dtype=wp.float32)
         self.r_dual = wp.zeros(maxsize, dtype=wp.float32)
-        self.r_compl = wp.zeros(maxsize, dtype=wp.float32)
         self.r_pd = wp.zeros(maxsize, dtype=wp.float32)
         self.r_dp = wp.zeros(maxsize, dtype=wp.float32)
         self.r_ncp_primal = wp.zeros(maxsize, dtype=wp.float32)
@@ -1117,7 +1099,6 @@ class PADMMInfo:
         self.r_dz.zero_()
         self.r_primal.zero_()
         self.r_dual.zero_()
-        self.r_compl.zero_()
         self.r_pd.zero_()
         self.r_dp.zero_()
         self.r_ncp_primal.zero_()
@@ -1269,7 +1250,6 @@ def convert_config_to_struct(config: PADMMSolverConfig) -> PADMMConfigStruct:
     config_struct = PADMMConfigStruct()
     config_struct.primal_tolerance = config.primal_tolerance
     config_struct.dual_tolerance = config.dual_tolerance
-    config_struct.compl_tolerance = config.compl_tolerance
     config_struct.restart_tolerance = config.restart_tolerance
     config_struct.eta = config.eta
     config_struct.rho_0 = config.rho_0
@@ -1283,4 +1263,5 @@ def convert_config_to_struct(config: PADMMSolverConfig) -> PADMMConfigStruct:
     config_struct.linear_solver_tolerance = config.linear_solver_tolerance
     config_struct.linear_solver_tolerance_ratio = config.linear_solver_tolerance_ratio
     config_struct.warmstart_scale = config.warmstart_scale
+    config_struct.joint_rho_scale = 0.0 if config.unpenalized_bilateral_rows else 1.0
     return config_struct

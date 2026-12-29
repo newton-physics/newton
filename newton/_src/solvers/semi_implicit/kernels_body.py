@@ -5,13 +5,14 @@ from __future__ import annotations
 
 import warp as wp
 
-from ...math import quat_decompose
+from ...core.reset import reset_world_selected
 from ...sim import (
     Control,
     JointType,
     Model,
     State,
 )
+from ...sim.articulation import eval_angular_coordinates, reconstruct_angular_q_qd
 from ...sim.joint_mimic import eval_joint_mimic_coordinate, eval_joint_mimic_velocity
 
 
@@ -28,6 +29,8 @@ def joint_force(
     limit_ke: float,
     limit_kd: float,
     damping: float,
+    stiffness: float = 0.0,
+    rest_q: float = 0.0,
 ) -> float:
     """Joint force evaluation for a single degree of freedom."""
 
@@ -47,7 +50,10 @@ def joint_force(
         damping_f = -limit_kd * qd
         target_f = 0.0
 
-    passive_f = -damping * qd
+    # Scalar angular springs use the continuous hinge coordinate carried in
+    # State.joint_q, so no principal-angle wrap is applied here. The rest offset
+    # is kept unwrapped so scalar spring preload is preserved.
+    passive_f = stiffness * (rest_q - q) - damping * qd
 
     return limit_f + damping_f + target_f + passive_f
 
@@ -161,12 +167,113 @@ def eval_joint_mimic_forces(
             wp.atomic_add(body_f, reference_child, reference_child_gradient * (-multiplier * force))
 
 
+@wp.func
+def unwrap_revolute_angle(angle: float, reference: float) -> float:
+    """Select the equivalent angle nearest the state's continuous coordinate."""
+    period = 2.0 * wp.PI
+    return angle + period * wp.floor((reference - angle + wp.PI) / period)
+
+
+@wp.kernel
+def update_revolute_coordinates(
+    body_q: wp.array[wp.transform],
+    body_qd: wp.array[wp.spatial_vector],
+    joint_type: wp.array[int],
+    joint_dof_dim: wp.array2d[int],
+    joint_parent: wp.array[int],
+    joint_child: wp.array[int],
+    joint_X_p: wp.array[wp.transform],
+    joint_X_c: wp.array[wp.transform],
+    joint_axis: wp.array[wp.vec3],
+    joint_q_start: wp.array[int],
+    joint_qd_start: wp.array[int],
+    reference_q: wp.array[float],
+    joint_q: wp.array[float],
+    joint_qd: wp.array[float],
+):
+    """Update continuous angles and axis-projected velocities, matching eval_ik.
+
+    As in joint force evaluation, the velocity is projected on the parent axis.
+    With finite attachment penalties, swing can make it differ from the twist
+    angle derivative; it coincides with that derivative for an aligned hinge.
+    """
+    joint = wp.tid()
+    joint_type_value = joint_type[joint]
+    qd_offset = 0
+    if joint_type_value == JointType.D6:
+        if joint_dof_dim[joint, 1] != 1:
+            return
+        qd_offset = joint_dof_dim[joint, 0]
+    elif joint_type_value != JointType.REVOLUTE:
+        return
+    parent = joint_parent[joint]
+    child = joint_child[joint]
+    X_wp = joint_X_p[joint]
+    w_parent = wp.vec3(0.0)
+    if parent >= 0:
+        X_wp = body_q[parent] * X_wp
+        w_parent = wp.spatial_bottom(body_qd[parent])
+    X_wc = body_q[child] * joint_X_c[joint]
+    rotation = wp.quat_inverse(wp.transform_get_rotation(X_wp)) * wp.transform_get_rotation(X_wc)
+    q_index = joint_q_start[joint] + qd_offset
+    qd_index = joint_qd_start[joint] + qd_offset
+    w_err = wp.spatial_bottom(body_qd[child]) - w_parent
+    angle, velocity = reconstruct_angular_q_qd(rotation, w_err, X_wp, joint_axis[qd_index])
+    joint_q[q_index] = unwrap_revolute_angle(angle, reference_q[q_index])
+    joint_qd[qd_index] = velocity
+
+
+@wp.kernel
+def reset_hinge_coordinates(
+    body_q: wp.array[wp.transform],
+    joint_type: wp.array[int],
+    joint_dof_dim: wp.array2d[int],
+    joint_parent: wp.array[int],
+    joint_child: wp.array[int],
+    joint_X_p: wp.array[wp.transform],
+    joint_X_c: wp.array[wp.transform],
+    joint_axis: wp.array[wp.vec3],
+    joint_world: wp.array[int],
+    world_count: int,
+    joint_q_start: wp.array[int],
+    joint_qd_start: wp.array[int],
+    rest_q: wp.array[float],
+    world_mask: wp.array[wp.bool],
+    joint_q: wp.array[float],
+):
+    """Re-anchor hinge winding from body poses for the selected worlds."""
+    joint = wp.tid()
+    world = joint_world[joint]
+    if not reset_world_selected(world, world_mask, world_count):
+        return
+    joint_type_value = joint_type[joint]
+    qd_offset = 0
+    if joint_type_value == JointType.D6:
+        if joint_dof_dim[joint, 1] != 1:
+            return
+        qd_offset = joint_dof_dim[joint, 0]
+    elif joint_type_value != JointType.REVOLUTE:
+        return
+    parent = joint_parent[joint]
+    X_wp = joint_X_p[joint]
+    if parent >= 0:
+        X_wp = body_q[parent] * X_wp
+    X_wc = body_q[joint_child[joint]] * joint_X_c[joint]
+    rotation = wp.quat_inverse(wp.transform_get_rotation(X_wp)) * wp.transform_get_rotation(X_wc)
+    q_index = joint_q_start[joint] + qd_offset
+    axis = joint_axis[joint_qd_start[joint] + qd_offset]
+    angle = wp.quat_twist_angle_signed(axis, rotation)
+    joint_q[q_index] = unwrap_revolute_angle(angle, rest_q[q_index])
+
+
 @wp.kernel
 def eval_body_joints(
     body_q: wp.array[wp.transform],
     body_qd: wp.array[wp.spatial_vector],
     body_com: wp.array[wp.vec3],
+    joint_q: wp.array[float],
     joint_qd_start: wp.array[int],
+    joint_q_start: wp.array[int],
     joint_target_q_start: wp.array[int],
     joint_type: wp.array[int],
     joint_enabled: wp.array[bool],
@@ -186,6 +293,8 @@ def eval_body_joints(
     joint_limit_ke: wp.array[float],
     joint_limit_kd: wp.array[float],
     joint_damping: wp.array[float],
+    joint_stiffness: wp.array[float],
+    joint_rest_q: wp.array[float],
     joint_mimic_joint: wp.array[int],
     joint_mimic_coeffs: wp.array[wp.vec2],
     joint_attach_ke: float,
@@ -203,6 +312,7 @@ def eval_body_joints(
     if not joint_enabled[tid]:
         return
 
+    q_start = joint_q_start[tid]
     qd_start = joint_qd_start[tid]
     target_q_start = joint_target_q_start[tid]
     if type == JointType.FREE or type == JointType.DISTANCE:
@@ -299,6 +409,8 @@ def eval_body_joints(
                 joint_limit_ke[qd_start],
                 joint_limit_kd[qd_start],
                 joint_damping[qd_start],
+                joint_stiffness[qd_start],
+                joint_rest_q[q_start],
             )
         )
 
@@ -317,7 +429,7 @@ def eval_body_joints(
         axis_p = wp.transform_vector(X_wp, axis)
         axis_c = wp.transform_vector(X_wc, axis)
 
-        q = wp.quat_twist_angle_signed(axis, r_err)
+        q = unwrap_revolute_angle(wp.quat_twist_angle_signed(axis, r_err), joint_q[joint_q_start[tid]])
         qd = wp.dot(w_err, axis_p)
 
         t_total = axis_p * (
@@ -334,6 +446,8 @@ def eval_body_joints(
                 joint_limit_ke[qd_start],
                 joint_limit_kd[qd_start],
                 joint_damping[qd_start],
+                joint_stiffness[qd_start],
+                joint_rest_q[q_start],
             )
         )
 
@@ -379,6 +493,8 @@ def eval_body_joints(
                     joint_limit_ke[qd_start + 0],
                     joint_limit_kd[qd_start + 0],
                     joint_damping[qd_start + 0],
+                    joint_stiffness[qd_start + 0],
+                    joint_rest_q[q_start],
                 )
             )
 
@@ -404,6 +520,8 @@ def eval_body_joints(
                     joint_limit_ke[qd_start + 1],
                     joint_limit_kd[qd_start + 1],
                     joint_damping[qd_start + 1],
+                    joint_stiffness[qd_start + 1],
+                    joint_rest_q[q_start + 1],
                 )
             )
 
@@ -429,6 +547,8 @@ def eval_body_joints(
                     joint_limit_ke[qd_start + 2],
                     joint_limit_kd[qd_start + 2],
                     joint_damping[qd_start + 2],
+                    joint_stiffness[qd_start + 2],
+                    joint_rest_q[q_start + 2],
                 )
             )
 
@@ -443,13 +563,8 @@ def eval_body_joints(
                 wp.transform_vector(X_wp, ang_err) * joint_attach_ke + w_err * joint_attach_kd * angular_damping_scale
             )
 
-        i_0 = lin_axis_count + qd_start + 0
-        i_1 = lin_axis_count + qd_start + 1
-        i_2 = lin_axis_count + qd_start + 2
-        i_0_q = lin_axis_count + target_q_start + 0
-        i_1_q = lin_axis_count + target_q_start + 1
-        i_2_q = lin_axis_count + target_q_start + 2
-        qdi_start = qd_start + lin_axis_count
+        i_0 = lin_axis_count + qd_start
+        i_0_q = lin_axis_count + target_q_start
 
         if ang_axis_count == 1:
             axis = joint_axis[i_0]
@@ -457,11 +572,13 @@ def eval_body_joints(
             axis_p = wp.transform_vector(X_wp, axis)
             axis_c = wp.transform_vector(X_wc, axis)
 
-            q = wp.quat_twist_angle_signed(axis, r_err)
+            q = unwrap_revolute_angle(
+                wp.quat_twist_angle_signed(axis, r_err), joint_q[joint_q_start[tid] + lin_axis_count]
+            )
             qd = wp.dot(w_err, axis_p)
 
             t_total = axis_p * (
-                -joint_f[qdi_start]
+                -joint_f[i_0]
                 - joint_force(
                     q,
                     qd,
@@ -474,6 +591,8 @@ def eval_body_joints(
                     joint_limit_ke[i_0],
                     joint_limit_kd[i_0],
                     joint_damping[i_0],
+                    joint_stiffness[i_0],
+                    joint_rest_q[q_start + lin_axis_count],
                 )
             )
 
@@ -482,150 +601,34 @@ def eval_body_joints(
 
             t_total += swing_err * joint_attach_ke + (w_err - qd * axis_p) * joint_attach_kd * angular_damping_scale
 
-        if ang_axis_count == 2:
-            q_pc = wp.quat_inverse(q_p) * q_c
-
-            # decompose to a compound rotation each axis
-            angles = quat_decompose(q_pc)
-
-            orig_axis_0 = joint_axis[i_0]
-            orig_axis_1 = joint_axis[i_1]
-            orig_axis_2 = wp.cross(orig_axis_0, orig_axis_1)
-
-            # reconstruct rotation axes
-            axis_0 = orig_axis_0
-            q_0 = wp.quat_from_axis_angle(axis_0, angles[0])
-
-            axis_1 = wp.quat_rotate(q_0, orig_axis_1)
-            q_1 = wp.quat_from_axis_angle(axis_1, angles[1])
-
-            axis_2 = wp.quat_rotate(q_1 * q_0, orig_axis_2)
-
-            axis_0 = wp.transform_vector(X_wp, axis_0)
-            axis_1 = wp.transform_vector(X_wp, axis_1)
-            axis_2 = wp.transform_vector(X_wp, axis_2)
-
-            # joint dynamics
-
-            t_total += axis_0 * (
-                -joint_f[qdi_start]
-                - joint_force(
-                    angles[0],
-                    wp.dot(axis_0, w_err),
-                    joint_target_q[i_0_q],
-                    joint_target_qd[i_0],
-                    joint_target_ke[i_0],
-                    joint_target_kd[i_0],
-                    joint_limit_lower[i_0],
-                    joint_limit_upper[i_0],
-                    joint_limit_ke[i_0],
-                    joint_limit_kd[i_0],
-                    joint_damping[i_0],
-                )
-            )
-            t_total += axis_1 * (
-                -joint_f[qdi_start + 1]
-                - joint_force(
-                    angles[1],
-                    wp.dot(axis_1, w_err),
-                    joint_target_q[i_1_q],
-                    joint_target_qd[i_1],
-                    joint_target_ke[i_1],
-                    joint_target_kd[i_1],
-                    joint_limit_lower[i_1],
-                    joint_limit_upper[i_1],
-                    joint_limit_ke[i_1],
-                    joint_limit_kd[i_1],
-                    joint_damping[i_1],
-                )
-            )
-
-            # last axis (fixed)
-            t_total += axis_2 * -joint_force(
-                angles[2],
-                wp.dot(axis_2, w_err),
-                0.0,
-                0.0,
-                joint_attach_ke,
-                joint_attach_kd * angular_damping_scale,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-            )
-
-        if ang_axis_count == 3:
-            q_pc = wp.quat_inverse(q_p) * q_c
-
-            # decompose to a compound rotation each axis
-            angles = quat_decompose(q_pc)
-
-            orig_axis_0 = joint_axis[i_0]
-            orig_axis_1 = joint_axis[i_1]
-            orig_axis_2 = joint_axis[i_2]
-
-            # reconstruct rotation axes
-            axis_0 = orig_axis_0
-            q_0 = wp.quat_from_axis_angle(axis_0, angles[0])
-
-            axis_1 = wp.quat_rotate(q_0, orig_axis_1)
-            q_1 = wp.quat_from_axis_angle(axis_1, angles[1])
-
-            axis_2 = wp.quat_rotate(q_1 * q_0, orig_axis_2)
-
-            axis_0 = wp.transform_vector(X_wp, axis_0)
-            axis_1 = wp.transform_vector(X_wp, axis_1)
-            axis_2 = wp.transform_vector(X_wp, axis_2)
-
-            t_total += axis_0 * (
-                -joint_f[qdi_start]
-                - joint_force(
-                    angles[0],
-                    wp.dot(axis_0, w_err),
-                    joint_target_q[i_0_q],
-                    joint_target_qd[i_0],
-                    joint_target_ke[i_0],
-                    joint_target_kd[i_0],
-                    joint_limit_lower[i_0],
-                    joint_limit_upper[i_0],
-                    joint_limit_ke[i_0],
-                    joint_limit_kd[i_0],
-                    joint_damping[i_0],
-                )
-            )
-            t_total += axis_1 * (
-                -joint_f[qdi_start + 1]
-                - joint_force(
-                    angles[1],
-                    wp.dot(axis_1, w_err),
-                    joint_target_q[i_1_q],
-                    joint_target_qd[i_1],
-                    joint_target_ke[i_1],
-                    joint_target_kd[i_1],
-                    joint_limit_lower[i_1],
-                    joint_limit_upper[i_1],
-                    joint_limit_ke[i_1],
-                    joint_limit_kd[i_1],
-                    joint_damping[i_1],
-                )
-            )
-            t_total += axis_2 * (
-                -joint_f[qdi_start + 2]
-                - joint_force(
-                    angles[2],
-                    wp.dot(axis_2, w_err),
-                    joint_target_q[i_2_q],
-                    joint_target_qd[i_2],
-                    joint_target_ke[i_2],
-                    joint_target_kd[i_2],
-                    joint_limit_lower[i_2],
-                    joint_limit_upper[i_2],
-                    joint_limit_ke[i_2],
-                    joint_limit_kd[i_2],
-                    joint_damping[i_2],
-                )
-            )
+        if ang_axis_count >= 2:
+            angles, covectors = eval_angular_coordinates(joint_axis, i_0, ang_axis_count, q_p, q_c)
+            for k in range(3):
+                b = covectors[k]
+                qd_k = wp.dot(b, w_err)
+                if k < ang_axis_count:
+                    i = i_0 + k
+                    t_total += b * (
+                        -joint_f[i]
+                        - joint_force(
+                            angles[k],
+                            qd_k,
+                            joint_target_q[i_0_q + k],
+                            joint_target_qd[i],
+                            joint_target_ke[i],
+                            joint_target_kd[i],
+                            joint_limit_lower[i],
+                            joint_limit_upper[i],
+                            joint_limit_ke[i],
+                            joint_limit_kd[i],
+                            joint_damping[i],
+                            joint_stiffness[i],
+                            joint_rest_q[q_start + lin_axis_count + k],
+                        )
+                    )
+                else:
+                    # lock the rotation about the remaining axis
+                    t_total += b * (angles[k] * joint_attach_ke + qd_k * joint_attach_kd * angular_damping_scale)
 
     eval_joint_mimic_forces(
         tid,
@@ -673,7 +676,9 @@ def eval_body_joint_forces(
                 state.body_q,
                 state.body_qd,
                 model.body_com,
+                state.joint_q,
                 model.joint_qd_start,
+                model.joint_q_start,
                 model.joint_target_q_start,
                 model.joint_type,
                 model.joint_enabled,
@@ -693,6 +698,8 @@ def eval_body_joint_forces(
                 model.joint_limit_ke,
                 model.joint_limit_kd,
                 model.joint_damping,
+                model.joint_stiffness,
+                model.joint_rest_q,
                 model.joint_mimic_joint,
                 model.joint_mimic_coeffs,
                 joint_attach_ke,

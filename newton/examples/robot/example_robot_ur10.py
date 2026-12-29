@@ -1,17 +1,24 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-###########################################################################
-# Example Robot UR10
-#
-# Shows how to set up a simulation of a UR10 robot arm
-# from a USD file using newton.ModelBuilder.add_usd() and
-# applies a sinusoidal trajectory to the joint targets.
-#
-# Command: python -m newton.examples robot_ur10 --world-count 16
-#          python -m newton.examples robot_ur10 --solver kamino
-#
-###########################################################################
+"""Example Robot UR10
+
+Shows how to set up a simulation of a UR10 robot arm
+from a USD file using newton.ModelBuilder.add_usd() and
+applies a sinusoidal trajectory to the joint targets.
+
+Success criteria:
+- UR10 robotic arms appear standing on cylinders.
+- They are all moving, performing different motions.
+
+Runs:
+- `python -m newton.examples robot_ur10 --world-count 32`
+  - 32 UR10 robotic arms appear.
+- `python -m newton.examples robot_ur10 --world-count 16`
+  - 16 UR10 robotic arms appear.
+- `python -m newton.examples robot_ur10 --solver kamino`
+- `python -m newton.examples robot_ur10 --solver style3d`
+"""
 
 import numpy as np
 import warp as wp
@@ -50,7 +57,6 @@ def update_joint_target_trajectory_kernel(
 
 class Example:
     def __init__(self, viewer, args):
-        newton.use_coord_layout_targets = True
         self.fps = 50
         self.frame_dt = 1.0 / self.fps
 
@@ -92,14 +98,13 @@ class Example:
             ur10.joint_target_mode[i] = int(JointTargetMode.POSITION)
 
         builder = newton.ModelBuilder()
+        builder.add_ground_plane()
         builder.replicate(ur10, self.world_count, spacing=(2, 2, 0))
 
         # set random joint configurations
         rng = np.random.default_rng(42)
         joint_q = rng.uniform(-wp.pi, wp.pi, builder.joint_dof_count)
         builder.joint_q = joint_q.tolist()
-
-        builder.add_ground_plane()
 
         self.model = builder.finalize()
 
@@ -153,11 +158,20 @@ class Example:
 
         if self.solver_type == "kamino":
             solver_config = newton.solvers.SolverKamino.Config.from_model(
-                self.model, dynamics_solver="dvi", sparse_dynamics=True, sparse_jacobian=True
+                self.model, dynamics_solver="scc", sparse_dynamics=True, sparse_jacobian=True
             )
-            solver_config.dvi.max_alternating_iterations = 8
-            solver_config.dvi.bilateral_solve_interval = 8
+            solver_config.scc.max_alternating_iterations = 8
+            solver_config.scc.bilateral_solve_interval = 8
             self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
+        elif self.solver_type == "style3d":
+            self.solver = newton.solvers.SolverStyle3D(
+                self.model,
+                dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
+                config=newton.solvers.SolverStyle3D.Config(
+                    affine_rigidity_ratio=1e3,
+                    joint_stiffness_ratio=1e3,
+                ),
+            )
         else:
             self.solver = newton.solvers.SolverMuJoCo(self.model, disable_contacts=True)
 
@@ -207,6 +221,8 @@ class Example:
 
     def test_final(self):
         """Verify the robot joint state remains finite while tracking targets."""
+        if self.solver_type == "style3d":
+            newton.eval_ik(self.model, self.state_0, self.state_0.joint_q, self.state_0.joint_qd)
         joint_q = self.state_0.joint_q.numpy()
         if not np.isfinite(joint_q).all():
             raise ValueError("UR10 joint positions contain non-finite values")
@@ -215,7 +231,7 @@ class Example:
     def create_parser():
         parser = newton.examples.create_parser()
         newton.examples.add_world_count_arg(parser)
-        parser.add_argument("--solver", choices=["mujoco", "kamino"], default="mujoco")
+        parser.add_argument("--solver", choices=["mujoco", "kamino", "style3d"], default="mujoco")
         parser.set_defaults(world_count=None)
         return parser
 

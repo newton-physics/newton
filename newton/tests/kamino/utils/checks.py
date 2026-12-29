@@ -5,6 +5,7 @@
 KAMINO: UNIT TESTS: COMPARISON UTILITIES
 """
 
+import logging
 import unittest
 from typing import Any
 
@@ -17,7 +18,8 @@ from newton._src.solvers.kamino._src.core.control import ControlKamino
 from newton._src.solvers.kamino._src.core.joints import JointActuationType
 from newton._src.solvers.kamino._src.core.model import ModelKamino
 from newton._src.solvers.kamino._src.core.state import StateKamino
-from newton._src.solvers.kamino._src.utils import logger as msg
+
+logger = logging.getLogger(__name__)
 
 ###
 # Module interface
@@ -60,7 +62,9 @@ def assert_array_attributes_equal(
         has_attr0 = hasattr(obj0, attr)
         has_attr1 = hasattr(obj1, attr)
         if not has_attr0 and not has_attr1:
-            msg.debug(f"Skipping attribute '{attr}' comparison for {obj_name} because it is missing in both objects.")
+            logger.debug(
+                "Skipping attribute '%s' comparison for %s because it is missing in both objects.", attr, obj_name
+            )
             continue
         elif not has_attr0 or not has_attr1:
             test.fail(
@@ -74,9 +78,17 @@ def assert_array_attributes_equal(
         attr0_is_array = hasattr(attr0, "shape")
         attr1_is_array = hasattr(attr1, "shape")
         if not attr0_is_array and not attr1_is_array:
-            msg.debug(
-                f"\nSkipping attribute '{obj_name}.{attr}' comparison: both of the objects are not array-like: "
-                f"\n0: {obj_name}.{attr}: {type(attr0)}\n1: {obj_name}.{attr}: {type(attr1)}"
+            logger.debug(
+                "\nSkipping attribute '%s.%s' comparison: both of the objects are not array-like: "
+                "\n0: %s.%s: %s\n1: %s.%s: %s",
+                obj_name,
+                attr,
+                obj_name,
+                attr,
+                type(attr0),
+                obj_name,
+                attr,
+                type(attr1),
             )
             continue
         elif not attr0_is_array or not attr1_is_array:
@@ -105,7 +117,7 @@ def assert_array_attributes_equal(
         # CI turns into a test error via --strict-warnings.
         with np.errstate(invalid="ignore"):
             diff = actual - desired
-        msg.debug("Comparing %s:\nactual:\n%s\ndesired:\n%s\ndiff:\n%s", f"{obj_name}.{attr}", actual, desired, diff)
+        logger.debug("Comparing %s:\nactual:\n%s\ndesired:\n%s\ndiff:\n%s", f"{obj_name}.{attr}", actual, desired, diff)
         np.testing.assert_allclose(
             actual=actual,
             desired=desired,
@@ -150,8 +162,8 @@ def _expected_wid(model_newton: Model, newton_attr: str) -> np.ndarray:
     raw = getattr(model_newton, newton_attr).numpy()
     if model_newton.world_count != 1 or not np.any(raw < 0):
         return raw
-    has_dedicated_global_gravity = model_newton.gravity.shape[0] > model_newton.world_count
-    if newton_attr == "body_world" and has_dedicated_global_gravity:
+    # Body -1 is preserved when world 0 owns bodies; otherwise world 0 simulates the global world.
+    if newton_attr == "body_world" and np.any(raw == 0):
         return raw
     expected = raw.copy()
     expected[expected < 0] = 0
@@ -194,10 +206,10 @@ def _assert_model_bodies_conversion_consistency(
         )
 
     # Inverse transformation: mass, inertia, and their inverses are near-identical
-    # copies, except for bodies flagged KINEMATIC or PROXY.
+    # copies, except for bodies flagged KINEMATIC.
     if "m_i" not in excluded or "inv_m_i" not in excluded or "i_I_i" not in excluded or "inv_i_I_i" not in excluded:
         body_flags = model_newton.body_flags.numpy()
-        is_kinematic = body_flags != BodyFlags.DYNAMIC
+        is_kinematic = (body_flags & int(BodyFlags.KINEMATIC)) != 0
         if "m_i" not in excluded:
             m_i_expected = model_newton.body_mass.numpy()
             m_i_expected[is_kinematic] = 0.0
@@ -395,8 +407,7 @@ def _assert_model_geoms_conversion_consistency(
     atol = atol or {}
     geoms = model_kamino.geoms
 
-    # Pure aliases: label/type/flags/pointer/scale/collision-group/gap/margin
-    # and the collidable-pair list are pure aliases.
+    # Pure aliases: label/type/flags/pointer/scale/collision-group are pure aliases.
     aliases = [
         ("label", "shape_label"),
         ("type", "shape_type"),
@@ -404,9 +415,6 @@ def _assert_model_geoms_conversion_consistency(
         ("ptr", "shape_source_ptr"),
         ("params", "shape_scale"),
         ("group", "shape_collision_group"),
-        ("gap", "shape_gap"),
-        ("margin", "shape_margin"),
-        ("collidable_pairs", "shape_contact_pairs"),
         ("bid", "shape_body"),
     ]
     for kamino_attr, newton_attr in aliases:
@@ -452,42 +460,6 @@ def _assert_model_geoms_conversion_consistency(
             err_msg="GeometriesModel.offset rotation does not match Model.shape_transform.",
         )
 
-    # Inverse transform: `material` indexes into `ModelKamino.materials`,
-    # deduplicated by (static friction, restitution); every collidable shape's
-    # material properties must match the Newton shape properties it was
-    # registered from.
-    if "material" not in excluded:
-        geom_material = geoms.material.numpy()
-        has_material = geom_material >= 0
-        material_idx = geom_material[has_material]
-        shape_mu = model_newton.shape_material_mu.numpy()[has_material]
-        shape_restitution = model_newton.shape_material_restitution.numpy()[has_material]
-
-        static_friction = model_kamino.materials.static_friction.numpy()
-        dynamic_friction = model_kamino.materials.dynamic_friction.numpy()
-        restitution = model_kamino.materials.restitution.numpy()
-        np.testing.assert_allclose(
-            static_friction[material_idx],
-            shape_mu,
-            rtol=rtol.get("material", 1e-6),
-            atol=atol.get("material", 1e-6),
-            err_msg="MaterialsModel.static_friction does not match Model.shape_material_mu.",
-        )
-        np.testing.assert_allclose(
-            dynamic_friction[material_idx],
-            shape_mu,
-            rtol=rtol.get("material", 1e-6),
-            atol=atol.get("material", 1e-6),
-            err_msg="MaterialsModel.dynamic_friction does not match Model.shape_material_mu.",
-        )
-        np.testing.assert_allclose(
-            restitution[material_idx],
-            shape_restitution,
-            rtol=rtol.get("material", 1e-6),
-            atol=atol.get("material", 1e-6),
-            err_msg="MaterialsModel.restitution does not match Model.shape_material_restitution.",
-        )
-
 
 def assert_model_conversion_consistency(
     test: unittest.TestCase,
@@ -512,7 +484,7 @@ def assert_model_conversion_consistency(
         model_newton: The source `newton.Model` the conversion was built from.
         model_kamino: The `ModelKamino` produced by `ModelKamino.from_newton(model_newton)`.
         excluded: Kamino-side field names to skip (e.g. ``"q_i_0"``, ``"X_Bj"``,
-            ``"material"``). A name is matched against whichever body/joint/geom
+            ``"offset"``). A name is matched against whichever body/joint/geom
             field of that name exists, so e.g. ``"wid"`` skips it in all three.
         rtol: Per-field relative tolerance overrides for the invertible-transform
             checks (e.g. ``{"q_i_0": 1e-4}``), keyed the same way as `excluded`.

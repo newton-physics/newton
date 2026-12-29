@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import array
 import itertools
 import os
 import unittest
@@ -17,7 +18,7 @@ from newton._src.sim.graph_coloring import (
     convert_to_color_groups,
     validate_graph_coloring,
 )
-from newton.tests.unittest_utils import USD_AVAILABLE, add_function_test, assert_np_equal, get_test_devices
+from newton.tests.unittest_utils import add_function_test, assert_np_equal, get_test_devices, requires
 
 
 def create_lattice_grid(N):
@@ -118,7 +119,7 @@ def test_color_graph_returns_valid_color_groups(test, device):
             test.assertNotEqual(node_colors[edge[0]], node_colors[edge[1]])
 
 
-@unittest.skipUnless(USD_AVAILABLE, "Requires usd-core")
+@requires("pxr.Usd")
 def test_coloring_trimesh(test, device):
     from pxr import Usd, UsdGeom
 
@@ -173,7 +174,9 @@ def test_coloring_trimesh(test, device):
         )
 
         # coloring with bending
-        edge_indices_cpu_with_bending = construct_trimesh_graph_edges(model.edge_indices, True)
+        edge_indices_cpu_with_bending = construct_trimesh_graph_edges(
+            model.tri_indices, bending_edge_indices=model.edge_indices.numpy()
+        )
         num_colors_greedy = wp.utils.graph_coloring_assign(
             edge_indices_cpu_with_bending,
             particle_colors,
@@ -232,7 +235,7 @@ def test_coloring_trimesh(test, device):
         builder.color(include_bending=True)
 
 
-@unittest.skipUnless(USD_AVAILABLE, "Requires usd-core")
+@requires("pxr.Usd")
 def test_combine_coloring(test, device):
     from pxr import Usd, UsdGeom
 
@@ -350,7 +353,6 @@ def test_coloring_rigid_body_cable_chain(test, device):
             stretch_stiffness=1.0e6,
             stretch_damping=1.0e-2,
             label="test_cable",
-            body_frame_origin="com",
         )
 
         # Apply coloring
@@ -423,7 +425,6 @@ def test_coloring_rigid_body_color_algorithms(test, device):
                 stretch_stiffness=1.0e6,
                 stretch_damping=1.0e-2,
                 label="test_cable",
-                body_frame_origin="com",
             )
 
         # Test MCS algorithm
@@ -479,11 +480,110 @@ def test_coloring_rigid_body_no_joints(test, device):
         test.assertEqual(model.body_color_groups[0].size, 5, "All 5 bodies should be in same color group")
 
 
+def count_unseparated_elements(builder, element_indices, vertices_per_element):
+    """Count elements with two or more vertices sharing a color group."""
+    element_colors = np.full(builder.particle_count, -1, dtype=np.int64)
+    for color, group in enumerate(builder.particle_color_groups):
+        element_colors[np.asarray(group)] = color
+
+    elements = np.array(element_indices).reshape(-1, vertices_per_element)
+    return sum(1 for element in elements if len({element_colors[int(v)] for v in element}) < vertices_per_element)
+
+
+def test_coloring_membrane_with_one_zero_lame_parameter(test, device):
+    """Color every membrane triangle SolverVBD evaluates, including those with one zero Lame parameter."""
+    # SolverVBD evaluates a triangle when either Lame parameter is non-zero -- tri_ke and tri_ka
+    # here, columns 0 and 1 of Model.tri_materials -- so both of these meshes are simulated. The
+    # USD cloth importer always sets tri_ka to 0, so the first case is what every cloth imported
+    # from USD gets.
+    for tri_ke, tri_ka in ((1.0e3, 0.0), (0.0, 1.0e3)):
+        builder = ModelBuilder()
+        builder.add_cloth_grid(
+            pos=wp.vec3(0.0, 0.0, 0.0),
+            rot=wp.quat_identity(),
+            vel=wp.vec3(0.0, 0.0, 0.0),
+            dim_x=20,
+            dim_y=20,
+            cell_x=0.05,
+            cell_y=0.05,
+            mass=0.1,
+            tri_ke=tri_ke,
+            tri_ka=tri_ka,
+            tri_kd=0.0,
+            edge_ke=0.0,
+            edge_kd=0.0,
+        )
+        builder.color()
+
+        unseparated = count_unseparated_elements(builder, builder.tri_indices, 3)
+        test.assertEqual(
+            unseparated,
+            0,
+            f"tri_ke={tri_ke}, tri_ka={tri_ka}: {unseparated} triangles have two vertices sharing a color group",
+        )
+
+
+def test_coloring_tets_with_one_zero_lame_parameter(test, device):
+    """Color every tetrahedron SolverVBD evaluates, including those with one zero Lame parameter."""
+    for k_mu, k_lambda in ((1.0e3, 0.0), (0.0, 1.0e3)):
+        builder = ModelBuilder()
+        builder.add_soft_grid(
+            pos=wp.vec3(0.0, 0.0, 0.0),
+            rot=wp.quat_identity(),
+            vel=wp.vec3(0.0, 0.0, 0.0),
+            dim_x=4,
+            dim_y=4,
+            dim_z=4,
+            cell_x=0.1,
+            cell_y=0.1,
+            cell_z=0.1,
+            density=100.0,
+            k_mu=k_mu,
+            k_lambda=k_lambda,
+            k_damp=0.0,
+        )
+        builder.color()
+
+        unseparated = count_unseparated_elements(builder, builder.tet_indices, 4)
+        test.assertEqual(
+            unseparated,
+            0,
+            f"k_mu={k_mu}, k_lambda={k_lambda}: {unseparated} tets have two vertices sharing a color group",
+        )
+
+
 devices = get_test_devices()
 
 
 class TestColoring(unittest.TestCase):
-    pass
+    def test_set_coloring_copies_non_numpy_groups(self):
+        """Keep particle indices independent of later edits to a caller's buffer."""
+        builder = ModelBuilder()
+        builder.add_particles([(0.0, 0.0, 0.0)] * 2, [(0.0, 0.0, 0.0)] * 2, [1.0] * 2)
+        group = array.array("i", [0])
+        builder.set_coloring([group])
+        group[0] = 1
+
+        model = builder.finalize(device="cpu")
+        np.testing.assert_array_equal(model.particle_colors.numpy(), [0, -1])
+        np.testing.assert_array_equal(model.particle_color_groups[0].numpy(), [0])
+
+    def test_finalize_partial_particle_colors(self):
+        """Mark particles outside all color groups as unassigned."""
+        builder = ModelBuilder()
+        builder.add_particles([(0.0, 0.0, 0.0)] * 4, [(0.0, 0.0, 0.0)] * 4, [1.0] * 4)
+        for groups, expected in (
+            ([], [-1, -1, -1, -1]),
+            ([[]], [-1, -1, -1, -1]),
+            ([[3], [0, 2]], [1, -1, 1, 0]),
+            ([[3], [], [0, 2]], [2, -1, 2, 0]),
+        ):
+            with self.subTest(groups=groups):
+                builder.set_coloring(groups)
+                model = builder.finalize(device="cpu")
+                for actual, original in zip(model.particle_color_groups, groups, strict=True):
+                    np.testing.assert_array_equal(actual.numpy(), original)
+                np.testing.assert_array_equal(model.particle_colors.numpy(), expected)
 
 
 add_function_test(TestColoring, "test_coloring_trimesh", test_coloring_trimesh, devices=devices, check_output=False)
@@ -507,6 +607,20 @@ add_function_test(
 )
 add_function_test(
     TestColoring, "test_coloring_rigid_body_no_joints", test_coloring_rigid_body_no_joints, devices=devices
+)
+
+# Element activity coloring tests. ModelBuilder.color() runs entirely on the CPU.
+add_function_test(
+    TestColoring,
+    "test_coloring_membrane_with_one_zero_lame_parameter",
+    test_coloring_membrane_with_one_zero_lame_parameter,
+    devices=["cpu"],
+)
+add_function_test(
+    TestColoring,
+    "test_coloring_tets_with_one_zero_lame_parameter",
+    test_coloring_tets_with_one_zero_lame_parameter,
+    devices=["cpu"],
 )
 
 if __name__ == "__main__":

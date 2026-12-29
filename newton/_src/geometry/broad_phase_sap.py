@@ -29,8 +29,11 @@ from .broad_phase_common import (
     test_world_and_group_pair,
     write_pair,
 )
+from .utils import WARP_DETERMINISM_OFF
 
-wp.set_module_options({"enable_backward": False})
+# Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
+# option, which rejects some of them.
+wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
 
 
 SAPSortMode = Literal["segmented", "tile", "auto"]
@@ -126,7 +129,7 @@ def _create_tile_sort_kernel(tile_size: int):
         A Warp kernel that performs segmented tile-based sorting
     """
 
-    @wp.kernel(enable_backward=False)
+    @wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
     def tile_sort_kernel(
         sap_projection_lower: wp.array[float],
         sap_sort_index: wp.array[int],
@@ -320,6 +323,47 @@ def _process_single_sap_pair(
 
 
 @wp.func
+def _process_sweep_pair(
+    pair: wp.vec2i,
+    shape_bounding_box_lower: wp.array[wp.vec3],
+    shape_bounding_box_upper: wp.array[wp.vec3],
+    shape_gap: wp.array[float],
+    shape_displacement: wp.array[wp.vec3],
+    candidate_pair: wp.array[wp.vec2i],
+    candidate_pair_count: wp.array[int],
+    max_candidate_pair: int,
+    filter_pairs: wp.array[wp.vec2i],
+    num_filter_pairs: int,
+    shape_body: wp.array[int],
+    body_flags: wp.array[int],
+    include_static_kinematic_pairs: bool,
+):
+    """Like :func:`_process_single_sap_pair`, but test the bounds first.
+
+    Most sweep intervals separate on another axis. Tree candidates already
+    overlap, so they keep the cheaper filters first.
+    """
+    shape1 = pair[0]
+    shape2 = pair[1]
+    gap1 = 0.0
+    gap2 = 0.0
+    if shape_gap.shape[0] > 0:
+        gap1 = shape_gap[shape1]
+        gap2 = shape_gap[shape2]
+    if not check_aabb_overlap_moving(
+        shape1, shape2, shape_bounding_box_lower, shape_bounding_box_upper, gap1, gap2, shape_displacement
+    ):
+        return
+    if is_shape_pair_same_body_filtered(shape1, shape2, shape_body):
+        return
+    if is_shape_pair_immovable_filtered(shape1, shape2, shape_body, body_flags, include_static_kinematic_pairs):
+        return
+    if num_filter_pairs > 0 and is_pair_excluded(pair, filter_pairs, num_filter_pairs):
+        return
+    write_pair(pair, candidate_pair, candidate_pair_count, max_candidate_pair)
+
+
+@wp.func
 def _process_sap_work_package(
     flat_id: int,
     workid: int,
@@ -403,7 +447,7 @@ def _process_sap_work_package(
             process_pair = test_world_and_group_pair(world1, world2, col_group1, col_group2)
 
     if process_pair:
-        _process_single_sap_pair(
+        _process_sweep_pair(
             wp.vec2i(shape1, shape2),
             shape_bounding_box_lower,
             shape_bounding_box_upper,
@@ -496,17 +540,17 @@ def _sap_broadphase_kernel(
         return
 
     # Reuse interval lookups only when the original threads would loop.
-    chunk_size = 4
+    # Amortize searches over longer runs when every thread has at least a full chunk.
+    chunk_size = wp.where(nsweep_in <= total_work_packages // 12, 12, 4)
     chunk_base = tid * chunk_size
     chunk_stride = nsweep_in * chunk_size
     while chunk_base < total_work_packages:
         flat_id = binary_search(sap_cumulative_sum_in, chunk_base, 0, total_intervals)
         chunk_offset = int(0)  # noqa: RUF046, RUF100 - explicit cast required by Warp codegen
-        while chunk_offset < chunk_size:
+        chunk_end = wp.min(chunk_size, total_work_packages - chunk_base)
+        while chunk_offset < chunk_end:
             workid = chunk_base + chunk_offset
             chunk_offset += 1
-            if workid >= total_work_packages:
-                continue
             if sap_cumulative_sum_in[flat_id] <= workid:
                 flat_id = binary_search(sap_cumulative_sum_in, workid, flat_id + 1, total_intervals)
             _process_sap_work_package(
@@ -567,7 +611,7 @@ class BroadPhaseSAP:
                 segmented sorting; a single segment uses equivalent ordinary radix sorting.
                 Use ``"tile"`` for tile-based
                 sorting via ``wp.tile_sort``, or ``"auto"`` to use one of
-                three bounded tile sizes for medium-sized worlds.
+                five bounded tile sizes for worlds with up to 512 shapes.
             tile_block_dim: Block dimension for tile-based sorting (optional, auto-calculated if None).
                 If None, will be set to next power of 2 >= ``max_shapes_per_world``, capped at 512.
                 Minimum value is 32 (required by wp.tile_sort). If provided, will be clamped to [32, 1024].
@@ -621,14 +665,18 @@ class BroadPhaseSAP:
             self.max_shapes_per_world = max(self.max_shapes_per_world, num_shapes)
             start_idx = end_idx
 
-        # The collision pipeline uses auto mode. Restrict it to three fixed
+        # The collision pipeline uses auto mode. Restrict it to five fixed
         # tile sizes so arbitrary model sizes cannot create arbitrary kernel
-        # variants, and keep padding at or below 2x. Small and large worlds retain
-        # the general segmented sort.
+        # variants. Small worlds avoid segmented-sort overhead with 32/64 tiles;
+        # empty and large worlds retain the general segmented sort.
         if self.sort_type == "auto":
-            if 64 <= self.max_shapes_per_world <= 512:
+            if 1 <= self.max_shapes_per_world <= 512:
                 self.sort_type = "tile"
-                if self.max_shapes_per_world <= 128:
+                if self.max_shapes_per_world <= 32:
+                    self.max_shapes_per_world = 32
+                elif self.max_shapes_per_world < 64:
+                    self.max_shapes_per_world = 64
+                elif self.max_shapes_per_world <= 128:
                     self.max_shapes_per_world = 128
                 elif self.max_shapes_per_world <= 256:
                     self.max_shapes_per_world = 256
@@ -663,8 +711,14 @@ class BroadPhaseSAP:
         self.sap_sort_index = wp.zeros(2 * total_elements, dtype=wp.int32, device=device)
         self.sap_range = wp.zeros(total_elements, dtype=wp.int32, device=device)
         self.sap_cumulative_sum = wp.zeros(total_elements, dtype=wp.int32, device=device)
+        # Older Warp versions allocate internally and cannot capture SAP
+        # inside conditional bodies. Reuse storage when the API supports it.
+        self._scan_kwargs = {}
+        if hasattr(wp.utils, "array_scan_temp_storage_size"):
+            scan_bytes = wp.utils.array_scan_temp_storage_size(total_elements, self.sap_range.dtype, device)
+            self._scan_kwargs["temp_storage"] = wp.empty(scan_bytes, dtype=wp.uint8, device=device)
 
-        # Segment indices for segmented sort (needed for graph capture)
+        # Segment indices for the multi-world segmented sort
         # [0, max_shapes_per_world, 2*max_shapes_per_world, ..., world_count*max_shapes_per_world]
         segment_indices_np = np.array(
             [i * self.max_shapes_per_world for i in range(self.world_count + 1)], dtype=np.int32
@@ -751,18 +805,11 @@ class BroadPhaseSAP:
 
         if device is None:
             device = shape_lower.device
-        device_obj = wp.get_device(device)
 
         if shape_count < 0 or shape_count > shape_lower.shape[0]:
             raise ValueError(f"shape_count must be in [0, {shape_lower.shape[0]}], got {shape_count}")
 
-        # If no gaps provided, pass empty array (kernel will use 0.0 gaps)
-        if shape_gap is None:
-            shape_gap = wp.empty(0, dtype=wp.float32, device=device)
-        if shape_body is None:
-            shape_body = wp.empty(0, dtype=wp.int32, device=device)
-        if body_flags is None:
-            body_flags = wp.empty(0, dtype=wp.int32, device=device)
+        # Warp passes None arrays as zero-sized descriptors to the kernels.
         if shape_displacement is not None and shape_displacement.shape[0] != shape_lower.shape[0]:
             raise ValueError(
                 "shape_displacement length must match the shape bounds "
@@ -778,9 +825,9 @@ class BroadPhaseSAP:
                 )
             projection_limit = sort_axis_displacement_limit
 
-        # Exclusion filter: empty array and 0 when not provided or empty
+        # Exclusion filter: null array and 0 when not provided or empty
         if filter_pairs is None or filter_pairs.shape[0] == 0:
-            filter_pairs_arr = wp.empty(0, dtype=wp.vec2i, device=device)
+            filter_pairs_arr = None
             n_filter = 0
         else:
             filter_pairs_arr = filter_pairs
@@ -825,7 +872,7 @@ class BroadPhaseSAP:
                 device=device,
                 record_tape=False,
             )
-        elif self.world_count == 1 and not device_obj.is_capturing:
+        elif self.world_count == 1:
             # A single segment does not need segmented-sort bookkeeping.
             wp.utils.radix_sort_pairs(
                 keys=self.sap_projection_lower,
@@ -833,9 +880,6 @@ class BroadPhaseSAP:
                 count=self.max_shapes_per_world,
             )
         else:
-            # Warp versions before 1.17 may resize radix-sort scratch storage
-            # during CUDA graph capture (NVIDIA/warp#1373). Retain the
-            # capture-safe segmented path for a single segment while capturing.
             # The count is the number of actual elements to sort (not including scratch space)
             wp.utils.segmented_sort_pairs(
                 keys=self.sap_projection_lower,
@@ -861,7 +905,7 @@ class BroadPhaseSAP:
         )
 
         # Compute cumulative sum of ranges
-        wp.utils.array_scan(self.sap_range, self.sap_cumulative_sum, True)
+        wp.utils.array_scan(self.sap_range, self.sap_cumulative_sum, True, **self._scan_kwargs)
 
         # Estimate number of sweep threads
         total_elements = self.world_count * self.max_shapes_per_world

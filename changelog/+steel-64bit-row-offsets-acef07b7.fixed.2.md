@@ -1,0 +1,1 @@
+Keep the dense mass factors in `SolverSteel` when its sparse contact rows (worlds x `articulation_constraint_max` x the row support) would pass 2**31 - 1 elements, instead of wrapping their 32-bit indices.

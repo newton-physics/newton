@@ -137,9 +137,10 @@ Newton ``ke``/``kd`` arrays retain their documented units (``N/m`` and
 :class:`~newton.solvers.SolverMuJoCo` path depends on the active mapping. The
 legacy per-geometry conversion treats their numeric values as unit-mass
 reference dynamics and does not preserve a physical force-space response across
-masses. Existing force-space-mode contacts apply inverse-weight scaling before
-the same conversion. Neither path is a Young's modulus or a world-space penalty
-spring; see :ref:`mujoco-contact-solref-conversion`.
+masses. Shape-material force-space contacts compensate for the single-contact
+damping ratio; ordinary per-contact gains preserve their damping-to-stiffness
+time before timestep limiting. The hydroelastic patch response has its own
+mapping, described below. See :ref:`mujoco-contact-solref-conversion`.
 
 Before tuning ``ke`` and ``kd``, determine whether the contact uses authored raw
 MuJoCo values, Newton's per-geometry conversion, or the per-contact force-space
@@ -150,13 +151,14 @@ the exact conversion and ``refsafe`` behavior.
 
 Authored raw ``solref`` retains native MuJoCo meaning. Existing force-space-mode
 contacts aim to make normal-contact tuning more transferable across effective
-masses, but the mode constants and direct symbolic selection are internal; do
-not import them from ``newton._src`` or use a magic integer to opt in. Imported
-metadata selects authored/default behavior automatically. The force-space mode
-is documented here to interpret existing models and implementation behavior,
-not as a supported user-selection workflow.
+masses. The mode constants are internal; do not import them from
+``newton._src``. Imported metadata selects authored/default behavior
+automatically. For hydroelastic pressure contacts, follow
+:ref:`mujoco-hydroelastic-patch-response` to select the mode and tune stiffness
+and damping. The ordinary-contact gain and ``solimp`` recipes below exclude
+these contacts.
 
-If an existing model uses force-space mode, evaluate damping and timestep safety
+For other force-space contacts, evaluate damping and timestep safety
 with :ref:`contact-stiffness-sanity-checks`. The mode does not add friction,
 normal force, contacts, or controller effort. If ``refsafe`` limits the requested
 positive-format response, reduce ``dt`` or increase substeps rather than

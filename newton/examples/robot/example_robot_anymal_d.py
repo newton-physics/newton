@@ -1,15 +1,23 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-###########################################################################
-# Example Robot Anymal D
-#
-# Shows how to simulate Anymal D with multiple worlds using MuJoCo or Kamino.
-#
-# Command: python -m newton.examples robot_anymal_d --world-count 16
-#          python -m newton.examples robot_anymal_d --solver kamino
-#
-###########################################################################
+"""Example Robot Anymal D
+
+Shows how to simulate ANYmal D in multiple worlds using MuJoCo, Kamino, or Style3D.
+
+Success criteria:
+- ANYmal D robots appear standing on the ground.
+- The user can grasp every robot with a right click and move them around.
+- The robots do not interact with each other but collide properly with the ground plane.
+
+Runs:
+- `python -m newton.examples robot_anymal_d --world-count 4`
+  - 4 ANYmal D robots appear.
+- `python -m newton.examples robot_anymal_d --world-count 16`
+  - 16 ANYmal D robots appear.
+- `python -m newton.examples robot_anymal_d --solver kamino`
+- `python -m newton.examples robot_anymal_d --solver style3d`
+"""
 
 import warp as wp
 
@@ -17,11 +25,12 @@ import newton
 import newton.examples
 import newton.utils
 from newton import JointTargetMode, JointType
+from newton.examples.kamino.utils.ldl import add_ldl_arguments, configure_ldl
 
 
 class Example:
     def __init__(self, viewer, args):
-        newton.use_coord_layout_targets = True
+        """Build the ANYmal D robot simulation with the requested solver options."""
         self.fps = 50
         self.frame_dt = 1.0 / self.fps
         self.sim_time = 0.0
@@ -30,6 +39,11 @@ class Example:
 
         self.world_count = args.world_count
         self.solver_type = args.solver
+        use_mujoco_contacts = getattr(args, "use_mujoco_contacts", False)
+        if use_mujoco_contacts and self.solver_type != "mujoco":
+            raise ValueError("--use-mujoco-contacts requires --solver mujoco")
+        if self.solver_type != "kamino":
+            configure_ldl(None, args)
 
         self.viewer = viewer
 
@@ -38,15 +52,20 @@ class Example:
         articulation_builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
         if self.solver_type == "kamino":
             newton.solvers.SolverKamino.register_custom_attributes(articulation_builder)
-        else:
+        elif self.solver_type == "mujoco":
             newton.solvers.SolverMuJoCo.register_custom_attributes(articulation_builder)
         articulation_builder.default_joint_cfg = newton.ModelBuilder.JointDofConfig(
             limit_ke=1.0e3, limit_kd=1.0e1, friction=1e-5
         )
-        articulation_builder.default_shape_cfg.ke = 2.0e3
-        articulation_builder.default_shape_cfg.kd = 1.0e2
-        articulation_builder.default_shape_cfg.kf = 1.0e3
-        articulation_builder.default_shape_cfg.mu = 0.75
+        if self.solver_type == "style3d":
+            # Style3D averages the two shapes' gains. A high tangential gain limits creep under load.
+            ground_cfg = newton.ModelBuilder.ShapeConfig(ke=2.0e5, kd=1.0e3, kf=1.0e5, mu=1.2)
+            articulation_builder.default_shape_cfg = ground_cfg.copy()
+        else:
+            ground_cfg = newton.ModelBuilder.ShapeConfig(ke=1.0e3, kd=1.0e2)
+            articulation_builder.default_shape_cfg = newton.ModelBuilder.ShapeConfig(
+                ke=2.0e3, kd=1.0e2, kf=1.0e3, mu=0.75
+            )
 
         asset_path = newton.utils.download_asset("anybotics_anymal_d")
         asset_file = str(asset_path / "usd" / "anymal_d.usda")
@@ -85,21 +104,27 @@ class Example:
             root_dof_end = builder.joint_qd_start[root_joint_id + 1]
             self.root_dof_indices.extend(range(root_dof_start, root_dof_end))
 
-        builder.default_shape_cfg.ke = 1.0e3
-        builder.default_shape_cfg.kd = 1.0e2
-        builder.add_ground_plane()
+        builder.add_ground_plane(cfg=ground_cfg)
 
         self.model = builder.finalize()
-        use_mujoco_contacts = self.solver_type == "mujoco" and args.use_mujoco_contacts
         if self.solver_type == "kamino":
             solver_config = newton.solvers.SolverKamino.Config.from_model(
-                self.model, dynamics_solver="dvi", sparse_dynamics=True, sparse_jacobian=True
+                self.model, dynamics_solver="scc", sparse_dynamics=True, sparse_jacobian=True
             )
-            # Bounded joint drives and foot contacts need the bilateral rows
-            # resolved throughout the alternating solve to hold the stance.
-            solver_config.dvi.max_alternating_iterations = 32
-            solver_config.dvi.bilateral_solve_interval = 1
+            # Eliminate bilateral rows once before the projected inequality sweeps.
+            solver_config.scc.max_alternating_iterations = 32
+            solver_config.scc.use_schur_complement = True
+            configure_ldl(solver_config, args)
             self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
+        elif self.solver_type == "style3d":
+            self.solver = newton.solvers.SolverStyle3D(
+                self.model,
+                dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
+                config=newton.solvers.SolverStyle3D.Config(
+                    augmented_lagrangian_rho_scale=1e3,
+                    linear_iterations=15,
+                ),
+            )
         else:
             self.solver = newton.solvers.SolverMuJoCo(
                 self.model,
@@ -121,10 +146,16 @@ class Example:
 
         self.use_mujoco_contacts = use_mujoco_contacts
         if use_mujoco_contacts:
-            self.contacts = newton.Contacts(self.solver.get_max_contact_count(), 0)
+            self.collision_pipeline = newton.CollisionPipeline(
+                self.model, rigid_contact_max=self.solver.get_max_contact_count(), soft_contact_max=0
+            )
+            self.contacts = self.collision_pipeline.contacts()
         else:
             self.collision_pipeline = newton.CollisionPipeline(self.model)
             self.contacts = self.collision_pipeline.contacts()
+        self.solver_observables = self.solver.observables(
+            contacts=self.contacts, kinds={self.solver.ObservableKind.CONTACT_F}
+        )
 
         # ensure this is called at the end of the Example constructor
         self.viewer.set_model(self.model)
@@ -143,17 +174,21 @@ class Example:
     def simulate(self):
         if not self.use_mujoco_contacts:
             self.collision_pipeline.collide(self.state_0, self.contacts)
-        for _ in range(self.sim_substeps):
+        for substep in range(self.sim_substeps):
             self.state_0.clear_forces()
 
             # apply forces to the model for picking, wind, etc
             self.viewer.apply_forces(self.state_0)
-            self.solver.step(self.state_0, self.state_1, self.control, self.contacts, self.sim_dt)
+            self.solver.step(
+                self.state_0,
+                self.state_1,
+                self.control,
+                self.contacts,
+                self.sim_dt,
+                observables=self.solver_observables if substep == self.sim_substeps - 1 else None,
+            )
             # swap states
             self.state_0, self.state_1 = self.state_1, self.state_0
-
-        if self.use_mujoco_contacts:
-            self.solver.update_contacts(self.contacts, self.state_0)
 
     def step(self):
         if self.graph:
@@ -166,7 +201,7 @@ class Example:
     def render(self):
         self.viewer.begin_frame(self.sim_time)
         self.viewer.log_state(self.state_0)
-        self.viewer.log_contacts(self.contacts, self.state_0)
+        self.viewer.log_contacts(self.contacts, self.state_0, observables=self.solver_observables)
         self.viewer.end_frame()
 
     def test_final(self):
@@ -189,17 +224,15 @@ class Example:
         # Only check velocities on CUDA where we run 500 frames (enough time to settle)
         # On CPU we only run 10 frames and the robot is still falling (~0.65 m/s)
         if self.device.is_cuda:
-            # fmt: off
+            # Relaxed from 0.1 - collision pipeline has residual velocities up to ~0.2
             newton.examples.test_body_state(
                 self.model,
                 self.state_0,
                 "body velocities are small",
-                lambda q, qd: max(abs(qd))
-                < 0.25,  # Relaxed from 0.1 - collision pipeline has residual velocities up to ~0.2
+                lambda q, qd: max(abs(qd)) < 0.25,
             )
-            # fmt: on
 
-        if self.solver_type == "kamino":
+        if self.solver_type in ("kamino", "style3d"):
             body_q = self.state_0.body_q.numpy()
             base_heights = [body_q[i, 2] for i, label in enumerate(self.model.body_label) if label.endswith("/base")]
             foot_heights = [body_q[i, 2] for i, label in enumerate(self.model.body_label) if label.endswith("_FOOT")]
@@ -210,10 +243,12 @@ class Example:
 
     @staticmethod
     def create_parser():
+        """Create simulation arguments, including optional Kamino LDL backend and ordering selection."""
         parser = newton.examples.create_parser()
+        add_ldl_arguments(parser)
         newton.examples.add_world_count_arg(parser)
         newton.examples.add_mujoco_contacts_arg(parser)
-        parser.add_argument("--solver", choices=["mujoco", "kamino"], default="mujoco")
+        parser.add_argument("--solver", choices=["mujoco", "kamino", "style3d"], default="mujoco")
         parser.set_defaults(world_count=8)
         return parser
 

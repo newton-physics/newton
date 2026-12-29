@@ -12,17 +12,23 @@ curves. Driven by :func:`.import_usd.parse_usd` via a
 
 from __future__ import annotations
 
+import logging
 import math
 import warnings
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import TYPE_CHECKING
+from itertools import pairwise
+from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import warp as wp
 
+from ..exceptions import NewtonDeprecationWarning, NewtonWarning
+from ..sim.model import Model
 from ..sim.rod import _CIRCULAR_SECTION_TRANSVERSE_SHEAR_CORRECTION, Rod
 from ..usd import utils as usd
-from ..usd._resolution_policy import _resolve_shape_contact
+from ..usd._resolution_policy import _resolve_shape_contact, _resolve_shape_friction_mode
+from ..usd.schema_resolver import PrimType
 
 if TYPE_CHECKING:
     from pxr import Usd
@@ -54,16 +60,31 @@ from .import_usd_deformable_utils import (
     _warn_dropped_velocities,
     _warn_geometry_authored_material_attrs,
     _warn_subset_material_bindings,
-    _warn_unsupported_rest_fields,
 )
+from .import_usd_deformable_visual import _record_cable_visual_bind_poses
+
+logger = logging.getLogger(__name__)
 
 
-def _resolve_cable_contact(ctx: _DeformableImportContext, prim: Usd.Prim) -> dict[str, float]:
-    """Resolve capsule contact properties through the rigid collider material policy."""
+def _resolve_cable_contact(ctx: _DeformableImportContext, prim: Usd.Prim) -> dict[str, Any]:
+    """Resolve capsule contact properties and friction mode through the rigid collider material policy."""
     material_prim = usd._find_physics_material_prim(prim)
     material_path = str(material_prim.GetPath()) if material_prim is not None else ""
     material = ctx.material_specs.get(material_path, ctx.material_specs[""])
-    return _resolve_shape_contact(prim, ctx.resolver, material, ctx.builder.default_shape_cfg, verbose=ctx.verbose)
+    defaults = ctx.builder.default_shape_cfg
+    contact = _resolve_shape_contact(prim, ctx.resolver, material, defaults, verbose=ctx.verbose)
+    contact["friction_mode"] = _resolve_shape_friction_mode(
+        prim, ctx.resolver, material, defaults, contact, {}, verbose=ctx.verbose
+    )
+    return contact
+
+
+def _authored_cable_self_collision(ctx: _DeformableImportContext, prim: Usd.Prim) -> bool | None:
+    """Return the cable's authored self-collision flag, or ``None`` to use the import default."""
+    value, resolver = ctx.resolver.get_value_with_resolver(
+        prim, prim_type=PrimType.ARTICULATION, key="self_collision_enabled", verbose=ctx.verbose
+    )
+    return None if resolver is None else bool(value)
 
 
 # Attributes introduced after the family-prefix rename; density is shared and intentionally omitted.
@@ -233,7 +254,9 @@ def _read_validated_curve_topology(curves, path: str, *, warn: bool = True):
     vertex_counts = curves.GetCurveVertexCountsAttr().Get()
     if not points or not vertex_counts:
         if warn:
-            warnings.warn(f"{path}: cable curve has no points / curveVertexCounts; skipping.", stacklevel=2)
+            warnings.warn(
+                f"{path}: cable curve has no points / curveVertexCounts; skipping.", NewtonWarning, stacklevel=2
+            )
         return None
     counts = [int(c) for c in vertex_counts]
     for i, count in enumerate(counts):
@@ -242,6 +265,7 @@ def _read_validated_curve_topology(curves, path: str, *, warn: bool = True):
                 warnings.warn(
                     f"{path}: curveVertexCounts[{i}] is {count}; counts must be non-negative; "
                     f"skipping malformed cable.",
+                    NewtonWarning,
                     stacklevel=2,
                 )
             return None
@@ -251,55 +275,141 @@ def _read_validated_curve_topology(curves, path: str, *, warn: bool = True):
             warnings.warn(
                 f"{path}: curveVertexCounts total {total} does not match points length {len(points)}; "
                 f"skipping malformed cable.",
+                NewtonWarning,
                 stacklevel=2,
             )
         return None
     return points, counts
 
 
-def _read_cable_rest_shape_points(prim, path: str, point_count: int, deformable_read):
-    """Read count-matched cable ``restShapePoints``."""
-    rest_shape_points = deformable_read(prim, "restShapePoints")
-    if rest_shape_points is None:
+def _validate_cable_point_array(values, path: str, name: str, point_count: int):
+    """Check numeric triples before splitting values among curves."""
+    if values is None:
         return None
-    if len(rest_shape_points) != point_count:
+    try:
+        valid = len(values) == point_count and all(len(value) == 3 for value in values)
+        if valid:
+            for value in values:
+                wp.vec3(*value)
+    except (TypeError, ValueError, OverflowError):
+        valid = False
+    if not valid:
         warnings.warn(
-            f"{path}: restShapePoints length {len(rest_shape_points)} != points {point_count}; "
-            f"ignoring rest shape (rest length taken from the imported points).",
+            f"{path}: {name} must contain one 3D value per point ({point_count}); ignoring {name}.",
+            NewtonWarning,
             stacklevel=2,
         )
         return None
-    return rest_shape_points
+    return values
 
 
-def _cable_rest_segment_lengths(rest_points, world_mat, path: str, *, closed: bool) -> list[float] | None:
-    """World-space rest segment lengths, or ``None`` (with a warning) if any segment is invalid.
+def _read_cable_shape_arrays(curves, path: str, point_count: int, deformable_read):
+    """Read default-time normals and rest arrays, checking their per-point layout."""
+    from pxr import UsdGeom
 
-    Applies the full affine so lengths stay exact under reflection / shear (translation cancels in
-    the segment differences). Rejecting the whole curve, rather than the offending segment, keeps
-    an invalid rest shape from mixing rest and current lengths along one cable.
-    """
-    points = _bake_world_points(rest_points, world_mat)
-    if closed:
-        points = [*points, points[0]]
-    lengths = [float(wp.length(points[i + 1] - points[i])) for i in range(len(points) - 1)]
-    if not lengths or any(not math.isfinite(length) or length <= 1.0e-8 for length in lengths):
-        warnings.warn(
-            f"{path}: restShapePoints has a non-finite or zero-length segment; ignoring rest shape "
-            f"(rest length taken from the imported points).",
-            stacklevel=2,
-        )
-        return None
-    return lengths
-
-
-def _warn_cable_rest_shape_effect(path: str) -> None:
-    """Report the intentionally limited effect of a valid cable rest shape."""
-    warnings.warn(
-        f"{path}: restShapePoints does not establish the simulated rest state; it is used only for "
-        f"material-gain discretization when stiffness or damping is available.",
-        stacklevel=2,
+    prim = curves.GetPrim()
+    rest_points = _validate_cable_point_array(
+        deformable_read(prim, "restShapePoints"), path, "restShapePoints", point_count
     )
+    rest_normals = _validate_cable_point_array(deformable_read(prim, "restNormals"), path, "restNormals", point_count)
+    primvar = UsdGeom.PrimvarsAPI(prim).GetPrimvar("normals")
+    if primvar.HasValue():
+        normals = primvar.ComputeFlattened()
+        interpolation = primvar.GetInterpolation()
+    else:
+        normals = curves.GetNormalsAttr().Get()
+        interpolation = curves.GetNormalsInterpolation()
+    if normals is not None and interpolation not in (UsdGeom.Tokens.vertex, UsdGeom.Tokens.varying):
+        warnings.warn(
+            f"{path}: normals interpolation '{interpolation}' is not per-point (vertex/varying); ignoring normals.",
+            NewtonWarning,
+            stacklevel=2,
+        )
+        normals = None
+    normals = _validate_cable_point_array(normals, path, "normals", point_count)
+    return normals, rest_points, rest_normals
+
+
+def _cable_frames_from_normals(positions, normals, world_mat, path: str, name: str, *, reject_curve: bool = True):
+    """Build frames, preserving per-segment initial fallbacks or rejecting bad rest directors."""
+    if normals is None:
+        return None
+    # Material directors follow the linear map, not the surface-normal inverse transpose.
+    transformed = [wp.transform_vector(world_mat, wp.vec3(*normal)) for normal in normals[: len(positions) - 1]]
+    for i, normal in enumerate(transformed):
+        tangent = wp.normalize(positions[i + 1] - positions[i])
+        perpendicular = normal - wp.dot(normal, tangent) * tangent
+        normal_length = float(wp.length(normal))
+        perpendicular_length = float(wp.length(perpendicular))
+        if (
+            not math.isfinite(normal_length)
+            or not math.isfinite(perpendicular_length)
+            or perpendicular_length <= 1.0e-8
+        ):
+            if reject_curve:
+                warnings.warn(
+                    f"{path}: {name} cannot define a rest frame at segment {i} "
+                    "(non-finite, zero, or tangent-parallel normal); using fallback frames for this curve.",
+                    NewtonWarning,
+                    stacklevel=2,
+                )
+                return None
+            # Initial normals historically fall back per segment. Keep all other authored frames.
+            transformed[i] = wp.vec3(0.0)
+    return _cable_segment_quaternions(positions, transformed)
+
+
+def _cable_rest_geometry(positions, rest_points, normals, rest_normals, world_mat, path: str, *, closed: bool):
+    """Resolve optional rest data; None reuses the initial geometry or native frame transport."""
+    rest_positions = rest_lengths = None
+    if rest_points is not None:
+        candidate = _bake_world_points(rest_points, world_mat)
+        if closed:
+            candidate = [*candidate, candidate[0]]
+        lengths = [float(wp.length(b - a)) for a, b in pairwise(candidate)]
+        if any(not math.isfinite(length) or length <= 1.0e-8 for length in lengths):
+            warnings.warn(
+                f"{path}: restShapePoints has a non-finite or zero-length segment; "
+                "ignoring rest shape and using the initial points.",
+                NewtonWarning,
+                stacklevel=2,
+            )
+        else:
+            rest_positions = candidate
+            rest_lengths = lengths
+    if rest_positions is None and rest_normals is None:
+        return None, None, None
+    frame_positions = positions if rest_positions is None else rest_positions
+    rest_frames = _cable_frames_from_normals(frame_positions, rest_normals, world_mat, path, "restNormals")
+    if rest_frames is None:
+        # USD falls back to the initial normal values, interpreted against the rest tangents.
+        rest_frames = _cable_frames_from_normals(frame_positions, normals, world_mat, path, "normals")
+    return rest_positions, rest_frames, rest_lengths
+
+
+def _join_cable_rest_points(
+    node_count: int, edges: list[tuple[int, int]], rest_vectors: list[wp.vec3]
+) -> list[wp.vec3]:
+    """Join rest edge vectors in a connected, acyclic cable graph.
+
+    Source curves can have separate rest origins. Starting from one shared origin
+    preserves their segment lengths and directions at welded nodes.
+    """
+    neighbors: list[list[tuple[int, wp.vec3]]] = [[] for _ in range(node_count)]
+    for (u, v), vector in zip(edges, rest_vectors, strict=True):
+        neighbors[u].append((v, vector))
+        neighbors[v].append((u, -vector))
+    positions = [wp.vec3(0.0) for _ in range(node_count)]
+    visited = {0}
+    pending = [0]
+    while pending:
+        u = pending.pop()
+        for v, vector in neighbors[u]:
+            if v not in visited:
+                positions[v] = positions[u] + vector
+                visited.add(v)
+                pending.append(v)
+    return positions
 
 
 def _warn_geometry_authored_newton_curve_damping_attrs(prim, path: str) -> None:
@@ -315,6 +425,7 @@ def _warn_geometry_authored_newton_curve_damping_attrs(prim, path: str) -> None:
             warnings.warn(
                 f"{path}: deformable material attribute 'newton:{name}' is authored on the geometry; "
                 "it belongs on the bound material (NewtonCurvesDeformableMaterialAPI) and is ignored.",
+                NewtonWarning,
                 stacklevel=2,
             )
 
@@ -338,7 +449,7 @@ def _warn_legacy_curve_material(path: str, material: dict[str, float] | None) ->
             f"{path}: physics:curvesThickness on the curve material was removed from the AOUSD "
             "proposal and is deprecated; move diameter d to physics:thicknesses = [d] on the "
             "simulation geometry and set physics:thicknesses:elementType = 'constant'.",
-            DeprecationWarning,
+            NewtonDeprecationWarning,
             stacklevel=2,
         )
     if material is not None and _has_legacy_curve_material(material):
@@ -348,7 +459,7 @@ def _warn_legacy_curve_material(path: str, material: dict[str, float] | None) ->
             f"geometry with physics:thicknesses:elementType, and convert "
             f"all four resolved legacy modes, including the stretch-to-shear and bend-to-twist "
             f"fallbacks, to structural values before authoring physics:curves*Stiffness.",
-            DeprecationWarning,
+            NewtonDeprecationWarning,
             stacklevel=2,
         )
 
@@ -519,6 +630,120 @@ def _apply_local_rod_material_gains(
         )
 
 
+@dataclass(slots=True)
+class _CableRodMaterial:
+    label: str
+    overrides: dict[str, Any]
+    metadata: dict[str, Any]
+    index: int | None = None
+
+    def bind(self, builder: ModelBuilder, joints: list[int]) -> None:
+        """Share a row across all joints using this material in one import."""
+        if not joints or not self.overrides:
+            return
+        if self.index is None:
+            self.index = builder.add_rod_material(label=self.label, custom_attributes=self.overrides)
+        builder._bind_rod_material(self.index, joints)
+
+
+def _cable_material_metadata(
+    material: dict[str, float] | None, rod_material: _CableRodMaterial | None
+) -> dict[str, Any]:
+    metadata = dict(material or {})
+    if rod_material is not None:
+        for name, value in rod_material.metadata.items():
+            key = name.removeprefix("newton:")
+            # A structural property such as curvesStretchStiffness keeps its key and value.
+            metadata.setdefault(name if key in metadata or key in rod_material.metadata else key, value)
+    return metadata
+
+
+def _rod_materials_match(builder: ModelBuilder, left: dict[str, Any], right: dict[str, Any]) -> bool:
+    """Compare welded rows at storage precision. An unbound curve reads no defaults."""
+    if not left or not right:
+        return not left and not right
+    for key in left.keys() | right.keys():
+        attr = builder.custom_attributes[key]
+        a, b = left.get(key, attr.default), right.get(key, attr.default)
+        if a is b:
+            continue
+        if attr.dtype is str or (type(a) is type(b) is attr.dtype and wp.types.type_is_composite(attr.dtype)):
+            if a != b:
+                return False
+            continue
+        # Pack separately to preserve default broadcasting and normalize flat or nested matrices.
+        try:
+            a, b = (
+                replace(attr, values={0: row[key]} if key in row else {}).build_array(1, device="cpu").numpy()
+                for row in (left, right)
+            )
+        except (RuntimeError, TypeError, ValueError, OverflowError):
+            # Only the selected row must be storable. finalize() will validate it.
+            return False
+        if not np.array_equal(a, b):
+            return False
+    return True
+
+
+def _read_rod_material(
+    prim: Usd.Prim, builder: ModelBuilder, attributes: list[ModelBuilder.CustomAttribute]
+) -> _CableRodMaterial:
+    """Keep zero defaults in metadata without creating an otherwise empty material row."""
+    from pxr import Usd
+
+    metadata = {}
+    overrides = {}
+    for attr in attributes:
+        name = attr.usd_attribute_name
+        prop = prim.GetAttribute(name) if name and name != "*" else None
+        if name != "*" and (
+            not prop or prop.GetResolveInfo(Usd.TimeCode.Default()).GetSource() != Usd.ResolveInfoSourceDefault
+        ):
+            continue
+        if prop is None or attr.usd_value_transformer is not None:
+            value = usd.get_custom_attribute_values(prim, [attr], context={"builder": builder}).get(attr.key)
+        else:
+            # The shared converter unpacks strings.
+            value = prop.Get()
+            if attr.dtype is not str:
+                value = usd.value_to_warp(value, attr.dtype)
+            elif not isinstance(value, str):
+                raise TypeError(f"{prop.GetPath()} must be a string.")
+
+        value = getattr(value, "value", value)
+        if value is None:
+            continue
+        metadata[attr.key if name == "*" else name] = tuple(value) if isinstance(value, wp.vec4) else value
+        overrides[attr.key] = value
+    # Keep explicit zeros on bound rows. Omitted columns inherit their registered defaults.
+    needs_row = any(np.count_nonzero(v) for v in overrides.values()) or any(
+        np.count_nonzero(getattr(attr.default, "value", attr.default)) for attr in attributes
+    )
+    return _CableRodMaterial(str(prim.GetPath()), overrides if needs_row else {}, metadata)
+
+
+def _get_cable_rod_material(ctx: _DeformableImportContext, prim: Usd.Prim) -> _CableRodMaterial | None:
+    """Resolve registered rod material attributes once per bound material in this import."""
+    attributes = ctx.builder.get_custom_attributes_by_frequency([Model.AttributeFrequency.ROD_MATERIAL])
+    if not attributes:
+        return None
+    for attr in attributes:
+        name = attr.usd_attribute_name
+        if name and name != "*" and (prop := prim.GetAttribute(name)) and prop.HasAuthoredValue():
+            logger.warning(
+                "%s: rod material property '%s' is ignored. Author it on the bound physics material.",
+                prim.GetPath(),
+                name,
+            )
+    bound = usd._find_physics_material_prim(prim)
+    if bound is None:
+        return None
+    path = str(bound.GetPath())
+    if path not in ctx.rod_materials:
+        ctx.rod_materials[path] = _read_rod_material(bound, ctx.builder, attributes)
+    return ctx.rod_materials[path]
+
+
 def _read_cable_articulation_root(
     ctx: _DeformableImportContext,
     prim,
@@ -619,6 +844,8 @@ def _deformable_prepare_cable_topology(
         wmat = get_prim_world_mat(prim, None, incoming_world_xform)
         # Apply the full world affine so non-uniform scale, shear, and reflections are exact.
         positions = _bake_world_points(pts, wmat)
+        if any(not math.isfinite(float(component)) for point in positions for component in point):
+            continue  # The per-curve pass warns and skips invalid source geometry.
         mat = usd._get_curve_deformable_material(prim, deformable_read)
         radius = _cable_radius_from_material(mat, linear_unit)
         closed = curves.GetWrapAttr().Get() == UsdGeom.Tokens.periodic
@@ -730,6 +957,7 @@ def _deformable_prepare_cable_topology(
             warnings.warn(
                 f"{prim.GetPath()}: curve-to-curve attachment does not author a hard "
                 f"(+inf stiffness) constraint; not welded.",
+                NewtonWarning,
                 stacklevel=2,
             )
             continue
@@ -744,6 +972,7 @@ def _deformable_prepare_cable_topology(
             warnings.warn(
                 f"{prim.GetPath()}: curve-to-curve attachment sites are not coincident; not welded "
                 f"(welding would move the authored geometry).",
+                NewtonWarning,
                 stacklevel=2,
             )
             continue
@@ -802,6 +1031,7 @@ def _deformable_prepare_cable_topology(
                         f"cable graph '{cid}': welding collapses segment {seg} of '{key}' (both "
                         f"endpoints merge into one node); skipping the weld so its curves import "
                         f"individually.",
+                        NewtonWarning,
                         stacklevel=2,
                     )
                     return False
@@ -825,6 +1055,7 @@ def _deformable_prepare_cable_topology(
             warnings.warn(
                 f"cable graph '{cid}': the welded component contains a cycle, which a rod graph "
                 f"cannot close; skipping the weld so its curves import individually.",
+                NewtonWarning,
                 stacklevel=2,
             )
             return False
@@ -833,42 +1064,46 @@ def _deformable_prepare_cable_topology(
         # duplicate or collapsed points. Reject the component with a warning instead, leaving its curves
         # to the per-curve pass (which warns and skips any individually-degenerate curve).
         edge_lengths = [float(wp.length(node_positions[v] - node_positions[u])) for u, v in edges]
-        if min(edge_lengths, default=0.0) <= 1.0e-8:
+        if any(not math.isfinite(length) or length <= 1.0e-8 for length in edge_lengths):
             warnings.warn(
-                f"cable graph '{cid}': a welded curve has a zero-length segment (duplicate or collapsed "
+                f"cable graph '{cid}': a welded curve has a non-finite or zero-length segment (duplicate or collapsed "
                 f"points); skipping the welded component so its curves import individually.",
+                NewtonWarning,
                 stacklevel=2,
             )
             return False
 
-        # Rest lengths drive material-gain discretization; edge_lengths stays current for the anchor map below.
-        material_edge_lengths = edge_lengths.copy()
-        rest_lengths_by_curve: dict[str, list[float]] = {}
+        frames_by_curve = {}
+        rest_vectors = []
+        material_edge_lengths = []
+        has_rest_points = False
         for key in comp_paths:
             rec = curve_recs[key]
-            rest_shape_points = _read_cable_rest_shape_points(rec.prim, key, len(rec.positions), deformable_read)
-            if rest_shape_points is None:
-                continue
+            count = len(rec.positions)
+            curves = UsdGeom.BasisCurves(rec.prim)
+            normals, rest_points, rest_normals = _read_cable_shape_arrays(curves, key, count, deformable_read)
             wmat = get_prim_world_mat(rec.prim, None, incoming_world_xform)
-            rest_lengths = _cable_rest_segment_lengths(rest_shape_points, wmat, key, closed=rec.closed)
-            if rest_lengths is not None:
-                rest_lengths_by_curve[key] = rest_lengths
-        for edge_index, (key, segment_index) in enumerate(edge_owner):
-            if key in rest_lengths_by_curve:
-                material_edge_lengths[edge_index] = rest_lengths_by_curve[key][segment_index]
+            # Near-coincident welds can move endpoints; frames must follow the merged tangents.
+            merged_positions = [node_positions[global_node((key, point))] for point in range(count)]
+            initial_frames = _cable_frames_from_normals(
+                merged_positions, normals, wmat, key, "normals", reject_curve=False
+            )
+            rest_positions, rest_frames, rest_lengths = _cable_rest_geometry(
+                merged_positions, rest_points, normals, rest_normals, wmat, key, closed=False
+            )
+            frames_by_curve[key] = (initial_frames, rest_frames)
+            edge_start = len(material_edge_lengths)
+            material_edge_lengths.extend(
+                edge_lengths[edge_start : edge_start + count - 1] if rest_lengths is None else rest_lengths
+            )
+            has_rest_points |= rest_positions is not None
+            if rest_positions is None:
+                rest_positions = merged_positions
+            rest_vectors.extend(b - a for a, b in pairwise(rest_positions))
 
-        # Rod graph construction auto-orients segments, so authored cross-section frames cannot be honored.
-        for key in comp_paths:
-            kprim = curve_recs[key].prim
-            normals_attr = UsdGeom.BasisCurves(kprim).GetNormalsAttr()
-            if UsdGeom.PrimvarsAPI(kprim).GetPrimvar("normals").HasValue() or (
-                normals_attr and normals_attr.Get() is not None
-            ):
-                warnings.warn(
-                    f"{key}: per-point normals are dropped for a welded cable graph; its Rod segments use "
-                    "auto-oriented frames instead of the authored cross-section frame.",
-                    stacklevel=2,
-                )
+        rest_node_positions = (
+            _join_cable_rest_points(len(node_positions), edges, rest_vectors) if has_rest_points else None
+        )
 
         rep = curve_recs[comp_paths[0]]
         contact_properties = {p: _resolve_cable_contact(ctx, curve_recs[p].prim) for p in comp_paths}
@@ -895,6 +1130,7 @@ def _deformable_prepare_cable_topology(
                     f"cable graph '{cid}': welded curves have differing stiffness/damping/contact properties; using "
                     f"'{comp_paths[0]}' as the representative material for the whole component. "
                     "Density remains local to each curve.",
+                    NewtonWarning,
                     stacklevel=2,
                 )
         radius = rep.segment_radii[0]
@@ -909,32 +1145,86 @@ def _deformable_prepare_cable_topology(
             warnings.warn(
                 f"cable graph '{cid}': welded cables mix collision-enabled and collision-disabled "
                 f"curves; the whole graph collides.",
+                NewtonWarning,
                 stacklevel=2,
             )
-        # A zero representative density still needs geometric weights when any member
-        # curve authors a body mass total (the per-curve rescale distributes it).
-        graph_weight_density = rep.density
-        if graph_weight_density <= 0.0 and any(
-            usd._get_deformable_body_overrides(curve_recs[p].prim, deformable_read)[0] is not None for p in comp_paths
-        ):
-            graph_weight_density = 1.0
+        # The curve schema defines a solid circular section, whatever the builder default.
+        # Segment masses are resolved per source curve by _apply_cable_masses below.
         cfg = replace(
             builder.default_shape_cfg,
             **contact_properties[comp_paths[0]],
-            density=graph_weight_density,
+            density=0.0,
+            is_solid=True,
             has_shape_collision=collision_enabled,
             has_particle_collision=collision_enabled,
         )
         # Record the whole graph through the native path; source-curve lookup stays
         # in the per-prim import maps below.
-        rod = Rod(node_positions, edges=edges, radius=radius)
+        rod = Rod(node_positions, edges=edges, radius=radius, rest_points=rest_node_positions)
+        rest_quaternions = [] if any(rest_frames is not None for _, rest_frames in frames_by_curve.values()) else None
+        for edge_index, ((u, v), (key, segment)) in enumerate(zip(edges, edge_owner, strict=True)):
+            frames, rest_frames = frames_by_curve[key]
+            if frames is not None:
+                rod.quaternions[edge_index] = list(frames[segment])
+            if rest_quaternions is None:
+                continue
+            if rest_frames is not None:
+                rest_quaternions.append(rest_frames[segment])
+            else:
+                rest_quaternions.append(
+                    builder._transport_rod_frame(
+                        "USD cable graph",
+                        f"{key}: segment {segment}",
+                        rod.quaternions[edge_index],
+                        wp.normalize(node_positions[v] - node_positions[u]),
+                        wp.normalize(rest_vectors[edge_index]),
+                    )
+                )
+        rod.rest_quaternions = rest_quaternions
+        representative = _get_cable_rod_material(ctx, curve_recs[comp_paths[0]].prim)
+        rod_materials = [representative]
+        overrides = representative.overrides if representative else {}
+        mismatch = False
+        for path in comp_paths[1:]:
+            try:
+                material = _get_cable_rod_material(ctx, curve_recs[path].prim)
+            except (TypeError, ValueError, OverflowError) as exc:
+                # A discarded material cannot change the selected row or abort the weld.
+                logger.warning("Ignoring rod material on '%s': %s", path, exc)
+                material = None
+                mismatch = True
+            rod_materials.append(material)
+            other = material.overrides if material else {}
+            mismatch = mismatch or not _rod_materials_match(builder, overrides, other)
+        if mismatch:
+            logger.warning(
+                "cable graph '%s': welded curves have differing rod material attributes; using '%s' for the whole component.",
+                cid,
+                comp_paths[0],
+            )
         body_ids, graph_joint_ids = builder.add_rod(
             rod=rod,
             cfg=cfg,
             label=cid,
             wrap_in_articulation=True,
-            body_frame_origin="com",
         )
+        point_sources = [[] for _ in node_positions]
+        for key in comp_paths:
+            for point in range(len(curve_recs[key].positions)):
+                point_sources[global_node((key, point))].append((key, point))
+        _record_cable_visual_bind_poses(ctx, rod, body_ids, point_sources)
+        # Any member disabling self-collision disables it for the shared articulation.
+        authored_self_collisions = {
+            value for p in comp_paths if (value := _authored_cable_self_collision(ctx, curve_recs[p].prim)) is not None
+        }
+        if len(authored_self_collisions) > 1:
+            logger.warning(
+                "cable graph '%s': welded curves author differing self-collision settings; "
+                "self-collision is disabled for the whole graph.",
+                cid,
+            )
+        if authored_self_collisions:
+            ctx.articulation_has_self_collision[builder.articulation_count - 1] = all(authored_self_collisions)
         edge_radii = [curve_recs[key].segment_radii[segment] for key, segment in edge_owner]
         body_radii = dict(zip(body_ids, edge_radii, strict=True))
         for body, edge_radius in zip(body_ids, edge_radii, strict=True):
@@ -959,19 +1249,19 @@ def _deformable_prepare_cable_topology(
             graph_joint_radii,
             linear_unit,
         )
-        for key in rest_lengths_by_curve:
-            _warn_cable_rest_shape_effect(key)
+        if representative is not None:
+            representative.bind(builder, graph_joint_ids)
 
         # Partition graph bodies back to their owning curve, and rebuild the per-prim anchor
         # maps the curve-to-xform attachment pass reads (point index / segment index -> body).
         per_prim_segments: dict[str, dict[int, tuple[int, float]]] = {}
         per_prim_bodies: dict[str, list[int]] = {}
         for ge, (key, seg) in enumerate(edge_owner):
-            length = edge_lengths[ge]
+            length = material_edge_lengths[ge]
             per_prim_segments.setdefault(key, {})[seg] = (body_ids[ge], length)
             per_prim_bodies.setdefault(key, []).append(body_ids[ge])
 
-        for key in comp_paths:
+        for key, rod_material in zip(comp_paths, rod_materials, strict=True):
             rec = curve_recs[key]
             n = len(rec.positions)
             segs = per_prim_segments.get(key, {})
@@ -995,7 +1285,7 @@ def _deformable_prepare_cable_topology(
             # The articulation belongs to the complete graph, not to any one source curve.
             path_cable_map[key] = (per_prim_bodies.get(key, []), [])
             path_cable_attrs[key] = {
-                "material": dict(rec.material or {}),
+                "material": _cable_material_metadata(rec.material, rod_material),
                 "resolved_density": rec.density,
                 "closed": rec.closed,
                 "graph_component": cid,
@@ -1038,7 +1328,7 @@ def _deformable_prepare_cable_topology(
                     }
             cables_in_shared_graphs.add(key)
         if verbose:
-            print(f"Added cable graph {cid} with {len(body_ids)} segments across {len(comp_paths)} curves.")
+            logger.info("Added cable graph %s with %s segments across %s curves.", cid, len(body_ids), len(comp_paths))
         return True
 
     for cid, comp_curves in components.items():
@@ -1112,7 +1402,7 @@ def _deformable_import_cable(
             continue
         skip_reason = _deformable_body_skip_reason(prim, deformable_read)
         if skip_reason is not None:
-            warnings.warn(f"{path}: {skip_reason}; skipping cable import.", stacklevel=2)
+            warnings.warn(f"{path}: {skip_reason}; skipping cable import.", NewtonWarning, stacklevel=2)
             continue
         if _skip_for_deformable_body_owner(ctx, prim, path):
             continue
@@ -1124,6 +1414,7 @@ def _deformable_import_cable(
         if curves.GetTypeAttr().Get() != UsdGeom.Tokens.linear:
             warnings.warn(
                 f"{path}: only linear BasisCurves import as cables; skipping non-linear curve.",
+                NewtonWarning,
                 stacklevel=2,
             )
             continue
@@ -1132,52 +1423,13 @@ def _deformable_import_cable(
             continue
         points, vertex_counts = topo
         closed = curves.GetWrapAttr().Get() == UsdGeom.Tokens.periodic
-        # Rest centerline used for the rest length below (one point per vertex); restNormals
-        # and rest bend angles are not imported yet.
-        rest_shape_points = _read_cable_rest_shape_points(prim, path, len(points), deformable_read)
-        _warn_unsupported_rest_fields(prim, path, ("restNormals",), deformable_read)
+        normals, rest_shape_points, rest_normals = _read_cable_shape_arrays(curves, path, len(points), deformable_read)
         _warn_dropped_velocities(prim, path)
         _warn_geometry_authored_material_attrs(prim, path, "PhysicsCurvesDeformableMaterialAPI", deformable_read)
         _warn_geometry_authored_newton_curve_damping_attrs(prim, path)
         _warn_subset_material_bindings(prim, path)
 
         world_mat = get_prim_world_mat(prim, None, incoming_world_xform)
-        # Centerline and rest points use the full affine (below) so reflections / shears are exact.
-        # The curve normal is a material-frame director, not a surface normal: it co-deforms with
-        # the segment tangent, so it transforms by the full linear block M like the points, not by
-        # the covector rule M^-T. Recover the linear block from basis images (its columns).
-        _o = wp.transform_point(world_mat, wp.vec3(0.0, 0.0, 0.0))
-        _cx = wp.transform_point(world_mat, wp.vec3(1.0, 0.0, 0.0)) - _o
-        _cy = wp.transform_point(world_mat, wp.vec3(0.0, 1.0, 0.0)) - _o
-        _cz = wp.transform_point(world_mat, wp.vec3(0.0, 0.0, 1.0)) - _o
-        normal_linear = wp.mat33(_cx[0], _cy[0], _cz[0], _cx[1], _cy[1], _cz[1], _cx[2], _cy[2], _cz[2])
-
-        # Per-point normals give each segment's cross-section frame (twist).
-        # ``primvars:normals`` takes precedence over the schema ``normals`` attribute and
-        # may be indexed (flattened here); either way the normals are honored only when
-        # authored per point: interpolation must be vertex/varying (one normal per control
-        # point) and the count must match the points.
-        normals_primvar = UsdGeom.PrimvarsAPI(prim).GetPrimvar("normals")
-        if normals_primvar.HasValue():
-            normals = normals_primvar.ComputeFlattened()
-            normals_interp = normals_primvar.GetInterpolation()
-        else:
-            normals = curves.GetNormalsAttr().Get()
-            normals_interp = curves.GetNormalsInterpolation()
-        if normals is not None and normals_interp not in (UsdGeom.Tokens.vertex, UsdGeom.Tokens.varying):
-            warnings.warn(
-                f"{path}: normals interpolation '{normals_interp}' is not per-point (vertex/varying); "
-                f"ignoring normals.",
-                stacklevel=2,
-            )
-            normals = None
-        if normals is not None and len(normals) != len(points):
-            warnings.warn(
-                f"{path}: normals length {len(normals)} != points {len(points)}; ignoring normals.",
-                stacklevel=2,
-            )
-            normals = None
-
         # The current proposal authors structural stiffnesses (EA, kGA, EI, GJ); missing modes
         # derive from E, nu, and the physical curve thickness. Newton damping stays independently
         # optional per mode. Each resolved gain is divided by the joint-local dual rest length
@@ -1214,14 +1466,19 @@ def _deformable_import_cable(
         resolved_cable_density = cable_density
         collision_enabled, approximated_from = _deformable_collision_enabled(prim, ctx.ignore_paths)
         _warn_collision_approximated(path, approximated_from)
+        # The curve schema defines a solid circular section, whatever the builder default.
+        # Segment masses are resolved from the stage by _apply_cable_masses below.
         cable_cfg = replace(
             builder.default_shape_cfg,
             **_resolve_cable_contact(ctx, prim),
-            density=resolved_cable_density,
+            density=0.0,
+            is_solid=True,
             has_shape_collision=collision_enabled,
             has_particle_collision=collision_enabled,
         )
+        self_collision = _authored_cable_self_collision(ctx, prim)
 
+        rod_material = None
         cable_joint_start = builder.joint_count
         cable_bodies: list[int] = []
         cable_joints: list[int] = []
@@ -1230,7 +1487,6 @@ def _deformable_import_cable(
         # flat segment index -> (segment body, segment length)
         cable_segments: dict[int, tuple[int, float]] = {}
         cable_mass_runs: list[_CableMassRun] = []
-        has_valid_rest_shape = False
         offset = 0
         flat_segment_index = 0
         for ci, vertex_count in enumerate(vertex_counts):
@@ -1245,6 +1501,7 @@ def _deformable_import_cable(
             if n < min_points:
                 warnings.warn(
                     f"{path}: curve {ci} has {n} points (need >= {min_points}); skipping that curve.",
+                    NewtonWarning,
                     stacklevel=2,
                 )
                 flat_segment_index += curve_segment_count
@@ -1259,34 +1516,30 @@ def _deformable_import_cable(
             # A zero-length segment (duplicate consecutive points) can't be oriented or
             # sized; warn and skip just this curve rather than aborting the whole import.
             seg_lengths = [float(wp.length(positions[i + 1] - positions[i])) for i in range(num_seg)]
-            if min(seg_lengths, default=0.0) <= 1.0e-8:
+            if any(not math.isfinite(length) or length <= 1.0e-8 for length in seg_lengths):
                 warnings.warn(
-                    f"{path}: curve {ci} has duplicate consecutive points (zero-length segment); skipping that curve.",
+                    f"{path}: curve {ci} has non-finite points or duplicate consecutive points (zero-length segment); skipping that curve.",
+                    NewtonWarning,
                     stacklevel=2,
                 )
                 flat_segment_index += curve_segment_count
                 continue
-            # Authored normals set each segment's cross-section twist; map them to world via
-            # the full linear block computed above. A singular block can only degenerate a
-            # normal to (near-)zero, which ``_cable_segment_quaternions`` already falls back
-            # from (roll-free frame), so no special-casing here.
-            quaternions = None
-            if normals is not None:
-                seg_normals = [
-                    wp.mul(normal_linear, wp.vec3(float(nv[0]), float(nv[1]), float(nv[2])))
-                    for nv in normals[start : start + n]
-                ]
-                quaternions = _cable_segment_quaternions(positions, seg_normals)
-            # Use the rest centerline when authored (else the imported points), so each joint's dual
-            # length follows the authored rest geometry.
-            material_seg_lengths = seg_lengths
-            rest_seg_lengths = None
-            if rest_shape_points is not None:
-                rest_seg_lengths = _cable_rest_segment_lengths(
-                    rest_shape_points[start : start + n], world_mat, path, closed=closed
-                )
-                if rest_seg_lengths is not None:
-                    material_seg_lengths = rest_seg_lengths
+            curve_path = path if len(vertex_counts) == 1 else f"{path}: curve {ci}"
+            curve_normals = None if normals is None else normals[start : start + n]
+            quaternions = _cable_frames_from_normals(
+                positions, curve_normals, world_mat, curve_path, "normals", reject_curve=False
+            )
+            rest_positions, rest_quaternions, material_seg_lengths = _cable_rest_geometry(
+                positions,
+                None if rest_shape_points is None else rest_shape_points[start : start + n],
+                curve_normals,
+                None if rest_normals is None else rest_normals[start : start + n],
+                world_mat,
+                curve_path,
+                closed=closed,
+            )
+            if material_seg_lengths is None:
+                material_seg_lengths = seg_lengths
             label = path if len(vertex_counts) == 1 else f"{path}_curve{ci}"
             curve_radii = segment_radii[flat_segment_index : flat_segment_index + num_seg]
             curve_point_radii = point_radii[start : start + n]
@@ -1294,13 +1547,17 @@ def _deformable_import_cable(
             articulation_root = cable_articulation_roots.get(path) if len(vertex_counts) == 1 and not closed else None
             if articulation_root is not None and articulation_root.cable_point == n - 1:
                 curve_joint_radii.reverse()
+            rod = Rod(
+                positions,
+                quaternions=quaternions,
+                rest_points=rest_positions,
+                rest_quaternions=rest_quaternions,
+                radius=curve_radii[0],
+                closed=closed,
+            )
+            if not cable_bodies:
+                rod_material = _get_cable_rod_material(ctx, prim)
             if articulation_root is None:
-                rod = Rod(
-                    positions,
-                    quaternions=quaternions,
-                    radius=curve_radii[0],
-                    closed=closed,
-                )
                 # One deformable object per USD prim is recorded below; a multi-curve prim spans
                 # several add_rod calls, so per-call recording would split it.
                 with builder._suppress_curve_object_recording():
@@ -1309,13 +1566,14 @@ def _deformable_import_cable(
                         cfg=cable_cfg,
                         label=label,
                         wrap_in_articulation=True,
-                        body_frame_origin="com",
                     )
             else:
                 articulation_root_joints: list[int] = []
 
                 bodies, joints = builder._add_rod_graph(
                     node_positions=positions,
+                    rest_node_positions=rest_positions,
+                    rest_quaternions=rest_quaternions,
                     edges=[(index, index + 1) for index in range(num_seg)],
                     quaternions=quaternions,
                     radius=curve_radii[0],
@@ -1330,7 +1588,6 @@ def _deformable_import_cable(
                     twist_damping=None,
                     label=label,
                     wrap_in_articulation=True,
-                    body_frame_origin="com",
                     junction_collision_filter=True,
                     color=None,
                     articulation_root_node=articulation_root.cable_point,
@@ -1342,6 +1599,13 @@ def _deformable_import_cable(
                     ),
                 )
                 path_attachment_map[articulation_root.attachment_path] = articulation_root_joints
+            point_sources = [[(path, start + i)] for i in range(n)]
+            if closed:
+                point_sources.append([(path, start)])
+            _record_cable_visual_bind_poses(ctx, rod, bodies, point_sources)
+            # A cable rooted on a rigid articulation keeps that articulation's flag instead.
+            if self_collision is not None and (articulation_root is None or articulation_root.parent_body == -1):
+                ctx.articulation_has_self_collision[builder.articulation_count - 1] = self_collision
             for body, segment_radius in zip(bodies, curve_radii, strict=True):
                 _set_cable_body_radius(builder, body, segment_radius)
             _apply_local_rod_material_gains(
@@ -1354,7 +1618,8 @@ def _deformable_import_cable(
                 curve_joint_radii,
                 linear_unit,
             )
-            has_valid_rest_shape |= rest_seg_lengths is not None
+            if rod_material is not None:
+                rod_material.bind(builder, joints)
             cable_bodies.extend(bodies)
             cable_joints.extend(joints)
             cable_mass_runs.append(
@@ -1366,7 +1631,7 @@ def _deformable_import_cable(
                     body_ids=tuple(bodies),
                     element_volumes=tuple(
                         math.pi * segment_radius**2 * segment_length
-                        for segment_radius, segment_length in zip(curve_radii, seg_lengths, strict=True)
+                        for segment_radius, segment_length in zip(curve_radii, material_seg_lengths, strict=True)
                     ),
                     closed=closed,
                 )
@@ -1374,7 +1639,7 @@ def _deformable_import_cable(
 
             for si, body in enumerate(bodies):
                 seg_index = flat_segment_index + si
-                cable_segments[seg_index] = (body, seg_lengths[si])
+                cable_segments[seg_index] = (body, material_seg_lengths[si])
 
             for pi in range(n):
                 point_index = start + pi
@@ -1388,14 +1653,12 @@ def _deformable_import_cable(
                 else:
                     incident = (pi - 1, pi)
                 for si in incident:
-                    z = -0.5 * seg_lengths[si] if si == pi else 0.5 * seg_lengths[si]
+                    z = -0.5 * material_seg_lengths[si] if si == pi else 0.5 * material_seg_lengths[si]
                     anchors.append((bodies[si], wp.vec3(0.0, 0.0, z)))
 
             flat_segment_index += curve_segment_count
 
         if cable_bodies:
-            if has_valid_rest_shape:
-                _warn_cable_rest_shape_effect(path)
             authored_masses = _apply_cable_masses(
                 builder,
                 prim,
@@ -1415,7 +1678,7 @@ def _deformable_import_cable(
             path_cable_point_anchors[path] = cable_point_anchors
             path_cable_segments[path] = cable_segments
             path_cable_attrs[path] = {
-                "material": dict(cable_mat or {}),
+                "material": _cable_material_metadata(cable_mat, rod_material),
                 "resolved_density": resolved_cable_density,
                 "closed": closed,
             }
@@ -1433,4 +1696,4 @@ def _deformable_import_cable(
                         "legacy_implicit_type": authored_masses.legacy_implicit_type,
                     }
             if verbose:
-                print(f"Added cable {path} with {len(cable_bodies)} segments.")
+                logger.info("Added cable %s with %s segments.", path, len(cable_bodies))

@@ -1,0 +1,1 @@
+Deprecate `SolverMuJoCo(sdf_initpoints=...)` and the `mujoco:sdf_initpoints` custom attribute; both emit a `NewtonDeprecationWarning`, and `SolverMuJoCo` no longer passes the value to MuJoCo, which ignores it since MuJoCo 4.2. Remove their use; there is no replacement.

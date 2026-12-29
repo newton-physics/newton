@@ -12,7 +12,13 @@ import newton.utils
 from newton import JointTargetMode
 from newton._src.utils.download_assets import MENAGERIE_REF, MENAGERIE_URL, download_git_folder
 from newton.solvers import SolverMuJoCo
-from newton.tests.unittest_utils import add_function_test, find_nan_members, get_cuda_test_devices
+from newton.tests.unittest_utils import (
+    MUJOCO_MODULES,
+    add_function_test,
+    find_nan_members,
+    get_cuda_test_devices,
+    requires,
+)
 
 
 class RobotComposerSim:
@@ -72,10 +78,13 @@ class RobotComposerSim:
         # Create solver
         self.solver = newton.solvers.SolverMuJoCo(
             self.model,
+            use_mujoco_contacts=False,
             cone="elliptic",
             iterations=15,
             ls_iterations=100,
         )
+        self.collision_pipeline = newton.CollisionPipeline(self.model)
+        self.contacts = self.collision_pipeline.contacts()
 
         # Create viewer
         if self.do_rendering:
@@ -317,6 +326,7 @@ class RobotComposerSim:
                 ],
                 "angular_axes": [newton.ModelBuilder.JointDofConfig(axis=[0.0, 0.0, 1.0])],
             },
+            joint_damping_mode="passive",
         )
 
         # Base joints
@@ -425,7 +435,8 @@ class RobotComposerSim:
             self.state_0.clear_forces()
             # apply forces to the model for picking, wind, etc
             self.viewer.apply_forces(self.state_0)
-            self.solver.step(self.state_0, self.state_1, self.control, None, self.sim_dt)
+            self.collision_pipeline.collide(self.state_0, self.contacts)
+            self.solver.step(self.state_0, self.state_1, self.control, self.contacts, self.sim_dt)
             self.state_0, self.state_1 = self.state_1, self.state_0
 
     def step(self):
@@ -514,6 +525,7 @@ def test_robot_composer(test, device):
 devices = get_cuda_test_devices()
 
 
+@requires("git", "pxr.Usd", *MUJOCO_MODULES)
 class TestRobotComposer(unittest.TestCase):
     pass
 

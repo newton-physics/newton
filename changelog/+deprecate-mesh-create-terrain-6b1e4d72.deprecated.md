@@ -1,0 +1,1 @@
+Deprecate `Mesh.create_terrain()`; it still works and emits a `NewtonDeprecationWarning`. Procedural terrain generation belongs in user code: build the terrain vertices and indices yourself and pass them to `Mesh(vertices, indices)`, or use `Mesh.create_heightfield()` or `Heightfield` for elevation-grid terrain.

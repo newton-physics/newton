@@ -1,23 +1,32 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-###########################################################################
-# Example Robot control via keyboard
-#
-# Shows how to control robots pretrained in IsaacLab with RL. Policies are
-# loaded from ONNX files and run with Warp-NN's Warp-backed runtime, so PyTorch
-# is not required for policy inference.
-#
-# Press "p" to reset the robot.
-# Press "i", "j", "k", "l", "u", "o" to move the robot.
-# Run this example with:
-# python -m newton.examples robot_policy --robot g1_29dof
-# python -m newton.examples robot_policy --robot g1_23dof
-# python -m newton.examples robot_policy --robot go2
-# python -m newton.examples robot_policy --robot anymal
-# python -m newton.examples robot_policy --robot anymal --physx
-###########################################################################
+"""Example Robot control via keyboard
 
+Control robots with policies pretrained in IsaacLab using MuJoCo or Style3D
+for simulation. The policies run from ONNX files with Warp-NN's Warp-backed
+runtime, so PyTorch is not required for policy inference.
+
+Press "p" to reset the robot.
+Press "i", "j", "k", "l", "u", "o" to move the robot.
+
+Success criteria:
+- The selected robot appears on the ground and responds to forward/back, lateral, and turning
+  keyboard commands.
+- For ordinary commands the robot moves without falling; pressing P resets it.
+
+Runs:
+- `python -m newton.examples robot_policy --robot anymal`
+- `python -m newton.examples robot_policy --robot go2`
+- `python -m newton.examples robot_policy --robot go2 --physx`
+- `python -m newton.examples robot_policy --robot g1_23dof`
+- `python -m newton.examples robot_policy --robot g1_23dof --physx`
+- `python -m newton.examples robot_policy --robot g1_29dof`
+- `python -m newton.examples robot_policy --robot anymal --physx`
+- `python -m newton.examples robot_policy --solver style3d`
+"""
+
+import logging
 from dataclasses import dataclass
 from typing import Any
 
@@ -31,6 +40,8 @@ import newton.examples
 import newton.utils
 from newton import JointTargetMode
 from newton.examples.robot.onnx_policy_utils import validate_policy_io_shapes
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -81,6 +92,7 @@ def _compute_obs_kernel(
     command: wp.vec3,
     prev_act: wp.array2d[float],
     num_dofs: int,
+    wrap_angles: bool,
     obs: wp.array2d[float],
 ):
     q = wp.quat(joint_q[3], joint_q[4], joint_q[5], joint_q[6])
@@ -107,7 +119,11 @@ def _compute_obs_kernel(
 
     for k in range(num_dofs):
         idx = physx_to_mjc_idx[k]
-        obs[0, 12 + k] = joint_q[7 + idx] - joint_pos_initial[idx]
+        angle_error = joint_q[7 + idx] - joint_pos_initial[idx]
+        if wrap_angles:
+            # IK can return an equivalent revolute angle a full turn away.
+            angle_error = wp.atan2(wp.sin(angle_error), wp.cos(angle_error))
+        obs[0, 12 + k] = angle_error
         obs[0, 12 + num_dofs + k] = joint_qd[6 + idx]
         obs[0, 12 + 2 * num_dofs + k] = prev_act[0, k]
 
@@ -132,10 +148,10 @@ def _build_joint_target_q_kernel(
 
 def load_policy_and_setup_arrays(example: Any, policy_path: str, num_dofs: int, joint_pos_slice: slice):
     """Load ONNX policy and setup device buffers for the policy step."""
-    print("[INFO] Loading policy from:", policy_path)
+    logger.info("Loading policy from: %s", policy_path)
     example.policy = OnnxRuntime(policy_path, device=example.device)
-    example.policy_input_name = example.policy.input_names[0]
-    example.policy_output_name = example.policy.output_names[0]
+    example.policy_input_name = example.policy.inputs[0].name
+    example.policy_output_name = example.policy.outputs[0].name
 
     if example.state_0.joint_q is not None:
         example._joint_pos_initial_wp = wp.clone(example.state_0.joint_q[joint_pos_slice])
@@ -159,6 +175,7 @@ def load_policy_and_setup_arrays(example: Any, policy_path: str, num_dofs: int, 
     )
     example._obs_wp = wp.zeros((1, obs_dim), dtype=wp.float32, device=example.device)
     example._prev_act_wp = wp.zeros((1, num_dofs), dtype=wp.float32, device=example.device)
+    example.policy.prepare({example.policy_input_name: example._obs_wp})
 
     example._physx_to_mjc_wp = wp.array(
         np.asarray(example.physx_to_mjc_indices, dtype=np.int32), dtype=wp.int32, device=example.device
@@ -188,16 +205,16 @@ class Example:
         if args.robot not in ROBOT_CONFIGS:
             raise ValueError(f"Unknown robot: {args.robot}. Available: {list(ROBOT_CONFIGS.keys())}")
         robot_config = ROBOT_CONFIGS[args.robot]
-        print(f"[INFO] Selected robot: {args.robot}")
+        logger.info("Selected robot: %s", args.robot)
 
         asset_directory = str(newton.utils.download_asset(robot_config.asset_dir))
-        print(f"[INFO] Asset directory: {asset_directory}")
+        logger.info("Asset directory: %s", asset_directory)
 
         yaml_file_path = f"{asset_directory}/{robot_config.yaml_path}"
         with open(yaml_file_path, encoding="utf-8") as f:
             config = yaml.safe_load(f)
         num_dofs = config["num_dofs"]
-        print(f"[INFO] Loaded config with {num_dofs} DOFs")
+        logger.info("Loaded config with %s DOFs", num_dofs)
 
         mjc_to_physx = list(range(num_dofs))
         physx_to_mjc = list(range(num_dofs))
@@ -236,14 +253,15 @@ class Example:
 
         self.viewer = viewer
 
-        self.use_mujoco = False
+        self.solver_type = args.solver
         self.config = config
         self.robot_config = robot_config
 
         self.device = wp.get_device()
 
         builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
-        newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+        if self.solver_type == "mujoco":
+            newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
         builder.default_joint_cfg = newton.ModelBuilder.JointDofConfig(
             armature=0.1,
             limit_ke=1.0e2,
@@ -251,7 +269,8 @@ class Example:
         )
         builder.default_shape_cfg.ke = 5.0e4
         builder.default_shape_cfg.kd = 5.0e2
-        builder.default_shape_cfg.kf = 1.0e3
+        # Limit stance foot slip when the policy changes walking direction.
+        builder.default_shape_cfg.kf = 1.0e4 if self.solver_type == "style3d" else 1.0e3
         builder.default_shape_cfg.mu = 0.75
         builder.rigid_gap = 0.0
 
@@ -280,19 +299,37 @@ class Example:
         self.model = builder.finalize()
         self.model.set_gravity((0.0, 0.0, -9.81))
 
-        self.solver = newton.solvers.SolverMuJoCo(
-            self.model,
-            use_mujoco_cpu=self.use_mujoco,
-            solver="newton",
-            nconmax=30,
-            njmax=100,
-        )
+        if self.solver_type == "style3d":
+            # Resolve the stance leg and foot contacts within the policy's 5 ms physics step.
+            self.solver = newton.solvers.SolverStyle3D(
+                self.model,
+                dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
+                config=newton.solvers.SolverStyle3D.Config(
+                    augmented_lagrangian_rho_scale=1.0e3,
+                    linear_iterations=40,
+                ),
+            )
+            self.collision_pipeline = newton.CollisionPipeline(self.model)
+        else:
+            self.solver = newton.solvers.SolverMuJoCo(
+                self.model,
+                use_mujoco_cpu=False,
+                solver="newton",
+                nconmax=30,
+                njmax=100,
+            )
+            self.collision_pipeline = newton.CollisionPipeline(
+                self.model, rigid_contact_max=self.solver.get_max_contact_count(), soft_contact_max=0
+            )
 
         self.state_temp = self.model.state()
         self.state_0 = self.model.state()
         self.state_1 = self.model.state()
         self.control = self.model.control()
-        self.contacts = newton.Contacts(self.solver.get_max_contact_count(), 0)
+        self.contacts = self.collision_pipeline.contacts()
+        self.solver_observables = self.solver.observables(
+            contacts=self.contacts, kinds={self.solver.ObservableKind.CONTACT_F}
+        )
 
         self.viewer.set_model(self.model)
         self.viewer.vsync = True
@@ -326,7 +363,7 @@ class Example:
         self.graph = None
         self.use_graph = False
         if self.device.is_cpu or self.device.is_mempool_enabled:
-            print("[INFO] Using graph capture")
+            logger.info("Using graph capture")
             self.use_graph = True
             # Coord layout: 7 slots for the free base (3 position + 4 quaternion).
             self.control.joint_target_q = wp.zeros(self.config["num_dofs"] + 7, dtype=wp.float32, device=self.device)
@@ -342,17 +379,25 @@ class Example:
 
             self.viewer.apply_forces(self.state_0)
 
-            self.solver.step(self.state_0, self.state_1, self.control, None, self.sim_dt)
+            if self.solver_type == "style3d":
+                self.collision_pipeline.collide(self.state_0, self.contacts)
+
+            self.solver.step(
+                self.state_0,
+                self.state_1,
+                self.control,
+                self.contacts,
+                self.sim_dt,
+                observables=self.solver_observables if i == self.sim_substeps - 1 else None,
+            )
 
             if need_state_copy and i == self.sim_substeps - 1:
                 self.state_0.assign(self.state_1)
             else:
                 self.state_0, self.state_1 = self.state_1, self.state_0
 
-        self.solver.update_contacts(self.contacts, self.state_0)
-
     def reset(self):
-        print("[INFO] Resetting example")
+        logger.info("Resetting example")
         wp.copy(self.state_0.joint_q, self._initial_joint_q)
         wp.copy(self.state_0.joint_qd, self._initial_joint_qd)
         wp.copy(self.state_1.joint_q, self._initial_joint_q)
@@ -384,6 +429,7 @@ class Example:
                 self._command,
                 self._prev_act_wp,
                 self._num_dofs,
+                self.solver_type == "style3d",
                 self._obs_wp,
             ],
             device=self.device,
@@ -413,25 +459,36 @@ class Example:
             else:
                 self.simulate()
 
+        if self.solver_type == "style3d":
+            # Recover the generalized state once per policy update from the solved body poses.
+            newton.eval_ik(self.model, self.state_0, self.state_0.joint_q, self.state_0.joint_qd)
+
         self.sim_time += self.frame_dt
 
     def render(self):
         self.viewer.begin_frame(self.sim_time)
         self.viewer.log_state(self.state_0)
-        self.viewer.log_contacts(self.contacts, self.state_0)
+        self.viewer.log_contacts(self.contacts, self.state_0, observables=self.solver_observables)
         self.viewer.end_frame()
 
     def test_final(self):
+        """Check ground support and the base state supplied to the policy."""
         newton.examples.test_body_state(
             self.model,
             self.state_0,
             "all bodies are above the ground",
             lambda q, qd: q[2] > 0.0,
         )
+        if self.solver_type == "style3d":
+            # The policy reads the free base from joint coordinates, even after graph replay.
+            q = self.state_0.joint_q.numpy()
+            np.testing.assert_allclose(q[:3], self.state_0.body_q.numpy()[0, :3], atol=1.0e-5)
+            assert 1.0 - 2.0 * (q[3] ** 2 + q[4] ** 2) > 0.7, "Robot base tipped over"
 
     @staticmethod
     def create_parser():
         parser = newton.examples.create_parser()
+        parser.add_argument("--solver", choices=["mujoco", "style3d"], default="mujoco", help="Physics solver.")
         parser.add_argument(
             "--robot",
             type=str,
@@ -442,7 +499,7 @@ class Example:
         parser.add_argument(
             "--physx",
             action="store_true",
-            help="Run physX policy instead of MJWarp.",
+            help="Use the PhysX-trained policy with the selected solver.",
         )
         return parser
 

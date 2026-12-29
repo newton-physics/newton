@@ -1,16 +1,24 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-###########################################################################
-# Example Diffsim Spring Cage
-#
-# A single particle is attached with springs to each point of a cage.
-# The objective is to optimize the rest length of the springs in order
-# for the particle to be pulled towards a target position.
-#
-# Command: python -m newton.examples diffsim_spring_cage
-#
-###########################################################################
+"""Example Diffsim Spring Cage
+
+A single particle is attached with springs to each point of a cage.
+The objective is to optimize the rest length of the springs in order
+for the particle to be pulled towards a target position.
+
+Success criteria:
+- A cage of anchor spheres, a spring-connected particle, and a red target appear.
+- With --verbose, training iterations and loss values are printed.
+- As training converges, the particle approaches its target and loss reaches below 1e-6.
+
+Runs:
+- `python -m newton.examples diffsim_spring_cage --verbose`
+- `python -m newton.examples diffsim_spring_cage`
+"""
+
+import logging
+
 import numpy as np
 import warp as wp
 
@@ -18,6 +26,8 @@ import newton
 import newton.examples
 from newton.tests.unittest_utils import most
 from newton.utils import bourke_color_map
+
+logger = logging.getLogger(__name__)
 
 
 @wp.kernel
@@ -54,6 +64,7 @@ class Example:
 
         # setup training parameters
         self.train_iter = 0
+        self.rendered_iter = 0
 
         # Factor by which the rest lengths of the springs are adjusted after each
         # iteration, relatively to the corresponding gradients. Lower values
@@ -193,10 +204,17 @@ class Example:
         x = self.model.spring_rest_length
 
         if self.verbose:
-            print(f"Train iter: {self.train_iter} Loss: {self.loss}")
             x_np = x.flatten().numpy()
             x_grad_np = x.grad.flatten().numpy()
-            print(f"    x_min: {x_np.min()} x_max: {x_np.max()} g_min: {x_grad_np.min()} g_max: {x_grad_np.max()}")
+            logger.info(
+                "Train iter: %s Loss: %s\n    x_min: %s x_max: %s g_min: %s g_max: %s",
+                self.train_iter,
+                str(self.loss),  # formatted now: a buffering handler would see a later iteration's loss
+                x_np.min(),
+                x_np.max(),
+                x_grad_np.min(),
+                x_grad_np.max(),
+            )
 
         # gradient descent step
         wp.launch(
@@ -215,7 +233,11 @@ class Example:
         self.train_iter += 1
 
     def render(self):
-        if self.viewer.is_paused():
+        # A single step while paused trains an iteration that is not shown yet.
+        stepped = self.train_iter != self.rendered_iter
+        self.rendered_iter = self.train_iter
+
+        if self.viewer.is_paused() and not stepped:
             self.viewer.begin_frame(self.viewer.time)
             self.viewer.end_frame()
             return

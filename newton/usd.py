@@ -3,8 +3,9 @@
 
 """Utilities for working with the Universal Scene Description (USD) format.
 
-This module provides both low-level USD utility helpers and public schema
-resolver types used by :meth:`newton.ModelBuilder.add_usd`.
+This module provides low-level USD utility helpers, the public schema resolver
+types used by :meth:`newton.ModelBuilder.add_usd`, and the rigid-body mass
+resolution that importers share.
 """
 
 # ==================================================================================
@@ -12,11 +13,13 @@ resolver types used by :meth:`newton.ModelBuilder.add_usd`.
 # ==================================================================================
 from ._src.usd.utils import (
     DEFORMABLE_LEGACY_NAMESPACES,
+    find_deformable_visual_prims,
     find_tetmesh_prims,
     get_attribute,
     get_attributes_in_namespace,
     get_custom_attribute_declarations,
     get_custom_attribute_values,
+    get_deformable_bind_pose,
     get_float,
     get_gprim_axis,
     get_mesh,
@@ -33,11 +36,13 @@ from ._src.usd.utils import (
 
 __all__ = [
     "DEFORMABLE_LEGACY_NAMESPACES",
+    "find_deformable_visual_prims",
     "find_tetmesh_prims",
     "get_attribute",
     "get_attributes_in_namespace",
     "get_custom_attribute_declarations",
     "get_custom_attribute_values",
+    "get_deformable_bind_pose",
     "get_float",
     "get_gprim_axis",
     "get_mesh",
@@ -73,4 +78,23 @@ __all__ += [
     "SchemaResolverMjc",
     "SchemaResolverNewton",
     "SchemaResolverPhysx",
+]
+
+
+# ==================================================================================
+# USD mass properties
+# ==================================================================================
+
+from ._src.usd._body_mass import (  # noqa: E402
+    MassAPIValues,
+    MassInputBody,
+    MassInputCollider,
+    resolve_mass_properties,
+)
+
+__all__ += [
+    "MassAPIValues",
+    "MassInputBody",
+    "MassInputCollider",
+    "resolve_mass_properties",
 ]

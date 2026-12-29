@@ -1,19 +1,23 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-###########################################################################
-# Example Basic Shapes
-#
-# Shows how to programmatically create a variety of
-# collision shapes using the newton.ModelBuilder() API.
-# Supports XPBD (default), VBD, and Kamino DVI solvers.
-#
-# Command: python -m newton.examples basic_shapes
-# With VBD: python -m newton.examples basic_shapes --solver vbd
-# With Kamino DVI: python -m newton.examples basic_shapes --solver kamino
-#
-#
-###########################################################################
+"""Example Basic Shapes
+
+Shows how to programmatically create a variety of
+collision shapes using the newton.ModelBuilder() API.
+Supports XPBD (default), VBD, Style3D and Kamino SCC solvers.
+
+Success criteria:
+- Seven shapes appear: ellipsoid, cylinder, sphere, capsule, box, bunny, and cone.
+- The shapes fall onto the ground and settle without explosive motion or persistent visible jitter.
+
+Runs:
+- `python -m newton.examples basic_shapes`
+- `python -m newton.examples basic_shapes --solver xpbd`
+- `python -m newton.examples basic_shapes --solver vbd`
+- `python -m newton.examples basic_shapes --solver kamino`
+- `python -m newton.examples basic_shapes --solver style3d`
+"""
 
 import warp as wp
 from pxr import Usd
@@ -21,6 +25,13 @@ from pxr import Usd
 import newton
 import newton.examples
 import newton.usd
+
+SUBSTEPS = {
+    "vbd": 5,
+    "xpbd": 5,
+    "kamino": 6,
+    "style3d": 2,
+}
 
 
 class Example:
@@ -32,7 +43,7 @@ class Example:
         self.fps = 100
         self.frame_dt = 1.0 / self.fps
         self.sim_time = 0.0
-        self.sim_substeps = 6 if self.solver_type == "kamino" else 5
+        self.sim_substeps = SUBSTEPS[self.solver_type]
         self.sim_dt = self.frame_dt / self.sim_substeps
 
         builder = newton.ModelBuilder()
@@ -41,12 +52,14 @@ class Example:
 
         builder.default_shape_cfg.mu = 1.0  # Friction coefficient
 
-        if self.solver_type == "vbd":
+        if self.solver_type in ("vbd", "style3d"):
             builder.default_shape_cfg.ke = 1.0e8
             builder.default_shape_cfg.kd = 5.0e5
         else:
             builder.default_shape_cfg.mu_torsional = 0.01  # Contact stiffness
             builder.default_shape_cfg.mu_rolling = 3e-3  # Contact stiffness
+            if self.solver_type == "xpbd":
+                builder.default_shape_cfg.friction_mode = newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING
 
         # add ground plane
         builder.add_ground_plane()
@@ -108,24 +121,31 @@ class Example:
             self.solver = newton.solvers.SolverVBD(
                 self.model,
                 iterations=5,
-                rigid_compliant_alm=True,
             )
         elif self.solver_type == "kamino":
             solver_config = newton.solvers.SolverKamino.Config.from_model(
                 self.model,
-                dynamics_solver="dvi",
+                dynamics_solver="scc",
                 sparse_dynamics=True,
                 sparse_jacobian=True,
             )
-            solver_config.dynamics.cull_speculative_contacts = False
-            solver_config.dvi.max_alternating_iterations = 2
+            solver_config.scc.max_alternating_iterations = 2
             self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
+        elif self.solver_type == "style3d":
+            self.solver = newton.solvers.SolverStyle3D(
+                self.model, dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY
+            )
         else:
             self.solver = newton.solvers.SolverXPBD(self.model, iterations=5)
 
         self.state_0 = self.model.state()
         self.state_1 = self.model.state()
         self.control = self.model.control()
+
+        # Input state of the last substep, used to place rendered contacts.
+        self.contact_state = newton.State()
+        self.contact_state.body_q = wp.clone(self.state_0.body_q)
+        self.contact_state.body_qd = wp.clone(self.state_0.body_qd)
 
         if self.solver_type == "kamino":
             self.collision_interval = 2
@@ -137,6 +157,11 @@ class Example:
         else:
             self.collision_pipeline = newton.CollisionPipeline(self.model)
             self.contacts = self.collision_pipeline.contacts()
+        self.solver_observables = (
+            self.solver.observables(contacts=self.contacts, kinds={self.solver.ObservableKind.CONTACT_F})
+            if self.solver_type == "kamino"
+            else None
+        )
 
         self.viewer.set_model(self.model)
 
@@ -172,10 +197,27 @@ class Example:
                     )
             else:
                 self.collision_pipeline.collide(self.state_0, self.contacts)
-            self.solver.step(self.state_0, self.state_1, self.control, self.contacts, self.sim_dt)
 
-            # swap states
-            self.state_0, self.state_1 = self.state_1, self.state_0
+            last_substep = substep == self.sim_substeps - 1
+            if last_substep:
+                wp.copy(self.contact_state.body_q, self.state_0.body_q)
+                wp.copy(self.contact_state.body_qd, self.state_0.body_qd)
+
+            self.solver.step(
+                self.state_0,
+                self.state_1,
+                self.control,
+                self.contacts,
+                self.sim_dt,
+                observables=self.solver_observables if last_substep else None,
+            )
+
+            # With an odd substep count, copy instead of swapping on the last
+            # substep so every CUDA graph replay starts from state_0.
+            if self.sim_substeps % 2 == 1 and last_substep:
+                self.state_0.assign(self.state_1)
+            else:
+                self.state_0, self.state_1 = self.state_1, self.state_0
 
     def step(self):
         if self.graph:
@@ -188,11 +230,14 @@ class Example:
     def test_final(self):
         self.sphere_pos[2] = 0.5
         sphere_q = wp.transform(self.sphere_pos, wp.quat_identity())
+        # Contact leaves the sphere's orientation free, and Style3D's
+        # fixed-iteration linear solve lets GPU roundoff rotate it slightly.
+        sphere_atol = 1e-3 if self.solver_type == "style3d" else 2e-4
         newton.examples.test_body_state(
             self.model,
             self.state_0,
             "sphere at rest pose",
-            lambda q, qd: newton.math.vec_allclose(q, sphere_q, atol=2e-4),
+            lambda q, qd: newton.math.vec_allclose(q, sphere_q, atol=sphere_atol),
             [0],
         )
         # Ellipsoid with a=b=0.5, c=0.25 is stable (flat disk), rests at z=0.25
@@ -251,7 +296,6 @@ class Example:
             [5],
         )
         if self.solver_type == "kamino":
-            self.solver.update_contacts(self.contacts, self.state_0)
             if int(self.contacts.rigid_contact_count.numpy()[0]) == 0:
                 raise ValueError("Kamino did not export contacts for visualization")
 
@@ -259,9 +303,7 @@ class Example:
         self.viewer.begin_frame(self.sim_time)
         self.viewer.log_state(self.state_0)
         if self.contacts is not None:
-            if self.solver_type == "kamino" and self.viewer.show_contacts:
-                self.solver.update_contacts(self.contacts, self.state_0)
-            self.viewer.log_contacts(self.contacts, self.state_0)
+            self.viewer.log_contacts(self.contacts, self.contact_state, observables=self.solver_observables)
         self.viewer.end_frame()
 
 
@@ -272,8 +314,8 @@ if __name__ == "__main__":
         "--solver",
         type=str,
         default="xpbd",
-        choices=["vbd", "xpbd", "kamino"],
-        help="Solver type: xpbd (default), vbd, or kamino",
+        choices=["vbd", "xpbd", "kamino", "style3d"],
+        help="Solver type: xpbd (default), vbd, kamino, or style3d",
     )
 
     viewer, args = newton.examples.init(parser)

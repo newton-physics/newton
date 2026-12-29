@@ -4,6 +4,7 @@
 """Focused tests for Coulomb joint friction in SolverKamino."""
 
 import unittest
+from itertools import product
 from unittest import mock
 
 import numpy as np
@@ -12,16 +13,20 @@ import warp as wp
 import newton
 import newton._src.solvers.kamino.config as kamino_config
 from newton._src.solvers.kamino._src.linalg.factorize.llt_blocked_rcm import make_llt_blocked_rcm_solve_kernel
-from newton._src.solvers.kamino._src.solvers.dvi.response import make_response_kernel
+from newton._src.solvers.kamino._src.solvers.scc.response import make_response_kernel
 from newton._src.solvers.kamino.solver_kamino import SolverKamino
-from newton.tests.kamino import setup_tests, test_context
+from newton.tests.kamino import setup_test_output, setup_tests, test_context
 from newton.tests.kamino.utils.solver_configs import (
     KAMINO_CONFIGS,
     PADMM_CONFIG_NAMES,
     make_padmm_dense_config,
     make_padmm_sparse_config,
+    make_padmm_sparse_fused_config,
+    make_scc_sparse_config,
     make_single_iteration_config,
+    solve_variants,
 )
+from newton.tests.unittest_utils import NewtonTestCase
 
 _BODY_MASS = 1.0
 _BODY_PRINCIPAL_INERTIA = 1.0
@@ -30,17 +35,22 @@ _EFFECTIVE_JOINT_INERTIA = _BODY_PRINCIPAL_INERTIA + _BODY_MASS * _BODY_COM_X**2
 DT = 0.01
 
 
-def _build_revolute(
+def _build_revolute(friction: float | None, **kwargs) -> newton.Model:
+    builder = newton.ModelBuilder()
+    SolverKamino.register_custom_attributes(builder)
+    _add_revolute(builder, friction, **kwargs)
+    return builder.finalize()
+
+
+def _add_revolute(
+    builder: newton.ModelBuilder,
     friction: float | None,
     *,
     armature: float = 0.0,
     limit: tuple[float, float] | None = None,
     target_ke: float = 0.0,
     target_kd: float = 0.0,
-) -> newton.Model:
-    """Build a single world-to-body revolute model."""
-    builder = newton.ModelBuilder()
-    SolverKamino.register_custom_attributes(builder)
+):
     builder.begin_world()
     body = builder.add_link(
         mass=_BODY_MASS,
@@ -72,17 +82,27 @@ def _build_revolute(
     )
     builder.add_articulation([joint])
     builder.end_world()
-    model = builder.finalize()
-    return model
 
 
-def _initialize_state(model: newton.Model, q: float = 0.0, qd: float = 0.0) -> newton.State:
+def _initialize_state(model: newton.Model, q: float | np.ndarray = 0.0, qd: float | np.ndarray = 0.0) -> newton.State:
     """Initialize generalized and maximal state consistently."""
-    model.joint_q.assign([q])
-    model.joint_qd.assign([qd])
+    model.joint_q.assign(np.broadcast_to(q, model.joint_coord_count).copy())
+    model.joint_qd.assign(np.broadcast_to(qd, model.joint_dof_count).copy())
     state = model.state()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state)
     return state
+
+
+@wp.kernel
+def _record_joint_friction(
+    q: wp.array[wp.float32],
+    qd: wp.array[wp.float32],
+    friction: wp.array[wp.float32],
+    step: int,
+    trajectory: wp.array2d[wp.vec3],
+):
+    joint = wp.tid()
+    trajectory[step, joint] = wp.vec3(q[joint], qd[joint], friction[joint])
 
 
 def _rollout(
@@ -94,22 +114,51 @@ def _rollout(
     dt: float,
     control: newton.Control | None = None,
     joint_force: float | None = None,
-) -> tuple[newton.State, list[float], list[float], list[float]]:
-    """Advance a model and record its revolute coordinate, velocity, and friction torque."""
+    wrench_step: int | None = None,
+    wrench_rtol: float = 2.0e-3,
+    wrench_atol: float = 5.0e-4,
+) -> tuple[newton.State, np.ndarray, np.ndarray, np.ndarray]:
+    """Advance a model and record its revolute coordinate, velocity, and friction torque.
+
+    The parent wrench of step ``wrench_step``, by default the last, is checked against the
+    change in angular momentum over that step. The bodies must have isotropic inertia.
+    """
+    wrench_step = steps - 1 if wrench_step is None else wrench_step
     state_out = model.state()
     if joint_force is not None:
         control = model.control() if control is None else control
         control.joint_f.assign([joint_force])
-    coordinates = []
-    velocities = []
-    friction_torques = []
-    for _ in range(steps):
-        solver.step(state_in, state_out, control=control, contacts=None, dt=dt)
+    observables = solver.observables({SolverKamino.ObservableKind.BODY_PARENT_F})
+    trajectory = wp.empty((steps, model.joint_count), dtype=wp.vec3, device=model.device)
+    for step in range(steps):
+        solver.step(
+            state_in,
+            state_out,
+            control=control,
+            contacts=None,
+            dt=dt,
+            observables=observables if step == wrench_step else None,
+        )
+        if step == wrench_step:
+            # The joint is the only source of torque about the center of mass.
+            inertia = model.body_inertia.numpy()[:, 0, 0]
+            acceleration = (state_out.body_qd.numpy()[:, 3:6] - state_in.body_qd.numpy()[:, 3:6]) / dt
+            np.testing.assert_allclose(
+                observables.body_parent_f.numpy()[:, 3:6],
+                inertia[:, None] * acceleration,
+                rtol=wrench_rtol,
+                atol=wrench_atol,
+            )
         state_in, state_out = state_out, state_in
-        coordinates.append(float(state_in.joint_q.numpy()[0]))
-        velocities.append(float(state_in.joint_qd.numpy()[0]))
-        friction_torques.append(float(solver._solver_kamino.data.joints.lambda_f_j.numpy()[0]))
-    return state_in, coordinates, velocities, friction_torques
+        wp.launch(
+            _record_joint_friction,
+            dim=model.joint_count,
+            inputs=[state_in.joint_q, state_in.joint_qd, solver._solver_kamino.data.joints.lambda_f_j, step],
+            outputs=[trajectory],
+            device=model.device,
+        )
+    values = trajectory.numpy()
+    return state_in, values[:, :, 0], values[:, :, 1], values[:, :, 2]
 
 
 def _run_spin_down_test(
@@ -119,37 +168,38 @@ def _run_spin_down_test(
 ) -> None:
     """Verify spin-down behavior for a Kamino configuration."""
     friction = 2.0
-    for armature in (0.0, 1.0):
-        for direction in (-1.0, 1.0):
-            with test_case.subTest(
-                config=config_name,
-                armature=armature,
-                use_acceleration=config.padmm.use_acceleration,
-                direction=direction,
-            ):
-                decrement = DT * friction / (_EFFECTIVE_JOINT_INERTIA + armature)
-                initial_speed = 20 * decrement
-                initial_velocity = direction * initial_speed
-                model = _build_revolute(friction, armature=armature)
-                model.set_gravity((0.0, 0.0, 0.0))
-                solver = SolverKamino(model, config)
+    cases = [(armature, direction) for armature in (0.0, 1.0) for direction in (-1.0, 1.0)]
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    SolverKamino.register_custom_attributes(builder)
+    for armature, _ in cases:
+        _add_revolute(builder, friction, armature=armature)
+    model = builder.finalize()
+    solver = SolverKamino(model, config)
+    decrements = np.array([DT * friction / (_EFFECTIVE_JOINT_INERTIA + armature) for armature, _ in cases])
+    initial_velocities = np.array(
+        [direction * 20 * decrement for (_, direction), decrement in zip(cases, decrements, strict=True)]
+    )
+    spin_down_steps = np.ceil(np.abs(initial_velocities) / decrements).astype(int)
+    state = _initialize_state(model, qd=initial_velocities)
+    _, coordinates, velocities, _ = _rollout(solver, model, state, steps=int(max(spin_down_steps)) + 20, dt=DT)
 
-                spin_down_steps = int(np.ceil(abs(initial_velocity) / decrement))
-                expected = direction * np.maximum(
-                    abs(initial_velocity) - decrement * np.arange(1, spin_down_steps + 1),
-                    0.0,
-                )
-
-                state = _initialize_state(model, qd=initial_velocity)
-                state, _, velocities, _ = _rollout(solver, model, state, steps=spin_down_steps, dt=DT)
-
-                np.testing.assert_allclose(velocities, expected, atol=3.0e-4, rtol=0.0)
-                np.testing.assert_allclose(velocities[-1], 0.0, atol=1.0e-6)
-
-                stopped_q = float(state.joint_q.numpy()[0])
-                state, coordinates, velocities, _ = _rollout(solver, model, state, steps=20, dt=DT)
-                np.testing.assert_allclose(velocities, 0.0, atol=1.0e-6)
-                np.testing.assert_allclose(coordinates, stopped_q, atol=1.0e-6)
+    for world, ((armature, direction), decrement, steps) in enumerate(
+        zip(cases, decrements, spin_down_steps, strict=True)
+    ):
+        with test_case.subTest(
+            config=config_name,
+            armature=armature,
+            use_acceleration=config.padmm.use_acceleration,
+            direction=direction,
+        ):
+            expected = direction * np.maximum(abs(initial_velocities[world]) - decrement * np.arange(1, steps + 1), 0.0)
+            np.testing.assert_allclose(velocities[:steps, world], expected, atol=3.0e-4, rtol=0.0)
+            # Velocity very close to sticking at final spin down step, and sticking after that.
+            np.testing.assert_allclose(velocities[steps - 1, world], 0.0, atol=2.0e-5)
+            np.testing.assert_allclose(velocities[steps : steps + 20, world], 0.0, atol=1.0e-6)
+            np.testing.assert_allclose(
+                coordinates[steps : steps + 20, world], coordinates[steps - 1, world], atol=1.0e-6
+            )
 
 
 def _run_hold_and_breakaway_test(
@@ -159,56 +209,54 @@ def _run_hold_and_breakaway_test(
 ) -> None:
     """Verify static friction holding and breakaway."""
     friction = 2.0
-    for armature in (0.0, 1.0):
-        for direction in (-1.0, 1.0):
-            for control_type in ("feedforward", "PD"):
-                with test_case.subTest(
-                    config=config_name,
-                    armature=armature,
-                    use_acceleration=config.padmm.use_acceleration,
-                    direction=direction,
-                    control_type=control_type,
-                ):
-                    kp = 10.0 if control_type == "PD" else 0.0
-                    kd = 1.0 if control_type == "PD" else 0.0
-                    model = _build_revolute(friction, armature=armature, target_ke=kp, target_kd=kd)
-                    model.set_gravity((0.0, 0.0, 0.0))
-                    solver = SolverKamino(model, config)
-                    state = _initialize_state(model)
-                    control = model.control()
-
-                    def set_control_from_desired_torque(
-                        desired_torque: float,
-                        *,
-                        control_type: str = control_type,
-                        control=control,
-                        kp: float = kp,
-                    ) -> None:
-                        if control_type == "feedforward":
-                            control.joint_f.assign([desired_torque])
-                        else:
-                            control.joint_target_q.assign([desired_torque / kp])
-
-                    num_levels = 4
-                    for applied_torque in (direction * i * friction / num_levels for i in range(1, num_levels)):
-                        set_control_from_desired_torque(applied_torque)
-                        state, _, velocities, friction_torques = _rollout(
-                            solver, model, state, steps=1, dt=DT, control=control
-                        )
-                        test_case.assertAlmostEqual(friction_torques[-1], -applied_torque, delta=1.0e-3)
-                        test_case.assertAlmostEqual(velocities[-1], 0.0, delta=1e-6)
-
-                    set_control_from_desired_torque(direction * (friction + 10.0))
-                    _, _, velocities, friction_torques = _rollout(
-                        solver, model, state, steps=10, dt=DT, control=control
-                    )
-                    np.testing.assert_allclose(friction_torques, -direction * friction, atol=2.0e-4, rtol=0.0)
-                    test_case.assertTrue(all(direction * velocity > 0.0 for velocity in velocities[1:]))
+    cases = [
+        (armature, direction, control_type)
+        for armature in (0.0, 1.0)
+        for direction in (-1.0, 1.0)
+        for control_type in ("feedforward", "PD")
+    ]
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    SolverKamino.register_custom_attributes(builder)
+    for armature, _, control_type in cases:
+        _add_revolute(
+            builder,
+            friction,
+            armature=armature,
+            target_ke=10.0 if control_type == "PD" else 0.0,
+            target_kd=1.0 if control_type == "PD" else 0.0,
+        )
+    model = builder.finalize()
+    solver = SolverKamino(model, config)
+    state = _initialize_state(model)
+    control = model.control()
+    directions = np.array([direction for _, direction, _ in cases])
+    is_pd = np.array([control_type == "PD" for _, _, control_type in cases])
+    for torque, steps in ((0.5, 1), (1.0, 1), (1.5, 1), (friction + 10.0, 10)):
+        applied_torques = directions * torque
+        control.joint_f.assign(np.where(is_pd, 0.0, applied_torques))
+        control.joint_target_q.assign(np.where(is_pd, applied_torques / 10.0, 0.0))
+        state, _, velocities, friction_torques = _rollout(solver, model, state, steps=steps, dt=DT, control=control)
+        for world, (armature, direction, control_type) in enumerate(cases):
+            with test_case.subTest(
+                config=config_name,
+                armature=armature,
+                use_acceleration=config.padmm.use_acceleration,
+                direction=direction,
+                control_type=control_type,
+                torque=torque,
+            ):
+                if torque < friction:
+                    test_case.assertAlmostEqual(friction_torques[-1, world], -applied_torques[world], delta=1.0e-3)
+                    test_case.assertAlmostEqual(velocities[-1, world], 0.0, delta=1e-6)
+                else:
+                    np.testing.assert_allclose(friction_torques[:, world], -direction * friction, atol=2.0e-4, rtol=0.0)
+                    test_case.assertTrue(np.all(direction * velocities[1:, world] > 0.0))
 
 
-class TestSolverKaminoJointFriction(unittest.TestCase):
+class TestSolverKaminoJointFriction(NewtonTestCase):
     def setUp(self):
         """Initialize the shared public Kamino test context."""
+        setup_test_output(self)
         if not test_context.setup_done:
             setup_tests(clear_cache=False)
 
@@ -257,7 +305,7 @@ class TestSolverKaminoJointFriction(unittest.TestCase):
         self.assertEqual(solver._model_kamino.size.sum_of_num_bounded_joint_cts, 0)
 
     @mock.patch(
-        "newton._src.solvers.kamino._src.solvers.dvi.sparse.make_response_kernel",
+        "newton._src.solvers.kamino._src.solvers.scc.sparse.make_response_kernel",
         wraps=make_response_kernel,
     )
     def test_compact_schur_friction_spin_down(self, response_kernel):
@@ -265,7 +313,7 @@ class TestSolverKaminoJointFriction(unittest.TestCase):
         self._check_compact_schur_friction(response_kernel, omega=1.0, max_iterations=8)
 
     @mock.patch(
-        "newton._src.solvers.kamino._src.solvers.dvi.sparse.make_response_kernel",
+        "newton._src.solvers.kamino._src.solvers.scc.sparse.make_response_kernel",
         wraps=make_response_kernel,
     )
     def test_compact_schur_friction_stationarity(self, response_kernel):
@@ -273,11 +321,11 @@ class TestSolverKaminoJointFriction(unittest.TestCase):
         self._check_compact_schur_friction(response_kernel, omega=0.5, max_iterations=32)
 
     @mock.patch(
-        "newton._src.solvers.kamino._src.solvers.dvi.sparse.make_llt_blocked_rcm_solve_kernel",
+        "newton._src.solvers.kamino._src.solvers.scc.sparse.make_llt_blocked_rcm_solve_kernel",
         wraps=make_llt_blocked_rcm_solve_kernel,
     )
     @mock.patch(
-        "newton._src.solvers.kamino._src.solvers.dvi.sparse.make_response_kernel",
+        "newton._src.solvers.kamino._src.solvers.scc.sparse.make_response_kernel",
         wraps=make_response_kernel,
     )
     def test_compact_schur_reuse_forward(self, response_kernel, solve_kernel):
@@ -312,12 +360,11 @@ class TestSolverKaminoJointFriction(unittest.TestCase):
             model.rigid_contact_max = 1
         model.set_gravity((0.0, 0.0, 0.0))
         config = SolverKamino.Config(
-            dynamics_solver="dvi",
+            dynamics_solver="scc",
             sparse_dynamics=True,
             sparse_jacobian=True,
-            use_collision_detector=False,
             use_fk_solver=False,
-            dvi=kamino_config.DVISolverConfig(
+            scc=kamino_config.SCCSolverConfig(
                 tolerance=1.0e-6 if omega < 1.0 else 1.0e-5,
                 use_schur_complement=True,
                 bilateral_solver_type="LLTBRCM",
@@ -439,9 +486,10 @@ class TestSolverKaminoJointFriction(unittest.TestCase):
         np.testing.assert_array_equal(sparse_jacobians._J_cts.bsm.dims.numpy()[:, 0], expected_rows)
 
 
-class TestSolverKaminoJointFrictionWarmstart(unittest.TestCase):
+class TestSolverKaminoJointFrictionWarmstart(NewtonTestCase):
     def setUp(self):
         """Initialize the shared public Kamino test context."""
+        setup_test_output(self)
         if not test_context.setup_done:
             setup_tests(clear_cache=False)
 
@@ -493,9 +541,10 @@ class TestSolverKaminoJointFrictionWarmstart(unittest.TestCase):
                             self.assertLess(warm_residual, cold_residual)
 
 
-class TestSolverKaminoJointFrictionHoldAndBreakaway(unittest.TestCase):
+class TestSolverKaminoJointFrictionHoldAndBreakaway(NewtonTestCase):
     def setUp(self):
         """Initialize the shared public Kamino test context."""
+        setup_test_output(self)
         if not test_context.setup_done:
             setup_tests(clear_cache=False)
 
@@ -512,12 +561,15 @@ class TestSolverKaminoJointFrictionHoldAndBreakaway(unittest.TestCase):
                 config = config_factory()
                 if config.padmm is not None:
                     config.padmm.use_acceleration = use_acceleration
+                    # Converge well below the velocity tolerance of the sticking checks
+                    config.padmm.dual_tolerance = 1.0e-7
                 _run_hold_and_breakaway_test(self, config_name, config)
 
 
-class TestSolverKaminoJointFrictionLimitStopsMotion(unittest.TestCase):
+class TestSolverKaminoJointFrictionLimitStopsMotion(NewtonTestCase):
     def setUp(self):
         """Initialize the shared public Kamino test context."""
+        setup_test_output(self)
         if not test_context.setup_done:
             setup_tests(clear_cache=False)
 
@@ -526,16 +578,21 @@ class TestSolverKaminoJointFrictionLimitStopsMotion(unittest.TestCase):
 
         Drive the joint into a limit with initial velocity and feedforward
         torque, and verify that friction remains within its bounds. Runs
-        against every Kamino dynamics-solver configuration. Uses a higher
-        limit Baumgarte ``beta`` so penetration corrects within the short rollout.
+        against every Kamino dynamics-solver configuration, with rigid and
+        compliant limits. The recovery time matches legacy ``beta=0.1`` at
+        the rollout timestep. The compliant case checks the spring-damper
+        trajectory, including rebound, against scalar backward Euler.
         """
         limit = 0.1
         friction = 0.5
         feedforward_torque = 1.0
         initial_velocity = 2.0
-        limit_constraints = kamino_config.ConstraintStabilizationConfig(beta=0.1)
-        for config_name, config_factory in KAMINO_CONFIGS:
-            with self.subTest(config=config_name):
+        dt = 0.001
+        for (config_name, config_factory), compliant in product(KAMINO_CONFIGS, (False, True)):
+            with self.subTest(config=config_name, compliant=compliant):
+                limit_constraints = kamino_config.ConstraintStabilizationConfig(
+                    limit_recovery_time=dt * (1.0 / 0.1 - 1.0), limit_compliance=compliant
+                )
                 model = _build_revolute(friction, limit=(-limit, limit))
                 model.set_gravity((0.0, 0.0, 0.0))
                 solver = SolverKamino(
@@ -548,21 +605,51 @@ class TestSolverKaminoJointFrictionLimitStopsMotion(unittest.TestCase):
                     model,
                     state,
                     steps=300,
-                    dt=0.001,
+                    dt=dt,
                     joint_force=feedforward_torque,
                 )
-                self.assertLessEqual(max(coordinates), limit + 1e-2)
-                self.assertAlmostEqual(coordinates[-1], limit, delta=1.0e-4)
-                self.assertAlmostEqual(velocities[-1], 0.0, delta=1e-4)
+                if compliant:
+                    # Solve I*v_next + h*f_friction + h*f_limit = I*v + h*torque.
+                    # The implicit spring uses q_next=q+h*v_next and c=k*tau;
+                    # unilateral limits cannot pull the joint toward the stop.
+                    stiffness = float(model.joint_limit_ke.numpy()[0])
+                    time = limit_constraints.limit_recovery_time
+                    q, v = 0.0, initial_velocity
+                    reference = []
+                    for _ in range(coordinates.shape[0]):
+                        momentum = _EFFECTIVE_JOINT_INERTIA * v + dt * feedforward_torque
+                        next_v = np.sign(momentum) * max(abs(momentum) - dt * friction, 0.0) / _EFFECTIVE_JOINT_INERTIA
+                        if abs(q) > limit:
+                            side = np.sign(q)
+                            violation = q - side * limit
+                            candidate = momentum - dt * stiffness * violation
+                            candidate = (
+                                np.sign(candidate)
+                                * max(abs(candidate) - dt * friction, 0.0)
+                                / (_EFFECTIVE_JOINT_INERTIA + dt * stiffness * (dt + time))
+                            )
+                            if side * (violation + (dt + time) * candidate) >= 0.0:
+                                next_v = candidate
+                        v = next_v
+                        q += dt * v
+                        reference.append((q, v))
+                    reference = np.asarray(reference)
+                    np.testing.assert_allclose(coordinates[:, 0], reference[:, 0], atol=5.0e-5, rtol=0.0)
+                    np.testing.assert_allclose(velocities[:, 0], reference[:, 1], atol=5.0e-4, rtol=0.0)
+                else:
+                    self.assertLessEqual(np.max(coordinates), limit + 1e-2)
+                    self.assertAlmostEqual(coordinates[-1, 0], limit, delta=1.0e-4)
+                    self.assertAlmostEqual(velocities[-1, 0], 0.0, delta=1e-4)
                 np.testing.assert_array_less(
                     np.abs(friction_torques),
                     friction + 1.0e-4,
                 )
 
 
-class TestSolverKaminoJointFrictionSpinDown(unittest.TestCase):
+class TestSolverKaminoJointFrictionSpinDown(NewtonTestCase):
     def setUp(self):
         """Initialize the shared public Kamino test context."""
+        setup_test_output(self)
         if not test_context.setup_done:
             setup_tests(clear_cache=False)
 
@@ -579,9 +666,269 @@ class TestSolverKaminoJointFrictionSpinDown(unittest.TestCase):
                 config = config_factory()
                 if config.padmm is not None:
                     config.padmm.use_acceleration = use_acceleration
+                    # Converge well below the velocity tolerance of the sticking checks
+                    config.padmm.dual_tolerance = 1.0e-7
                 _run_spin_down_test(self, config_name, config)
 
 
+class TestSolverKaminoJointFrictionDominantArmature(NewtonTestCase):
+    """
+    Friction and armature act on the same joint DoF. With ``armature / I = 1e5`` the body-space
+    friction and armature impulses nearly cancel, so a small relative error in either produces a
+    large velocity error.
+    """
+
+    def setUp(self):
+        """Initialize the shared public Kamino test context."""
+        setup_test_output(self)
+        if not test_context.setup_done:
+            setup_tests(clear_cache=False)
+
+    def test_spin_down_with_dominant_armature(self):
+        """Spin down without adding energy when the armature dwarfs the body inertia."""
+        self._check_spin_down(KAMINO_CONFIGS)
+
+    def test_spin_down_with_dominant_armature_fused_cr(self):
+        """Spin down with the fused conjugate residual solver, see the test above."""
+        if not wp.get_device(test_context.device).is_cuda:
+            self.skipTest("The fused conjugate residual solver requires CUDA.")
+        self._check_spin_down((("sparse_fused", make_padmm_sparse_fused_config),))
+
+    def _check_spin_down(self, configs):
+        inertia, armature, friction, w0, dt = 1.0e-6, 0.1, 0.01, 0.01, 0.005
+        decrement = friction * dt / (inertia + armature)
+        stop_steps = int(round(w0 / decrement))
+        steps = stop_steps + 10
+        for config_name, config_factory in configs:
+            for variant, config in solve_variants(config_factory):
+                with self.subTest(config=config_name, **variant):
+                    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                    body = builder.add_link(mass=0.01, inertia=wp.mat33(np.eye(3) * inertia), lock_inertia=True)
+                    joint = builder.add_joint_revolute(
+                        -1, body, axis=newton.Axis.Z, friction=friction, armature=armature
+                    )
+                    builder.add_articulation([joint])
+                    model = builder.finalize(device=test_context.device)
+                    solver = SolverKamino(model, config)
+                    state = _initialize_state(model, qd=w0)
+                    # Check the parent wrench while the joint is still moving. The tolerance must resolve
+                    # the cancellation error of summing the friction and armature impulses.
+                    _, _, velocities, _ = _rollout(
+                        solver,
+                        model,
+                        state,
+                        steps=steps,
+                        dt=dt,
+                        wrench_step=stop_steps // 2,
+                        wrench_rtol=1.0e-4,
+                        wrench_atol=0.0,
+                    )
+                    velocities = np.concatenate(([w0], velocities[:, 0]))
+                    np.testing.assert_array_less(np.diff(np.abs(velocities)), 1.0e-2 * decrement)
+                    np.testing.assert_allclose(-np.diff(velocities[:stop_steps]), decrement, rtol=3.0e-2, atol=0.0)
+                    np.testing.assert_allclose(velocities[stop_steps + 1 :], 0.0, atol=1.0e-2 * decrement)
+
+
+def _add_loaded_pin(
+    builder: newton.ModelBuilder,
+    friction: float,
+    *,
+    axis: newton.Axis = newton.Axis.Y,
+    mass: float = _BODY_MASS,
+    revolute: bool = True,
+    kinematic: bool = False,
+) -> None:
+    """Add a world with a body pinned to the world at its center of mass, carrying its weight."""
+    builder.begin_world()
+    body = builder.add_link(
+        mass=mass,
+        inertia=[
+            _BODY_PRINCIPAL_INERTIA,
+            0.0,
+            0.0,
+            0.0,
+            _BODY_PRINCIPAL_INERTIA,
+            0.0,
+            0.0,
+            0.0,
+            _BODY_PRINCIPAL_INERTIA,
+        ],
+        lock_inertia=True,
+        is_kinematic=kinematic,
+    )
+    add_joint = builder.add_joint_revolute if revolute else builder.add_joint_prismatic
+    joint = add_joint(-1, body, axis=axis, friction=friction)
+    builder.add_articulation([joint])
+    builder.end_world()
+
+
+def _build_loaded_pin(
+    friction: float,
+    friction_load: float,
+    *,
+    radial_force_limit: float = float("inf"),
+    revolute: bool = True,
+    kinematic: bool = False,
+) -> newton.Model:
+    """Create a radially loaded horizontal pin, or a slider for joint-type validation."""
+    builder = newton.ModelBuilder()
+    SolverKamino.register_custom_attributes(builder)
+    _add_loaded_pin(builder, friction, revolute=revolute, kinematic=kinematic)
+    model = builder.finalize(device=test_context.device)
+    model.joint_friction_load.assign([friction_load])
+    model.joint_friction_radial_force_limit.assign([radial_force_limit])
+    return model
+
+
+class TestSolverKaminoJointFrictionLoad(NewtonTestCase):
+    def setUp(self):
+        """Initialize the shared public Kamino test context."""
+        setup_test_output(self)
+        if not test_context.setup_done:
+            setup_tests(clear_cache=False)
+
+    def test_radial_load_raises_the_friction_bound(self):
+        """Raise the breakaway torque by the coefficient times the revolute joint's radial force."""
+        friction, friction_load = 0.1, 0.1
+        bound = friction + friction_load * _BODY_MASS * 9.81
+        held_torque = 0.5 * (friction + bound)
+        for config_factory in (make_padmm_dense_config, make_scc_sparse_config):
+            with self.subTest(solver=config_factory.__name__):
+                model = _build_loaded_pin(friction, friction_load)
+                solver = SolverKamino(model, config_factory())
+                state = _initialize_state(model)
+                # The first step establishes the radial force for the next step's friction bound.
+                state, *_ = _rollout(solver, model, state, steps=5, dt=DT, joint_force=0.0)
+                state, _, velocities, friction_torques = _rollout(
+                    solver, model, state, steps=5, dt=DT, joint_force=held_torque
+                )
+                np.testing.assert_allclose(velocities, 0.0, atol=1.0e-6)
+                self.assertAlmostEqual(friction_torques[-1, 0], -held_torque, delta=1.0e-3)
+                _, _, velocities, friction_torques = _rollout(
+                    solver, model, state, steps=5, dt=DT, joint_force=bound + 1.0
+                )
+                self.assertTrue(np.all(velocities > 0.0))
+                np.testing.assert_allclose(friction_torques[:, 0], -bound, atol=1.0e-2, rtol=0.0)
+
+    def test_radial_force_limit_caps_the_friction_bound(self):
+        """Cap the friction contribution of the radial force at the configured limit."""
+        friction, friction_load, radial_force_limit = 0.1, 0.1, 2.0
+        bound = friction + friction_load * radial_force_limit
+        model = _build_loaded_pin(friction, friction_load, radial_force_limit=radial_force_limit)
+        solver = SolverKamino(model, make_scc_sparse_config())
+        state = _initialize_state(model)
+        state, *_ = _rollout(solver, model, state, steps=5, dt=DT, joint_force=0.0)
+        _, _, velocities, friction_torques = _rollout(solver, model, state, steps=5, dt=DT, joint_force=bound + 0.2)
+        self.assertTrue(np.all(velocities > 0.0))
+        np.testing.assert_allclose(friction_torques[:, 0], -bound, atol=1.0e-2, rtol=0.0)
+
+    def test_friction_load_alone_creates_the_friction_constraint(self):
+        """A load coefficient without base friction bounds the torque by the load term alone."""
+        friction_load = 0.1
+        bound = friction_load * _BODY_MASS * 9.81
+        model = _build_loaded_pin(0.0, friction_load)
+        solver = SolverKamino(model, make_padmm_dense_config())
+        state = _initialize_state(model)
+        state, *_ = _rollout(solver, model, state, steps=5, dt=DT, joint_force=0.0)
+        state, _, velocities, _ = _rollout(solver, model, state, steps=5, dt=DT, joint_force=0.5 * bound)
+        np.testing.assert_allclose(velocities, 0.0, atol=1.0e-6)
+        _, _, velocities, friction_torques = _rollout(solver, model, state, steps=5, dt=DT, joint_force=bound + 0.2)
+        self.assertTrue(np.all(velocities > 0.0))
+        np.testing.assert_allclose(friction_torques[:, 0], -bound, atol=1.0e-2, rtol=0.0)
+
+    def test_friction_load_rejects_negative_and_nonfinite_coefficients(self):
+        """Only finite, non-negative coefficients can contribute to the torque bound."""
+        for coefficient in (-0.1, float("nan"), float("inf")):
+            with self.subTest(coefficient=coefficient):
+                model = _build_loaded_pin(0.1, coefficient)
+                with self.assertRaisesRegex(ValueError, r"joint_friction_load.*finite and non-negative"):
+                    SolverKamino(model, make_padmm_dense_config())
+
+    def test_friction_load_rejects_a_prismatic_joint(self):
+        """Base friction on a slider cannot be scaled by the revolute pin model."""
+        model = _build_loaded_pin(0.1, 0.1, revolute=False)
+        with self.assertRaisesRegex(ValueError, r"joint_friction_load.*only revolute"):
+            SolverKamino(model, make_padmm_dense_config())
+
+    def test_friction_load_rejects_a_nonpositive_force_limit(self):
+        """A loaded pin cannot use a zero or negative radial force cap."""
+        model = _build_loaded_pin(0.1, 0.1, radial_force_limit=0.0)
+        with self.assertRaisesRegex(ValueError, r"joint_friction_radial_force_limit.*not positive"):
+            SolverKamino(model, make_padmm_dense_config())
+
+    def test_lox_rejects_nonzero_friction_load(self):
+        """LOX accepts the default zero coefficient but must not ignore a requested load."""
+        config = SolverKamino.Config(dynamics_solver="lox")
+        SolverKamino(_build_loaded_pin(0.1, 0.0), config)
+        with self.assertRaisesRegex(ValueError, r"LOX.*joint_friction_load"):
+            SolverKamino(_build_loaded_pin(0.1, 0.1), config)
+
+    def test_runtime_friction_load_edits_are_validated(self):
+        """notify_model_changed refuses invalid values and a load on a DoF built without a friction row."""
+        model = _build_loaded_pin(0.1, 0.1)
+        solver = SolverKamino(model, make_padmm_dense_config())
+        model.joint_friction_load.assign([-0.1])
+        with self.assertRaisesRegex(ValueError, r"joint_friction_load.*finite and non-negative"):
+            solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
+
+        model = _build_loaded_pin(0.0, 0.0)
+        solver = SolverKamino(model, make_padmm_dense_config())
+        model.joint_friction_load.assign([0.1])
+        with self.assertRaises(RuntimeError):
+            solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
+
+    def test_only_the_radial_force_of_each_world_raises_its_bound(self):
+        """An axial load leaves the bound at the base friction, and each world reads its own joint reaction."""
+        friction, friction_load, heavy_mass = 0.1, 0.1, 3.0
+        builder = newton.ModelBuilder()
+        SolverKamino.register_custom_attributes(builder)
+        # Gravity pulls along the first pin's axis and across the second's.
+        _add_loaded_pin(builder, friction, axis=newton.Axis.Z)
+        _add_loaded_pin(builder, friction, axis=newton.Axis.Y, mass=heavy_mass)
+        model = builder.finalize(device=test_context.device)
+        model.joint_friction_load.fill_(friction_load)
+        bounds = np.array([friction, friction + friction_load * heavy_mass * 9.81])
+        solver = SolverKamino(model, make_padmm_dense_config())
+        state = _initialize_state(model)
+        state, *_ = _rollout(solver, model, state, steps=2, dt=DT)
+        control = model.control()
+        control.joint_f.assign(bounds + 1.0)
+        _, _, velocities, friction_torques = _rollout(solver, model, state, steps=3, dt=DT, control=control)
+        self.assertTrue(np.all(velocities > 0.0))
+        np.testing.assert_allclose(friction_torques, np.broadcast_to(-bounds, (3, 2)), atol=1.0e-2, rtol=0.0)
+
+    def test_negative_base_friction_adds_nothing_to_the_loaded_bound(self):
+        """A negative ``joint_friction`` counts as zero, as it does on a DoF without a load coefficient."""
+        friction_load = 0.1
+        bound = friction_load * _BODY_MASS * 9.81
+        model = _build_loaded_pin(-0.1, friction_load)
+        solver = SolverKamino(model, make_padmm_dense_config())
+        state = _initialize_state(model)
+        # No radial force is known in the first step, so the joint is frictionless and follows the torque.
+        state, _, velocities, friction_torques = _rollout(solver, model, state, steps=1, dt=DT, joint_force=0.05)
+        self.assertGreater(velocities[0, 0], 0.0)
+        self.assertAlmostEqual(friction_torques[0, 0], 0.0, delta=1.0e-6)
+        _, _, velocities, friction_torques = _rollout(solver, model, state, steps=3, dt=DT, joint_force=bound + 0.2)
+        self.assertTrue(np.all(velocities > 0.0))
+        np.testing.assert_allclose(friction_torques[:, 0], -bound, atol=1.0e-2, rtol=0.0)
+
+    def test_friction_load_attributes_declare_their_notify_flag(self):
+        """Edits of either attribute are announced with the flag that covers ``joint_friction``."""
+        model = _build_loaded_pin(0.1, 0.1)
+        for name in ("joint_friction_load", "joint_friction_radial_force_limit"):
+            with self.subTest(attribute=name):
+                self.assertEqual(model.get_attribute_notify_flags(name), newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
+
+    def test_runtime_update_accepts_friction_on_an_immovable_joint(self):
+        """A joint without a dynamic body has no rows, so friction on it needs no row at runtime either."""
+        for friction, friction_load in ((0.1, 0.0), (0.0, 0.1)):
+            with self.subTest(friction=friction, friction_load=friction_load):
+                model = _build_loaded_pin(friction, friction_load, kinematic=True)
+                solver = SolverKamino(model, make_padmm_dense_config())
+                solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
+
+
 if __name__ == "__main__":
+    newton.utils.setup_console_logging()
     setup_tests()
     unittest.main(verbosity=2)

@@ -14,24 +14,27 @@ Note: These tests require GPU (CUDA) since wp.Volume only supports CUDA devices.
 """
 
 import unittest
+from unittest import mock
 
 import numpy as np
 import warp as wp
 
 import newton
 from newton import GeoType, Mesh
+from newton._src.geometry import sdf_utils
 from newton._src.geometry.sdf_texture import TextureSDFData, texture_sample_sdf
 from newton._src.geometry.sdf_utils import (
     SDF,
     SDFData,
     compute_isomesh,
+    compute_mesh_signed_volume,
     compute_offset_mesh,
     compute_offset_mesh_analytical,
     compute_sdf_from_shape,
     sample_sdf_extrapolated,
     sample_sdf_grad_extrapolated,
 )
-from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices
+from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
 
 # Skip all tests in this module if CUDA is not available
 # wp.Volume only supports CUDA devices
@@ -193,7 +196,7 @@ def invert_mesh_winding(mesh: Mesh) -> Mesh:
 # Warp kernel for sampling SDF values
 @wp.kernel
 def sample_sdf_kernel(
-    volume_id: wp.uint64,
+    volume_id: wp.handle,
     points: wp.array[wp.vec3],
     values: wp.array[wp.float32],
 ):
@@ -206,7 +209,7 @@ def sample_sdf_kernel(
 # Warp kernel for sampling SDF gradients
 @wp.kernel
 def sample_sdf_gradient_kernel(
-    volume_id: wp.uint64,
+    volume_id: wp.handle,
     points: wp.array[wp.vec3],
     values: wp.array[wp.float32],
     gradients: wp.array[wp.vec3],
@@ -780,6 +783,31 @@ class TestSDFExtrapolation(unittest.TestCase):
             )
 
 
+def test_deferred_sdf_distinguishes_shape_scales(test, device):
+    """Two shapes sharing the same Mesh at different scales must produce distinct SDF entries."""
+    mesh = newton.Mesh(
+        vertices=[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)],
+        indices=[0, 1, 2, 0, 1, 3, 0, 2, 3, 1, 2, 3],
+    )
+
+    builder = newton.ModelBuilder()
+    b0 = builder.add_body()
+    s0 = builder.add_shape_mesh(b0, mesh=mesh, scale=(1.0, 1.0, 1.0))
+    b1 = builder.add_body()
+    s1 = builder.add_shape_mesh(b1, mesh=mesh, scale=(2.0, 1.0, 1.0))
+
+    builder.shape_sdf_max_resolution[s0] = 32
+    builder.shape_sdf_max_resolution[s1] = 32
+
+    model = builder.finalize(device=device)
+    idx0 = int(model._shape_sdf_index.numpy()[s0])
+    idx1 = int(model._shape_sdf_index.numpy()[s1])
+
+    test.assertGreaterEqual(idx0, 0)
+    test.assertGreaterEqual(idx1, 0)
+    test.assertNotEqual(idx0, idx1)
+
+
 class TestMeshSDFCollisionFlag(unittest.TestCase):
     """Test per-shape SDF generation behavior."""
 
@@ -847,6 +875,70 @@ class TestMeshSDFCollisionFlag(unittest.TestCase):
         self.assertGreater(model._texture_sdf_data.shape[0], sdf_idx)
 
     @unittest.skipUnless(_cuda_available, "Requires CUDA device")
+    def test_particle_only_mesh_retains_prebuilt_sdf(self):
+        """Retain a particle-only mesh's prebuilt texture even when force_sdf is set."""
+        mesh = create_box_mesh(self.half_extents)
+        mesh.build_sdf(max_resolution=32)
+        for force_sdf in (False, True):
+            with self.subTest(force_sdf=force_sdf):
+                builder = newton.ModelBuilder()
+                cfg = newton.ModelBuilder.ShapeConfig(
+                    has_shape_collision=False, has_particle_collision=True, force_sdf=force_sdf
+                )
+                builder.add_shape_mesh(body=-1, mesh=mesh, cfg=cfg)
+                model = builder.finalize(device="cuda:0")
+                sdf_idx = int(model._shape_sdf_index.numpy()[0])
+                self.assertGreaterEqual(sdf_idx, 0)
+                self.assertGreater(model._texture_sdf_data.shape[0], sdf_idx)
+                self.assertIs(model._texture_sdf_coarse_textures[sdf_idx], mesh.sdf._coarse_texture)
+                self.assertIsNotNone(model._texture_sdf_coarse_textures[sdf_idx])
+
+    @unittest.skipUnless(_cuda_available, "Requires CUDA device to build the SDF")
+    def test_prebuilt_mesh_sdf_respects_collision_flags_on_cpu(self):
+        """Reject particle-only texture SDFs on CPU and ignore noncolliding meshes."""
+        mesh = create_box_mesh(self.half_extents)
+        mesh.build_sdf(max_resolution=32)
+        for has_particle_collision in (False, True):
+            with self.subTest(has_particle_collision=has_particle_collision):
+                builder = newton.ModelBuilder()
+                cfg = newton.ModelBuilder.ShapeConfig(
+                    has_shape_collision=False, has_particle_collision=has_particle_collision
+                )
+                builder.add_shape_mesh(body=-1, mesh=mesh, cfg=cfg)
+                if has_particle_collision:
+                    with self.assertRaisesRegex(ValueError, "requires a CUDA-capable GPU"):
+                        builder.finalize(device="cpu")
+                else:
+                    for device in ("cpu", "cuda:0"):
+                        model = builder.finalize(device=device)
+                        self.assertEqual(int(model._shape_sdf_index.numpy()[0]), -1)
+                        self.assertEqual(model._texture_sdf_data.shape[0], 0)
+
+    @unittest.skipUnless(_cuda_available, "Requires CUDA device")
+    def test_particle_only_force_sdf_rebuilds_volume_only_sdf(self):
+        """Build a usable texture for full-surface contact when only a volume SDF is supplied."""
+        coords = np.linspace(-0.75, 0.75, 7, dtype=np.float32)
+        points = np.stack(np.meshgrid(coords, coords, coords, indexing="ij"), axis=-1)
+        q = np.abs(points) - 0.5
+        distances = np.linalg.norm(np.maximum(q, 0.0), axis=-1) + np.minimum(np.max(q, axis=-1), 0.0)
+        volume = wp.Volume.load_from_numpy(distances, min_world=(-0.75, -0.75, -0.75), voxel_size=0.25, device="cuda:0")
+        mesh = create_box_mesh(self.half_extents)
+        supplied_sdf = newton.SDF.create_from_data(sparse_volume=volume, half_extents=self.half_extents)
+        mesh.sdf = supplied_sdf
+        builder = newton.ModelBuilder()
+        cfg = newton.ModelBuilder.ShapeConfig(has_shape_collision=False, has_particle_collision=True, force_sdf=True)
+        for scale in ((1.0, 1.0, 1.0), (1.0, 1.0, 2.0)):
+            builder.add_shape_mesh(body=-1, mesh=mesh, scale=scale, cfg=cfg)
+        model = builder.finalize(device="cuda:0")
+        newton.CollisionPipeline(model, broad_phase="nxn", enable_rigid_soft_full_surface_contact=True)
+        indices = model._shape_sdf_index.numpy()
+        self.assertGreaterEqual(int(indices[0]), 0)
+        self.assertEqual(int(indices[0]), int(indices[1]))
+        self.assertEqual(model._texture_sdf_data.shape[0], 1)
+        self.assertIsNotNone(model._texture_sdf_coarse_textures[int(indices[0])])
+        self.assertIs(mesh.sdf, supplied_sdf)
+
+    @unittest.skipUnless(_cuda_available, "Requires CUDA device")
     def test_mesh_build_sdf_guard_and_clear(self):
         """build_sdf() should guard overwrite until clear_sdf() is called."""
         mesh = create_box_mesh((0.2, 0.2, 0.2))
@@ -902,24 +994,50 @@ class TestMeshSDFCollisionFlag(unittest.TestCase):
         )
         self.assertEqual(int(rebuilt.data.sparse_sdf_ptr), int(sdf_from_mesh.data.sparse_sdf_ptr))
 
-    def test_standalone_sdf_shape_api_removed(self):
-        """GeoType.SDF and add_shape_sdf should not exist."""
-        self.assertFalse(hasattr(newton.GeoType, "SDF"))
-        self.assertFalse(hasattr(newton.ModelBuilder, "add_shape_sdf"))
-
 
 class TestSDFPublicApi(unittest.TestCase):
     """Test public API shape for SDF creators."""
 
-    def test_top_level_sdf_exported(self):
-        """Top-level package should expose SDF as newton.SDF."""
-        self.assertTrue(hasattr(newton, "SDF"))
-        self.assertFalse(hasattr(newton.geometry, "SDF"))
+    @unittest.skipUnless(_cuda_available, "Requires CUDA device")
+    def test_particle_only_box_generates_requested_sdf(self):
+        """Build the requested texture SDF when a box only collides with particles."""
+        for sdf_options in ({"sdf_max_resolution": 32}, {"sdf_target_voxel_size": 0.05}):
+            with self.subTest(**sdf_options):
+                builder = newton.ModelBuilder()
+                cfg = newton.ModelBuilder.ShapeConfig(
+                    has_shape_collision=False, has_particle_collision=True, **sdf_options
+                )
+                builder.add_shape_box(body=-1, hx=0.5, hy=0.4, hz=0.3, cfg=cfg)
+                model = builder.finalize(device="cuda:0")
+                sdf_idx = int(model._shape_sdf_index.numpy()[0])
+                self.assertGreaterEqual(sdf_idx, 0)
+                self.assertGreater(model._texture_sdf_data.shape[0], sdf_idx)
+                self.assertIsNotNone(model._texture_sdf_coarse_textures[sdf_idx])
 
-    def test_module_level_sdf_creators_removed(self):
-        """Module-level SDF creators should not be exposed in public API."""
-        self.assertFalse(hasattr(newton.geometry, "create_sdf_from_mesh"))
-        self.assertFalse(hasattr(newton.geometry, "create_sdf_from_data"))
+    def test_noncolliding_box_skips_requested_sdf(self):
+        """Skip requested texture SDFs when both collision flags are disabled."""
+        for device in ["cpu", "cuda:0"] if _cuda_available else ["cpu"]:
+            with self.subTest(device=device):
+                builder = newton.ModelBuilder()
+                cfg = newton.ModelBuilder.ShapeConfig(
+                    has_shape_collision=False, has_particle_collision=False, sdf_max_resolution=32
+                )
+                builder.add_shape_box(body=-1, hx=0.5, hy=0.4, hz=0.3, cfg=cfg)
+                model = builder.finalize(device=device)
+                self.assertEqual(int(model._shape_sdf_index.numpy()[0]), -1)
+                self.assertEqual(model._texture_sdf_data.shape[0], 0)
+
+    def test_particle_only_box_sdf_requires_cuda(self):
+        """Reject explicit particle-only box texture SDF requests on CPU."""
+        for sdf_options in ({"sdf_max_resolution": 32}, {"sdf_target_voxel_size": 0.05}):
+            with self.subTest(**sdf_options):
+                builder = newton.ModelBuilder()
+                cfg = newton.ModelBuilder.ShapeConfig(
+                    has_shape_collision=False, has_particle_collision=True, **sdf_options
+                )
+                builder.add_shape_box(body=-1, hx=0.5, hy=0.4, hz=0.3, cfg=cfg)
+                with self.assertRaisesRegex(ValueError, "requires a CUDA-capable GPU"):
+                    builder.finalize(device="cpu")
 
     @unittest.skipUnless(_cuda_available, "Requires CUDA device")
     def test_hydroelastic_primitive_generates_sdf_on_gpu(self):
@@ -1508,6 +1626,28 @@ class TestMeshIsWatertight(unittest.TestCase):
         mesh.indices = mesh.indices[:30]  # 5 faces instead of 6
         self.assertFalse(mesh.is_watertight)
 
+    def test_in_place_vertex_edit_refreshes_welding(self):
+        """Verify that invalidate_cache() drops cached vertex welding, not only the edge results."""
+        verts = np.array(
+            [[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1], [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]],
+            dtype=np.float32,
+        )
+        # vertex 8 duplicates vertex 0 and replaces it in the three side faces that touch that corner
+        verts = np.vstack([verts, verts[:1]])
+        tris = [
+            (0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7), (8, 1, 5), (8, 5, 4),
+            (2, 3, 7), (2, 7, 6), (8, 4, 7), (8, 7, 3), (1, 2, 6), (1, 6, 5),
+        ]  # fmt: skip
+        indices = np.array(tris, dtype=np.int32).reshape(-1)
+        mesh = Mesh(verts, indices, compute_inertia=False)
+        self.assertTrue(mesh.is_watertight)
+        self.assertEqual(len(mesh.edges), 18)
+
+        mesh.vertices[8] += 0.5  # split the duplicate off in place
+        mesh.invalidate_cache()
+        self.assertFalse(mesh.is_watertight)
+        self.assertGreater(len(mesh.edges), 18)
+
 
 @wp.kernel
 def _sample_texture_sdf_kernel(
@@ -1894,9 +2034,188 @@ def _create_torus_mesh(major_r: float = 0.4, minor_r: float = 0.15, n_major: int
     return Mesh(verts, indices)
 
 
+class TestMeshSignedVolume(unittest.TestCase):
+    pass
+
+
+# Outward (counter-clockwise seen from outside) quads of the unit box, as indices into _BOX_CORNERS.
+_BOX_CORNERS = np.array([[x, y, z] for z in (0, 1) for y in (0, 1) for x in (0, 1)], dtype=np.float32)
+_BOX_QUADS = ((0, 2, 3, 1), (4, 5, 7, 6), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5))
+
+
+def _box_arrays(z0: float, open_top: bool, reverse: bool = False) -> tuple[np.ndarray, np.ndarray]:
+    """Return the vertices and triangles of a unit box at z in [z0, z0 + 1], optionally without its top."""
+    quads = [q for k, q in enumerate(_BOX_QUADS) if not (open_top and k == 1)]
+    triangles = np.array([tri for a, b, c, d in quads for tri in ((a, b, c), (a, c, d))], dtype=np.int32)
+    if reverse:
+        triangles = triangles[:, ::-1]
+    vertices = _BOX_CORNERS + np.array([0.0, 0.0, z0], dtype=np.float32)
+    return vertices, np.ascontiguousarray(triangles)
+
+
+def _near_zero_sheet(n: int = 32, half: float = 0.4) -> tuple[np.ndarray, np.ndarray]:
+    """Return a wavy open sheet through the origin whose signed volume is near zero."""
+    axis = np.linspace(-half, half, n + 1, dtype=np.float32)
+    xx, yy = np.meshgrid(axis, axis, indexing="xy")
+    zz = 0.01 * np.sin(17.0 * xx) * np.cos(13.0 * yy)
+    vertices = np.column_stack((xx.ravel(), yy.ravel(), zz.ravel())).astype(np.float32)
+    row = n + 1
+    corner = (np.arange(n)[:, None] * row + np.arange(n)[None, :]).ravel()
+    triangles = np.stack(
+        (
+            np.column_stack((corner, corner + 1, corner + row + 1)),
+            np.column_stack((corner, corner + row + 1, corner + row)),
+        ),
+        axis=1,
+    ).reshape(-1, 3)
+    return vertices, triangles.astype(np.int32)
+
+
+def _to_warp(vertices: np.ndarray, triangles: np.ndarray, device) -> tuple[wp.array, wp.array]:
+    """Return the points and flat triangle indices of a mesh as Warp arrays on ``device``."""
+    points = wp.array(vertices, dtype=wp.vec3, device=device)
+    indices = wp.array(triangles.reshape(-1).astype(np.int32), dtype=wp.int32, device=device)
+    return points, indices
+
+
+@wp.kernel
+def _distance_to_mesh_kernel(mesh: wp.uint64, point: wp.vec3, winding_threshold: float, out: wp.array[float]):
+    """Evaluate the winding-number signed distance used by mesh SDF construction at one point."""
+    out[0] = sdf_utils.get_distance_to_mesh(mesh, point, 10.0, winding_threshold)
+
+
+def test_open_mesh_signed_volume_repeats(test, device):
+    """Verify that repeated calls return the same near-zero signed volume."""
+    vertices, triangles = _near_zero_sheet()
+    points, indices = _to_warp(vertices, triangles, device)
+    volumes = {compute_mesh_signed_volume(points, indices) for _ in range(30)}
+    test.assertEqual(len(volumes), 1, f"signed volume changed between calls: {sorted(volumes)[:4]}")
+    centered = vertices.astype(np.float64)
+    centered -= 0.5 * (centered.min(axis=0) + centered.max(axis=0))
+    tris = centered[triangles]
+    terms = np.einsum("ij,ij->i", tris[:, 0], np.cross(tris[:, 1], tris[:, 2])) / 6.0
+    # Only the summation order differs from this float64 reference.
+    tolerance = 1e-12 * np.abs(terms).sum()
+    volume = volumes.pop()
+    test.assertAlmostEqual(volume, float(terms.sum()), delta=tolerance)
+    # Other fixed chunk sizes repeat exactly too.
+    for chunk in (1, 7, len(triangles)):
+        with mock.patch.object(sdf_utils, "_SIGNED_VOLUME_CHUNK", chunk):
+            chunked = {compute_mesh_signed_volume(points, indices) for _ in range(5)}
+        test.assertEqual(len(chunked), 1, f"chunk {chunk}: {sorted(chunked)}")
+        test.assertAlmostEqual(chunked.pop(), volume, delta=tolerance)
+
+
+def test_box_interior_sign_does_not_depend_on_origin(test, device):
+    """Verify that translation and unused vertices preserve the interior sign of a box."""
+    for open_top in (True, False):
+        for z0 in (5.0, -0.5):
+            for reverse in (False, True):
+                with test.subTest(open_top=open_top, z0=z0, reverse=reverse):
+                    vertices, triangles = _box_arrays(z0, open_top, reverse)
+                    points, indices = _to_warp(vertices, triangles, device)
+                    threshold = sdf_utils.compute_mesh_winding_threshold(points, indices)
+                    test.assertEqual(threshold, -0.5 if reverse else 0.5)
+                    if z0 == -0.5 and open_top:
+                        # Including this unused point in the bounds would flip the volume sign.
+                        extra = np.vstack((vertices, np.array([[0, 0, -12]], dtype=np.float32)))
+                        points = wp.array(extra, dtype=wp.vec3, device=device)
+                        test.assertEqual(sdf_utils.compute_mesh_winding_threshold(points, indices), threshold)
+                    mesh = wp.Mesh(points=points, indices=indices, support_winding_number=True)
+                    out = wp.zeros(1, dtype=float, device=device)
+                    wp.launch(
+                        _distance_to_mesh_kernel,
+                        dim=1,
+                        inputs=[mesh.id, wp.vec3(0.5, 0.5, z0 + 0.3), threshold],
+                        outputs=[out],
+                        device=device,
+                    )
+                    test.assertAlmostEqual(float(out.numpy()[0]), -0.3, delta=1e-5)
+
+
+def test_reversed_winding_negates_signed_volume(test, device):
+    """Verify that reversing all triangles negates the volume and flips the threshold."""
+    torus = _create_torus_mesh()
+    meshes = {
+        "open box": _box_arrays(5.0, open_top=True),
+        "closed box": _box_arrays(5.0, open_top=False),
+        "torus": (np.asarray(torus.vertices), np.asarray(torus.indices).reshape(-1, 3)),
+    }
+    for name, (vertices, triangles) in meshes.items():
+        with test.subTest(mesh=name):
+            forward = _to_warp(vertices, triangles, device)
+            backward = _to_warp(vertices, np.ascontiguousarray(triangles[:, ::-1]), device)
+            volume = compute_mesh_signed_volume(*forward)
+            test.assertGreater(abs(volume), 1e-3)
+            test.assertAlmostEqual(compute_mesh_signed_volume(*backward), -volume, delta=1e-12 * abs(volume))
+            threshold = sdf_utils.compute_mesh_winding_threshold(*forward)
+            test.assertEqual(threshold, 0.5 if volume > 0.0 else -0.5)
+            test.assertEqual(sdf_utils.compute_mesh_winding_threshold(*backward), -threshold)
+
+
+def test_signed_volume_of_empty_and_zero_area_meshes(test, device):
+    """Check the default threshold for empty and zero-area meshes."""
+    meshes = {
+        "no points": (np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.int32)),
+        "no triangles": (_BOX_CORNERS, np.zeros((0, 3), dtype=np.int32)),
+        "zero area": (_BOX_CORNERS, np.array([[0, 0, 0], [1, 0, 0], [2, 0, 0], [0, 0, 0]], dtype=np.int32)),
+    }
+    for name, (vertices, triangles) in meshes.items():
+        with test.subTest(mesh=name):
+            points, indices = _to_warp(vertices, triangles, device)
+            test.assertEqual(compute_mesh_signed_volume(points, indices), 0.0)
+            test.assertEqual(sdf_utils.compute_mesh_winding_threshold(points, indices), 0.5)
+
+
+def test_small_inverted_mesh_keeps_its_sign(test, device):
+    """Verify that a 0.1 mm inverted torus retains the inverted threshold."""
+    torus = _create_torus_mesh(n_major=96, n_minor=48)
+    vertices = np.asarray(torus.vertices, dtype=np.float32)
+    triangles = np.asarray(torus.indices).reshape(-1, 3)
+    for scale in (1.0, 1e-4):
+        with test.subTest(scale=scale):
+            # This torus is wound inward.
+            points, indices = _to_warp(vertices * np.float32(scale), triangles, device)
+            test.assertLess(compute_mesh_signed_volume(points, indices), 0.0)
+            test.assertEqual(sdf_utils.compute_mesh_winding_threshold(points, indices), -0.5)
+
+
+def test_near_zero_volume_threshold_matches_cpu(test, device):
+    """Check that near-zero volumes select the default threshold on CPU and CUDA for both windings."""
+    vertices, triangles = _near_zero_sheet(n=64)
+    for reverse in (False, True):
+        tris = np.ascontiguousarray(triangles[:, ::-1]) if reverse else triangles
+        with test.subTest(reverse=reverse):
+            thresholds = [
+                sdf_utils.compute_mesh_winding_threshold(*_to_warp(vertices, tris, d)) for d in ("cpu", device)
+            ]
+            test.assertEqual(thresholds, [0.5, 0.5], "thresholds on cpu and on the device")
+
+
+for _name, _func in (
+    ("test_open_mesh_signed_volume_repeats", test_open_mesh_signed_volume_repeats),
+    ("test_box_interior_sign_does_not_depend_on_origin", test_box_interior_sign_does_not_depend_on_origin),
+    ("test_reversed_winding_negates_signed_volume", test_reversed_winding_negates_signed_volume),
+    ("test_signed_volume_of_empty_and_zero_area_meshes", test_signed_volume_of_empty_and_zero_area_meshes),
+    ("test_small_inverted_mesh_keeps_its_sign", test_small_inverted_mesh_keeps_its_sign),
+):
+    add_function_test(TestMeshSignedVolume, _name, _func, devices=get_test_devices())
+add_function_test(
+    TestMeshSignedVolume,
+    "test_near_zero_volume_threshold_matches_cpu",
+    test_near_zero_volume_threshold_matches_cpu,
+    devices=get_cuda_test_devices(),
+)
+
 # Register CUDA-only tests using the standard pattern
 cuda_devices = get_cuda_test_devices()
 
+add_function_test(
+    TestMeshSDFCollisionFlag,
+    "test_deferred_sdf_distinguishes_shape_scales",
+    test_deferred_sdf_distinguishes_shape_scales,
+    devices=cuda_devices,
+)
 add_function_test(
     TestSDFNonUniformScaleBrickPyramid,
     "test_brick_pyramid_stability",

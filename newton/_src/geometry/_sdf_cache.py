@@ -78,8 +78,9 @@ Schema versioning
 -----------------
 
 Bump :data:`CACHE_FORMAT_VERSION` whenever the cooked dictionary's
-shape, dtypes, or quantization conventions change.  Existing on-disk
-caches are then transparently invalidated and recooked.
+shape, dtypes, or quantization conventions change, or when the same
+inputs can cook to different values.  Existing on-disk caches are then
+transparently invalidated and recooked.
 """
 
 from __future__ import annotations
@@ -92,7 +93,7 @@ import os
 import secrets
 import zipfile
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -101,13 +102,18 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 
-CACHE_FORMAT_VERSION: int = 2
+CACHE_FORMAT_VERSION: int = 3
 """Version of the on-disk cooked-SDF cache format.
 
 Bump when the dictionary returned by
 :func:`newton._src.geometry.sdf_texture.build_sparse_sdf_from_mesh`
-changes shape, dtypes, or quantization meaning.  Existing cache files
-become invalid and are transparently re-cooked.
+changes shape, dtypes, or quantization meaning, or when the same inputs
+can cook to different values.  Existing cache files become invalid and
+are transparently re-cooked.
+
+Version 3: the winding threshold's sign comes from a fixed-order float64
+signed volume about the center of the mesh bounds, with a tolerance band
+that selects the default sign; version 2 cooks could hold the other sign.
 """
 
 
@@ -409,7 +415,7 @@ def save_sparse_data(
         newton_version if newton_version is not None else _resolve_newton_version(),
         dtype=np.str_,
     )
-    arrays[_CREATED_UTC_KEY] = np.asarray(datetime.now(timezone.utc).isoformat(), dtype=np.str_)
+    arrays[_CREATED_UTC_KEY] = np.asarray(datetime.now(UTC).isoformat(), dtype=np.str_)
 
     # ``np.savez`` appends ``.npz`` to its target, so the tmp path must
     # already end in ``.npz`` for the post-save ``os.replace`` to find
@@ -485,7 +491,7 @@ def try_load_sparse_data(
         with npz_path.open("rb") as cache_file, np.load(cache_file, allow_pickle=False) as npz:
             embedded = int(_require_array(npz, _VERSION_KEY, np.dtype(np.int32), ()).item())
             if embedded != CACHE_FORMAT_VERSION:
-                logger.info(
+                logger.debug(
                     "SDF cache: embedded version %d != %d, treating as miss (%s)",
                     embedded,
                     CACHE_FORMAT_VERSION,

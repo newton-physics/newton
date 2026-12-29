@@ -11,6 +11,8 @@ from urllib.request import urlopen
 
 import numpy as np
 
+from ..exceptions import NewtonWarning
+
 _texture_url_cache: dict[str, bytes] = {}
 
 
@@ -53,12 +55,22 @@ def _is_usd_package_path(path: str) -> bool:
     return Ar.IsPackageRelativePath(path)
 
 
+class _TextureLoadError(Exception):
+    """A texture image could not be read; the message describes the failure."""
+
+
 def _read_usd_package_asset_bytes(path: str) -> bytes | None:
     """Read the raw bytes of an asset packaged inside a USD file (e.g. a texture in a ``.usdz``).
 
     ``.usdz`` archives address their contents with package-relative paths of the
     form ``archive.usdz[inner/path.png]``, which are not valid filesystem paths.
     Resolve them through USD's asset resolver, which also handles nested packages.
+
+    Returns:
+        The asset bytes, or ``None`` when USD is unavailable.
+
+    Raises:
+        _TextureLoadError: The asset is missing from the package or unreadable.
     """
     try:
         from pxr import Ar
@@ -66,26 +78,61 @@ def _read_usd_package_asset_bytes(path: str) -> bytes | None:
         return None
     try:
         asset = Ar.GetResolver().OpenAsset(Ar.ResolvedPath(path))
-        if not asset:
-            warnings.warn(f"Failed to read packaged texture image: {path} (not found in package)", stacklevel=3)
-            return None
+    except Exception as exc:
+        raise _TextureLoadError(f"Failed to read packaged texture image: {path} ({exc})") from exc
+    if not asset:
+        raise _TextureLoadError(f"Failed to read packaged texture image: {path} (not found in package)")
+    try:
         return bytes(asset.GetBuffer())
     except Exception as exc:
-        warnings.warn(f"Failed to read packaged texture image: {path} ({exc})", stacklevel=3)
-        return None
+        raise _TextureLoadError(f"Failed to read packaged texture image: {path} ({exc})") from exc
 
 
-def _download_texture_from_file_bytes(url: str) -> bytes | None:
+def _download_texture_from_file_bytes(url: str) -> bytes:
+    """Download texture bytes, caching them per URL.
+
+    Raises:
+        _TextureLoadError: The download failed.
+    """
     if url in _texture_url_cache:
         return _texture_url_cache[url]
     try:
         with urlopen(url, timeout=10) as response:
             data = response.read()
-        _texture_url_cache[url] = data
-        return data
     except Exception as exc:
-        warnings.warn(f"Failed to download texture image: {url} ({exc})", stacklevel=2)
-        return None
+        raise _TextureLoadError(f"Failed to download texture image: {url} ({exc})") from exc
+    _texture_url_cache[url] = data
+    return data
+
+
+def _read_texture_file(texture_path: str) -> np.ndarray | None:
+    """Decode a texture image from disk, a URL, or a USD package into a uint8 RGBA array.
+
+    Returns:
+        The image with shape (H, W, 4), or ``None`` when a packaged texture cannot be read
+        because USD is unavailable.
+
+    Raises:
+        _TextureLoadError: The image could not be read or decoded.
+    """
+    try:
+        from PIL import Image
+
+        if _is_http_url(texture_path):
+            data = _download_texture_from_file_bytes(texture_path)
+        elif _is_usd_package_path(texture_path):
+            data = _read_usd_package_asset_bytes(texture_path)
+            if data is None:
+                return None
+        else:
+            texture_path = _resolve_file_url(texture_path)
+            data = None
+        with Image.open(texture_path if data is None else io.BytesIO(data)) as source_img:
+            return np.array(source_img.convert("RGBA"))
+    except _TextureLoadError:
+        raise
+    except Exception as exc:
+        raise _TextureLoadError(f"Failed to load texture image: {texture_path} ({exc})") from exc
 
 
 def load_texture_from_file(texture_path: str | None) -> np.ndarray | None:
@@ -100,30 +147,9 @@ def load_texture_from_file(texture_path: str | None) -> np.ndarray | None:
     if texture_path is None:
         return None
     try:
-        from PIL import Image
-
-        if _is_http_url(texture_path):
-            data = _download_texture_from_file_bytes(texture_path)
-            if data is None:
-                return None
-            with Image.open(io.BytesIO(data)) as source_img:
-                img = source_img.convert("RGBA")
-                return np.array(img)
-
-        if _is_usd_package_path(texture_path):
-            data = _read_usd_package_asset_bytes(texture_path)
-            if data is None:
-                return None
-            with Image.open(io.BytesIO(data)) as source_img:
-                img = source_img.convert("RGBA")
-                return np.array(img)
-
-        texture_path = _resolve_file_url(texture_path)
-        with Image.open(texture_path) as source_img:
-            img = source_img.convert("RGBA")
-            return np.array(img)
-    except Exception as exc:
-        warnings.warn(f"Failed to load texture image: {texture_path} ({exc})", stacklevel=2)
+        return _read_texture_file(texture_path)
+    except _TextureLoadError as exc:
+        warnings.warn(str(exc), NewtonWarning, stacklevel=2)
         return None
 
 

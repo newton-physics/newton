@@ -42,12 +42,12 @@ Declaring Custom Attributes
 Custom attributes must be declared before use via the :meth:`newton.ModelBuilder.add_custom_attribute` method. Each declaration specifies:
 
 * **name**: Attribute name
-* **frequency**: Determines array size and indexing—either a :class:`~newton.Model.AttributeFrequency` enum value (e.g., ``BODY``, ``SHAPE``, ``JOINT``, ``JOINT_DOF``, ``JOINT_COORD``, ``ARTICULATION``, ``ONCE``) or a string for custom frequencies
+* **frequency**: Determines array size and indexing—either a :class:`~newton.Model.AttributeFrequency` enum value (e.g., ``BODY``, ``SHAPE``, ``JOINT``, ``JOINT_DOF``, ``JOINT_COORD``, ``ARTICULATION``, ``WORLD``, ``ONCE``) or a string for custom frequencies. ``WORLD`` attributes have ``world_count + 1`` entries; the final entry belongs to global world ``-1`` (see :ref:`Per-world attributes`)
 * **dtype**: Warp data type (``wp.float32``, ``wp.vec3``, ``wp.quat``, etc.) or ``str`` for string attributes stored as Python lists
 * **assignment**: Which simulation object owns the attribute (``MODEL``, ``STATE``, ``CONTROL``, ``CONTACT``)
 * **default** (optional): Default value for unspecified entities. When omitted, a sensible zero-value is derived from the dtype (``0`` for scalars, identity for quaternions, ``False`` for booleans, ``""`` for strings)
 * **namespace** (optional): Hierarchical organization for grouping related attributes
-* **references** (optional): For multi-world merging, specifies how values are transformed (e.g., ``"body"``, ``"shape"``, ``"world"``, or a custom frequency key)
+* **references** (optional): Identifies what stored integer values refer to: a :class:`~newton.Model.AttributeFrequency` for built-in entities, or a custom frequency key. Built-in string names such as ``"body"`` and ``"world"`` are also supported.
 * **values** (optional): Pre-populated values — ``dict[int, Any]`` for enum frequencies or ``list[Any]`` for custom string frequencies
 
 When **no namespace** is specified, attributes are added directly to their assignment object (e.g., ``model.temperature``). When a **namespace** is provided, Newton creates a namespace container (e.g., ``model.mujoco.damping``).
@@ -130,6 +130,18 @@ When **no namespace** is specified, attributes are added directly to their assig
        )
    )
    # → Accessible as: model.gravity_scale (array of length 1)
+
+   # WORLD frequency attributes - one value per world plus the global world
+   builder.add_custom_attribute(
+       ModelBuilder.CustomAttribute(
+           name="friction_scale",
+           frequency=Model.AttributeFrequency.WORLD,
+           dtype=wp.float32,
+           default=1.0,
+           assignment=Model.AttributeAssignment.MODEL
+       )
+   )
+   # → Accessible as: model.friction_scale (array of length world_count + 1)
 
    # String dtype attributes - stored as Python lists, not Warp arrays
    builder.add_custom_attribute(
@@ -217,7 +229,7 @@ Before loading assets, register solver-specific attributes:
 
    model_mujoco = builder_mujoco.finalize()
    assert hasattr(model_mujoco, "mujoco")
-   assert hasattr(model_mujoco.mujoco, "condim")
+   assert hasattr(model_mujoco.mujoco, "geom_priority")
 
 MuJoCo boolean custom attributes use a ``parse_bool`` transformer (registered by :meth:`~newton.solvers.SolverMuJoCo.register_custom_attributes`) that handles strings (``"true"``/``"false"``), integers, and native booleans.
 
@@ -456,6 +468,65 @@ After importing the USD file, attributes are accessible following the same patte
 
 For more information about USD integration and the schema resolver system, see :doc:`usd_parsing`.
 
+.. _usd_deformable_custom_values:
+
+Values per deformable object
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+USD imports record curves, surfaces, volumes, and point sets, but do not yet
+read custom values at ``CURVE``, ``SURFACE``, ``VOLUME``, or ``POINT_SET``
+frequency. Unassigned rows keep
+the registered attribute's default. This limitation does not affect ordinary
+deformable material parsing or the supported per-particle, per-tetrahedron,
+and per-triangle custom arrays on a ``TetMesh``.
+
+Assign per-object values through the builder after :meth:`ModelBuilder.add_usd`
+and before :meth:`ModelBuilder.finalize`. For example, suppose ``stage`` contains
+a volume at ``/World/Soft/sim`` with an authored ``newton:volume_temperature``
+value of 310 K:
+
+.. testsetup:: custom-deformable-usd
+
+   from pxr import Sdf, Usd, UsdGeom
+
+   stage = Usd.Stage.CreateInMemory()
+   UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+   UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+   body = UsdGeom.Xform.Define(stage, "/World/Soft")
+   body.GetPrim().AddAppliedSchema("PhysicsDeformableBodyAPI")
+   volume = UsdGeom.TetMesh.Define(stage, "/World/Soft/sim")
+   volume.GetPrim().AddAppliedSchema("PhysicsVolumeDeformableSimAPI")
+   volume.GetPrim().AddAppliedSchema("PhysicsCollisionAPI")
+   volume.CreatePointsAttr([(0, 0, 1), (0.2, 0, 1), (0, 0.2, 1), (0, 0, 1.2)])
+   volume.CreateTetVertexIndicesAttr([(0, 1, 2, 3)])
+   volume.GetPrim().CreateAttribute("newton:volume_temperature", Sdf.ValueTypeNames.Float).Set(310.0)
+
+.. testcode:: custom-deformable-usd
+
+   import newton
+   import warp as wp
+
+   builder = newton.ModelBuilder()
+   builder.add_custom_attribute(newton.ModelBuilder.CustomAttribute(
+       name="volume_temperature",
+       dtype=wp.float32,
+       frequency=newton.Model.AttributeFrequency.VOLUME,
+       default=293.0,
+   ))
+   builder.add_usd(stage)
+
+   volume_path = "/World/Soft/sim"
+   volume_index = builder.volume_label.index(volume_path)
+   temperature = stage.GetPrimAtPath(volume_path).GetAttribute("newton:volume_temperature").Get()
+   builder.custom_attributes["volume_temperature"].values[volume_index] = float(temperature)
+
+   model = builder.finalize(device="cpu")
+   assert model.volume_temperature.numpy().tolist() == [310.0]
+
+This is an explicit assignment, not automatic USD import. Automatic import
+remains follow-up work. For welded graphs, it also needs a rule for combining
+values from several source curve prims.
+
 MJCF and URDF Integration
 --------------------------
 
@@ -502,7 +573,7 @@ While enum frequencies (``BODY``, ``SHAPE``, ``JOINT``, etc.) cover most use cas
 Registering Custom Frequencies
 ------------------------------
 
-Custom frequencies must be **registered before use** via :meth:`~newton.ModelBuilder.add_custom_frequency` using a :class:`~newton.ModelBuilder.CustomFrequency` object. This explicit registration ensures clarity about which entity types exist and enables optional USD parsing support.
+Register a custom frequency with :meth:`~newton.ModelBuilder.add_custom_frequency` before assigning it to an attribute's ``frequency`` field. Use a :class:`~newton.ModelBuilder.CustomFrequency` object to name the frequency and optionally configure USD parsing. An attribute's ``references`` field may name a custom frequency registered later.
 
 .. testsetup:: custom-freqs
 
@@ -706,6 +777,85 @@ Frequencies that do not declare articulation ownership remain unavailable throug
 ``ArticulationView``. This is appropriate for global rows or relationships that can
 span multiple articulations, such as contact pairs.
 
+Per-World Custom Frequencies
+----------------------------
+
+A custom frequency can declare that each of its rows belongs to one world, like
+bodies, shapes, and joints do. Set
+:attr:`~newton.ModelBuilder.CustomFrequency.world_attribute` to the full key
+``<frequency>_world`` of a ``wp.int32`` attribute that uses the same custom frequency,
+is assigned to :class:`~newton.Model`, and declares ``references="world"``.
+
+For such a frequency, :meth:`~newton.ModelBuilder.finalize` validates the world
+indices the same way as for built-in entities: they must lie in
+``[-1, world_count - 1]``, rows must be grouped by world in ascending order, and
+global rows (world ``-1``) may only appear at the beginning or end. The finalized
+model also exposes two attributes next to the frequency's arrays, even when the
+frequency has no rows:
+
+* ``<name>_count``: the number of rows (an ``int``).
+* ``<name>_world_start``: a ``wp.array[wp.int32]`` of length ``world_count + 2``
+  with the same layout as :attr:`~newton.Model.body_world_start`. Rows of world
+  ``w`` are in ``[world_start[w], world_start[w + 1])``.
+
+The attributes are placed in the frequency's namespace, or directly on the model
+for a frequency without a namespace. Their names must not collide with existing
+attributes. MuJoCo equality constraints use this mechanism to publish
+``model.mujoco.equality_constraint_count`` and
+``model.mujoco.equality_constraint_world_start``.
+
+The per-row arrays of a custom frequency without rows are omitted from the
+finalized model. Set :attr:`~newton.ModelBuilder.CustomFrequency.publish_empty`
+to publish them as zero-length arrays instead, so code can read them without
+checking the row count. MuJoCo equality constraints do this.
+
+.. testcode:: custom-world-frequency
+
+   import newton
+   import warp as wp
+
+   template = newton.ModelBuilder()
+   template.add_custom_frequency(
+       newton.ModelBuilder.CustomFrequency(
+           name="sensor",
+           namespace="demo",
+           world_attribute="demo:sensor_world",
+       )
+   )
+   template.add_custom_attribute(
+       newton.ModelBuilder.CustomAttribute(
+           name="sensor_world",
+           namespace="demo",
+           frequency="demo:sensor",
+           dtype=wp.int32,
+           references="world",
+       )
+   )
+   template.add_custom_attribute(
+       newton.ModelBuilder.CustomAttribute(
+           name="sensor_value",
+           namespace="demo",
+           frequency="demo:sensor",
+           dtype=wp.float32,
+       )
+   )
+   # The world is inferred from the active world and remapped when replicated.
+   template.add_custom_values_batch([{"demo:sensor_value": 1.0}, {"demo:sensor_value": 2.0}])
+
+   scene = newton.ModelBuilder()
+   scene.replicate(template, 3)
+   model = scene.finalize(device="cpu")
+
+   print(model.demo.sensor_world.numpy())
+   print(model.demo.sensor_count)
+   print(model.demo.sensor_world_start.numpy())
+
+.. testoutput:: custom-world-frequency
+
+   [0 0 1 1 2 2]
+   6
+   [0 2 4 6 6]
+
 USD Parsing Support
 -------------------
 
@@ -867,6 +1017,76 @@ Multi-World Merging
 
 When using ``add_builder()``, ``add_world()``, or ``replicate()`` in multi-world simulations, the :attr:`~newton.ModelBuilder.CustomAttribute.references` field specifies how attribute values should be transformed:
 
+``frequency`` determines which entities have a row. ``references`` identifies
+what each stored integer refers to. For example, a cable may be held by a
+gripper and a hose by a support. An attribute with frequency ``CURVE`` and
+references ``BODY`` can record the attachment body for each curve:
+
+.. testcode:: custom-curve-reference
+
+   import newton
+   import warp as wp
+
+   builder = newton.ModelBuilder()
+   gripper_body_id = builder.add_body(label="gripper", is_kinematic=True)
+   support_body_id = builder.add_body(label="support", is_kinematic=True)
+   for label, y in (("cable", 0.0), ("hose", 1.0)):
+       builder.add_rod(
+           rod=newton.Rod([(0.0, y, 1.0), (0.1, y, 1.0), (0.2, y, 1.0)], radius=0.02),
+           label=label,
+       )
+   hose_id = builder.curve_label.index("hose")
+   builder.add_custom_attribute(
+       newton.ModelBuilder.CustomAttribute(
+           name="attachment_body",
+           dtype=wp.int32,
+           frequency=newton.Model.AttributeFrequency.CURVE,
+           references=newton.Model.AttributeFrequency.BODY,
+           default=gripper_body_id,
+           values={hose_id: support_body_id},
+       )
+   )
+   scene = newton.ModelBuilder()
+   scene.replicate(builder, 2)
+   model = scene.finalize(device="cpu")
+   assert model.attachment_body.numpy().tolist() == [0, 1, 6, 7]
+
+This attribute only records the association. It does not create the joints or
+constraints needed to hold the cable or hose. Each copy has six bodies: the
+gripper, the support, and four rod segments. The first world's curves reference
+bodies 0 and 1; the second world's curves reference bodies 6 and 7.
+The cable uses the default gripper association; the hose overrides it with the
+support body. During copying, row indices follow the curve count and stored body
+IDs follow the body count. Default references for existing rows are copied just
+like explicit values. The source builder and its declared default stay unchanged.
+
+``ONCE`` attributes have one value for the whole model. A source default does
+not replace an existing destination value; an explicit source value does.
+``WORLD`` values and reference defaults are copied into the destination world.
+A merge places all source entities in one world, so the source's explicit values,
+including its global value (key ``-1``), must agree; different values raise
+:class:`ValueError` before any entity is copied. Adding global entities with
+``add_builder()`` writes the global-world entry instead, never world ``0``; as for
+``ONCE``, a source reference default does not replace an existing global value.
+
+For scalar and integer-vector references, copying offsets each nonnegative
+index and preserves negative ones. Vector values may be lists, tuples, NumPy
+integer arrays, or Warp integer vectors. When fixed-joint collapse changes curve
+or articulation IDs, default references for existing rows follow the same remap
+as explicit values. References to removed objects become ``-1``. These operations
+do not change the declared default for rows added later.
+
+Use ``Model.AttributeFrequency.CURVE``, ``SURFACE``, ``VOLUME``, or
+``POINT_SET`` to reference built-in deformable objects. The strings
+``"curve"``, ``"surface"``, ``"volume"``, and ``"point_set"`` refer to custom
+frequencies, regardless of registration order.
+Existing built-in strings such as ``"body"`` and ``"world"`` remain supported.
+Registering an attribute does not rewrite its ``references`` field. Finalized
+model metadata uses enum values for built-in references and strings for custom
+frequencies.
+
+The following example uses string names for shape and world references:
+
 .. testcode:: custom-merge
 
    from newton import Model, ModelBuilder
@@ -901,6 +1121,135 @@ Supported reference types:
   replaced with the destination builder's ``current_world`` during merging
 * Custom frequency keys (e.g., ``"mujoco:pair"``) — offset by that frequency's count
 
+At :meth:`~newton.ModelBuilder.finalize`, integer attributes that reference
+``"particle"``, ``"body"``, ``"shape"``, ``"joint"``, or ``"articulation"`` are
+checked to be smaller than the entity count. Negative values are sentinels, such
+as ``-1`` for no entity (or the world for bodies), and are not checked. An
+out-of-range value raises a ``ValueError`` that names the attribute, the row,
+and the row's label when the frequency declares a
+:attr:`~newton.ModelBuilder.CustomFrequency.label_attribute`.
+
+Lifecycle Hooks
+---------------
+
+``references`` covers values that only need an index offset. Rows whose
+meaning depends on body frames, on placement transforms, or on other rows can
+declare callbacks on :class:`~newton.ModelBuilder.CustomAttribute` instead. The
+builder calls them at fixed points and passes the data it already computed, so
+the code that owns the attribute also owns its merge and collapse behavior:
+
+* :attr:`~newton.ModelBuilder.CustomAttribute.reference_value_transformer`
+  remaps the stored values of one attribute for each merged copy, for example
+  when the referenced entity kind differs per row.
+* :attr:`~newton.ModelBuilder.CustomAttribute.merge_handler` runs once after
+  ``add_builder()``, ``add_world()``, or ``replicate()`` merged all copies. It
+  receives the destination row ranges and placement transforms of every copy.
+* :attr:`~newton.ModelBuilder.CustomAttribute.collapse_fixed_joints_handler`
+  runs during :meth:`~newton.ModelBuilder.collapse_fixed_joints`, after bodies
+  and joints were rebuilt and before body and joint references are rewritten.
+  It receives the body and joint remaps and the transform of every merged body
+  into its new parent.
+* :attr:`~newton.ModelBuilder.CustomAttribute.preserve_referenced_bodies` keeps
+  every body that the attribute references from being merged into the world,
+  so data stored in that body's frame stays valid.
+* :attr:`~newton.ModelBuilder.CustomAttribute.loop_joint_resolver` reports
+  joints that close a kinematic loop, so they do not form weld groups for the
+  parent-child collision filter.
+
+Each distinct callback runs once per operation, even when several attributes
+declare it. The following attribute stores a point in the frame of a body, or
+in the world frame for rows without a body. Collapsing the fixed joint moves the
+point into the frame of the surviving body, and adding the builder with a
+transform moves the world-frame points with it:
+
+.. testcode:: custom-hooks
+
+   import newton
+   import warp as wp
+
+
+   def collapse_points(builder, context):
+       points = builder.custom_attributes["demo:link_point"].values
+       bodies = builder.custom_attributes["demo:link_body"].values
+       for row, body in enumerate(bodies):
+           if body in context["body_merged_transform"]:
+               transform = context["body_merged_transform"][body]
+               points[row] = wp.transform_point(transform, points[row])
+
+
+   def place_world_points(destination, context):
+       source = context["builder"]
+       row_count = context["custom_frequency_counts"]["demo:link"]
+       bodies = source.custom_attributes["demo:link_body"].values
+       points = destination.custom_attributes["demo:link_point"].values
+       starts = context["custom_frequency_starts"]["demo:link"]
+       for copy, xform in zip(context["moved_copies"], context["moved_xforms"]):
+           placement = wp.transform(xform[:3], xform[3:])
+           for row in range(row_count):
+               if bodies[row] < 0:
+                   index = int(starts[copy]) + row
+                   points[index] = wp.transform_point(placement, points[index])
+
+
+   def make_robot():
+       builder = newton.ModelBuilder()
+       builder.add_custom_frequency(
+           newton.ModelBuilder.CustomFrequency(name="link", namespace="demo")
+       )
+       builder.add_custom_attribute(
+           newton.ModelBuilder.CustomAttribute(
+               name="link_body",
+               namespace="demo",
+               frequency="demo:link",
+               dtype=wp.int32,
+               default=-1,
+               references="body",
+               preserve_referenced_bodies=True,
+           )
+       )
+       builder.add_custom_attribute(
+           newton.ModelBuilder.CustomAttribute(
+               name="link_point",
+               namespace="demo",
+               frequency="demo:link",
+               dtype=wp.vec3,
+               collapse_fixed_joints_handler=collapse_points,
+               merge_handler=place_world_points,
+           )
+       )
+       base = builder.add_link(mass=1.0)
+       tip = builder.add_link(mass=1.0)
+       hinge = builder.add_joint_revolute(parent=-1, child=base, axis=(0.0, 0.0, 1.0))
+       weld = builder.add_joint_fixed(
+           parent=base,
+           child=tip,
+           parent_xform=wp.transform((0.5, 0.0, 0.0), wp.quat_identity()),
+       )
+       builder.add_articulation([hinge, weld])
+       builder.add_custom_values(
+           **{"demo:link_body": tip, "demo:link_point": wp.vec3(0.1, 0.0, 0.0)}
+       )
+       builder.add_custom_values(
+           **{"demo:link_body": -1, "demo:link_point": wp.vec3(0.0, 0.0, 1.0)}
+       )
+       return builder
+
+
+   robot = make_robot()
+   robot.collapse_fixed_joints()
+   assert robot.custom_attributes["demo:link_body"].values == [0, -1]
+   assert robot.custom_attributes["demo:link_point"].values[0] == wp.vec3(0.6, 0.0, 0.0)
+
+   scene = newton.ModelBuilder()
+   scene.add_builder(make_robot(), xform=wp.transform((2.0, 0.0, 0.0), wp.quat_identity()))
+   assert scene.custom_attributes["demo:link_point"].values[1] == wp.vec3(2.0, 0.0, 1.0)
+
+Callbacks may update the builder's custom attribute values in place. They must
+treat the source builder passed to a merge handler as read-only.
+:class:`~newton.solvers.SolverMuJoCo` uses these hooks for its equality
+constraints, which store anchors in body frames and target either joints or
+tendons.
+
 Querying Counts
 ---------------
 
@@ -920,7 +1269,7 @@ Use :meth:`~newton.Model.get_custom_frequency_count` to get the count for a cust
    pair_count = model.custom_frequency_counts.get("mujoco:pair", 0)
 
 .. note::
-   When querying, use the full frequency key with namespace prefix (e.g., ``"mujoco:pair"``). This matches how attribute keys work: ``model.get_attribute_frequency("mujoco:condim")`` for a namespaced attribute.
+   When querying, use the full frequency key with namespace prefix (e.g., ``"mujoco:pair"``). This matches how attribute keys work: ``model.get_attribute_frequency("mujoco:geom_priority")`` for a namespaced attribute.
 
 ArticulationView Limitations
 ----------------------------

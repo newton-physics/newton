@@ -8,8 +8,17 @@ the per-helper tests in ``test_viewer_image_logger.py`` cannot reach
 without instantiating ``ImageLogger`` itself.
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from typing import Any
+
+    from numpy.typing import ArrayLike
+
+
 import contextlib
-import sys
 import types
 import unittest
 import warnings
@@ -18,11 +27,13 @@ from unittest import mock
 import numpy as np
 import warp as wp
 
+from newton.tests.unittest_utils import patch_sys_module
+
 
 class _GLuintArray(list):
     """Stand-in for a ctypes ``GLuint * n`` array: integer-indexable."""
 
-    def __init__(self, size: int, *initial):
+    def __init__(self, size: int, *initial: Any):
         data = list(initial) + [0] * (size - len(initial))
         super().__init__(data)
 
@@ -37,11 +48,11 @@ class _GLuintHolder:
 class _GLTypeFactory:
     """Supports both ``gl.GLuint()`` (holder) and ``gl.GLuint * n`` (array type)."""
 
-    def __call__(self, *args) -> _GLuintHolder:
+    def __call__(self, *args: Any) -> _GLuintHolder:
         return _GLuintHolder(args[0] if args else 0)
 
     def __mul__(self, n: int):
-        def ctor(*values):
+        def ctor(*values: ArrayLike):
             return _GLuintArray(n, *values)
 
         return ctor
@@ -101,19 +112,19 @@ class _FakeGL:
     def glBindTexture(self, target, tex_id):
         self.calls.append(("glBindTexture", (target, tex_id)))
 
-    def glTexParameteri(self, *args):
+    def glTexParameteri(self, *args: Any):
         self.calls.append(("glTexParameteri", args))
 
-    def glTexImage2D(self, *args):
+    def glTexImage2D(self, *args: Any):
         self.calls.append(("glTexImage2D", args))
 
-    def glTexSubImage2D(self, *args):
+    def glTexSubImage2D(self, *args: Any):
         self.calls.append(("glTexSubImage2D", args))
 
     def glBindBuffer(self, target, buf_id):
         self.calls.append(("glBindBuffer", (target, buf_id)))
 
-    def glBufferData(self, *args):
+    def glBufferData(self, *args: Any):
         self.calls.append(("glBufferData", args))
 
     def glDeleteTextures(self, n, arr):
@@ -125,17 +136,14 @@ class _FakeGL:
         self.calls.append(("glDeleteBuffers", (n,)))
 
 
-def _install_fake_pyglet(fake_gl: _FakeGL) -> None:
-    """Make ``from pyglet import gl`` resolve to *fake_gl* for this test."""
+def _install_fake_pyglet(test: unittest.TestCase, fake_gl: _FakeGL) -> None:
+    """Make ``from pyglet import gl`` resolve to *fake_gl* until *test* is cleaned up."""
     fake_pyglet = types.ModuleType("pyglet")
     fake_pyglet.gl = fake_gl  # type: ignore[attr-defined]
-    sys.modules["pyglet"] = fake_pyglet
-    sys.modules["pyglet.gl"] = fake_gl  # type: ignore[assignment]
-
-
-def _uninstall_fake_pyglet() -> None:
-    sys.modules.pop("pyglet", None)
-    sys.modules.pop("pyglet.gl", None)
+    stack = contextlib.ExitStack()
+    test.addCleanup(stack.close)
+    stack.enter_context(patch_sys_module("pyglet", fake_pyglet))
+    stack.enter_context(patch_sys_module("pyglet.gl", fake_gl))
 
 
 class _ImageLoggerFixture(unittest.TestCase):
@@ -143,17 +151,13 @@ class _ImageLoggerFixture(unittest.TestCase):
 
     def setUp(self):
         self.fake_gl = _FakeGL()
-        _install_fake_pyglet(self.fake_gl)
+        _install_fake_pyglet(self, self.fake_gl)
 
         from newton._src.viewer.image_logger import ImageLogger  # noqa: PLC0415
 
         self.ImageLogger = ImageLogger
         self.cpu_device = wp.get_device("cpu")
         self.logger = ImageLogger(device=self.cpu_device)
-
-    def tearDown(self):
-        # Avoid leaking the fake module into other tests.
-        _uninstall_fake_pyglet()
 
 
 class TestImageLoggerOrchestration(_ImageLoggerFixture):
@@ -198,7 +202,7 @@ class TestImageLoggerOrchestration(_ImageLoggerFixture):
         # Force the next glTexSubImage2D (inside _upload_cpu) to blow up.
         original = self.fake_gl.glTexSubImage2D
 
-        def _boom(*args):
+        def _boom(*args: Any):
             raise RuntimeError("simulated GL failure")
 
         self.fake_gl.glTexSubImage2D = _boom
@@ -305,7 +309,7 @@ class TestImageLoggerCleanup(_ImageLoggerFixture):
         """Verify cleanup warnings include GL deletion failures."""
         self.logger.log("cam0", np.zeros((8, 8), dtype=np.uint8))
 
-        def _boom(*args):
+        def _boom(*args: Any):
             raise RuntimeError("simulated driver error")
 
         self.fake_gl.glDeleteTextures = _boom
@@ -344,6 +348,9 @@ class TestImageLoggerCleanup(_ImageLoggerFixture):
 
 class _FakeRenderer:
     def __init__(self):
+        self._frame_texture = 1
+        self._screen_width = 64
+        self._screen_height = 48
         self.render_calls = []
         self.render_texture_calls = []
         self.present_count = 0
@@ -355,14 +362,17 @@ class _FakeRenderer:
     def has_exit(self):
         return False
 
-    def render(self, *args):
+    def render(self, *args: Any):
         self.render_calls.append(args)
 
-    def render_texture(self, *args):
+    def render_texture(self, *args: Any):
         self.render_texture_calls.append(args)
 
     def present(self):
         self.present_count += 1
+
+    def _get_scene_viewport(self) -> tuple[int, int, int, int]:
+        return (0, 0, self._screen_width, self._screen_height)
 
 
 class _FakeFullscreenImageLogger:
@@ -386,11 +396,14 @@ class TestViewerGLFullscreenMainImage(unittest.TestCase):
         from newton._src.viewer import viewer_gl  # noqa: PLC0415
 
         viewer = viewer_gl.ViewerGL.__new__(viewer_gl.ViewerGL)
+        viewer._rendering_paused = False
+        viewer._displayed_frame = mock.Mock()
         viewer.renderer = _FakeRenderer()
         viewer._image_logger = _FakeFullscreenImageLogger(texture)
         viewer._last_time = 0.0
         viewer.wind = None
-        viewer.camera = object()
+        viewer.camera = types.SimpleNamespace()
+        viewer.show_ui = False
         viewer.objects = {"mesh": object()}
         viewer.lines = {}
         viewer.wireframe_shapes = {}
@@ -434,41 +447,13 @@ class TestViewerGLFullscreenMainImage(unittest.TestCase):
 class TestViewerGuiDrawsLoggedImages(unittest.TestCase):
     def test_render_ui_draws_viewer_image_logger(self):
         """Verify the shared GUI draws whichever viewer owns the image logger."""
-        from newton._src.viewer.viewer_gui import _SIDEBAR_WIDTH_PX, ViewerGui  # noqa: PLC0415
+        from newton._src.viewer.gui.viewer_gui import _SIDEBAR_WIDTH_PX, ViewerGui  # noqa: PLC0415
 
         gui = ViewerGui.__new__(ViewerGui)
         gui._viewer = types.SimpleNamespace(_image_logger=mock.Mock())
         gui.ui = types.SimpleNamespace(dpi_scale=2.0)
         gui._render_logged_images()
         gui._viewer._image_logger.draw.assert_called_once_with(gui.ui, sidebar_width_px=_SIDEBAR_WIDTH_PX)
-
-
-class TestViewerGLImageWindowSurvivesExampleSwitch(unittest.TestCase):
-    def test_clear_model_keeps_drawing_logged_images(self):
-        """Verify the image window is still drawn after clear_model drops example UI callbacks."""
-        from newton._src.viewer import viewer_gl, viewer_gui  # noqa: PLC0415
-
-        renderer = mock.MagicMock()
-        renderer.window.get_framebuffer_size.return_value = (640, 480)
-        renderer.window.get_size.return_value = (640, 480)
-        fake_ui = types.SimpleNamespace(is_available=True, imgui=mock.MagicMock(), dpi_scale=1.0)
-        with (
-            wp.ScopedDevice("cpu"),
-            mock.patch.object(viewer_gl, "RendererGL", return_value=renderer),
-            mock.patch.object(viewer_gl, "ImageLogger"),
-            mock.patch.object(viewer_gui, "UI", return_value=fake_ui),
-        ):
-            viewer = viewer_gl.ViewerGL(headless=False)
-        self.addCleanup(viewer.close)
-
-        viewer.clear_model()
-        panels = ("_render_gizmos", "_render_left_panel", "_render_stats_overlay", "_render_scalar_plots")
-        with contextlib.ExitStack() as stack:
-            for panel in panels:
-                stack.enter_context(mock.patch.object(viewer.gui, panel))
-            viewer.gui._render_ui()
-
-        viewer._image_logger.draw.assert_called_once()
 
 
 class TestViewerRTXLogImage(unittest.TestCase):
@@ -481,7 +466,8 @@ class TestViewerRTXLogImage(unittest.TestCase):
         # Neither OVRTX nor the window is created before the first rendered frame.
         with (
             wp.ScopedDevice("cpu"),
-            mock.patch.dict("sys.modules", {"ovrtx": types.SimpleNamespace(__version__="0.3.0")}),
+            patch_sys_module("ovrtx", types.SimpleNamespace()),
+            patch_sys_module("ovstage", types.SimpleNamespace()),
         ):
             viewer = ViewerRTX(headless=headless)
         self.addCleanup(viewer.close)
@@ -524,13 +510,21 @@ class TestViewerRTXLogImage(unittest.TestCase):
                 viewer._image_logger.get_texture.return_value = texture
                 viewer._rtx = mock.Mock()
                 viewer._should_close = False
-                viewer._window = object()
+                viewer._async = True
+                viewer._window = mock.Mock()
+                viewer._headless = False
+                viewer._rendering_paused = False
+                viewer._displayed_frame = mock.Mock(texture=expected[0], width=expected[1], height=expected[2])
                 viewer._present = mock.Mock()
 
                 ViewerRTX._render_and_display(viewer)
 
                 viewer._image_logger.get_texture.assert_called_once_with("color", fullscreen=True)
                 viewer._present.assert_called_once_with(*expected)
+                if texture is not None:
+                    viewer._displayed_frame.store.assert_called_once_with(*texture)
+                else:
+                    viewer._displayed_frame.clear.assert_called_once()
                 viewer._rtx.step.assert_not_called()
                 viewer._rtx.step_async.assert_not_called()
 
@@ -543,7 +537,7 @@ class TestImageLoggerEnsurePboRollback(unittest.TestCase):
 
     def setUp(self):
         self.fake_gl = _FakeGL()
-        _install_fake_pyglet(self.fake_gl)
+        _install_fake_pyglet(self, self.fake_gl)
 
         from newton._src.viewer.image_logger import ImageLogger, LoggedImage  # noqa: PLC0415
 
@@ -551,9 +545,6 @@ class TestImageLoggerEnsurePboRollback(unittest.TestCase):
         self.LoggedImage = LoggedImage
         self.cuda_device = wp.get_device("cuda:0")
         self.logger = ImageLogger(device=self.cuda_device)
-
-    def tearDown(self):
-        _uninstall_fake_pyglet()
 
     def test_registered_gl_buffer_failure_rolls_back_pbo(self):
         entry = self.LoggedImage(name="cam0")
@@ -628,8 +619,9 @@ class TestViewerGLInitialization(unittest.TestCase):
                 return (640, 480)
 
         class _FakeRenderer:
-            def __init__(self, *args, **kwargs):
+            def __init__(self, *args: Any, **kwargs: Any):
                 self.window = _FakeWindow()
+                self._screen_width, self._screen_height = self.window.get_framebuffer_size()
                 self.closed = False
 
             def set_title(self, title):

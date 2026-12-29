@@ -327,7 +327,7 @@ class _SPDInverse:
     work and a second launch.
     """
 
-    def __init__(self, block_count: int, max_dim: int, device: wp.context.Device):
+    def __init__(self, block_count: int, max_dim: int, device: wp.Device):
         self._device = device
         self._block_count = block_count
         self._column_count = max_dim if device.is_cuda else 1
@@ -526,6 +526,12 @@ _GATHER_KERNELS_BY_DTYPE_AND_RANK = {
     wp.spatial_vector: {1: _gather_rank1_port_kernel},
     wp.quat: {1: _gather_rank1_port_kernel},
 }
+
+# Overloads instantiated lazily on launch change the module hash, making the
+# compiled module depend on launch order; declare the table's dtypes up front.
+for _dtype, _kernels in _GATHER_KERNELS_BY_DTYPE_AND_RANK.items():
+    if 1 in _kernels:
+        wp.overload(_gather_rank1_port_kernel, {"port": wp.indexedarray(dtype=_dtype), "out": wp.array[_dtype]})
 
 
 def _port_source(

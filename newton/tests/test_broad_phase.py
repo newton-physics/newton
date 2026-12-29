@@ -2,15 +2,20 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import unittest
+import warnings
 from math import sqrt
 from unittest import mock
 
 import numpy as np
 import warp as wp
 
+from newton import CollisionPipeline, ModelBuilder, NewtonWarning
+from newton._src.geometry import broad_phase_nxn
 from newton._src.geometry.broad_phase_sap import _advance_sap_chunk_base
+from newton._src.geometry.broad_phase_tree import _BroadPhaseImplicitTree
 from newton._src.geometry.flags import ShapeFlags
 from newton.geometry import BroadPhaseAllPairs, BroadPhaseExplicit, BroadPhaseSAP
+from newton.tests.unittest_utils import get_test_devices
 
 # NOTE: The test_group_pair and test_world_and_group_pair functions below are copied
 # from newton._src.geometry.broad_phase_common because they need to be available as
@@ -149,6 +154,13 @@ def find_overlapping_pairs_np(
     return pairs
 
 
+def _sorting_broad_phase(shape_world, sort_type, shape_flags=None):
+    """Return the implicit tree for ``sort_type="tree"``, otherwise SAP with that sort mode."""
+    if sort_type == "tree":
+        return _BroadPhaseImplicitTree(shape_world, shape_flags)
+    return BroadPhaseSAP(shape_world, shape_flags=shape_flags, sort_type=sort_type)
+
+
 @wp.kernel
 def _test_advance_sap_chunk_base(
     chunk_base: int,
@@ -159,11 +171,103 @@ def _test_advance_sap_chunk_base(
     result[0] = _advance_sap_chunk_base(chunk_base, chunk_stride, total_work_packages)
 
 
+@wp.kernel
+def _test_nxn_pair_indices(indices: wp.array[int], sizes: wp.array[int], pairs: wp.array[wp.vec2i]):
+    """Evaluate implicit pair indices without allocating a quadratic pair buffer."""
+    tid = wp.tid()
+    row, col = broad_phase_nxn._get_lower_triangular_indices(indices[tid], sizes[tid])
+    pairs[tid] = wp.vec2i(row, col)
+
+
 class TestBroadPhase(unittest.TestCase):
-    def test_sap_auto_sort_selection(self):
-        """Select bounded tile sizes only for medium-sized SAP worlds."""
+    def test_nxn_pair_index_boundaries(self):
+        """Map row boundaries exactly through the largest int32 single-world pair count."""
+        rng = np.random.default_rng(42)
+        indices, sizes, expected = [], [], []
+        for size in (0, 1, 2, 3, 8, 32, 257, 46341, 46342, 65536):
+            rows = np.arange(size, dtype=np.int64)
+            starts = rows * (2 * size - rows - 1) // 2
+            total = size * (size - 1) // 2
+            if total:
+                selected = rows[np.unique([0, min(1, size - 1), size // 2, max(0, size - 2), size - 1])]
+                boundaries = starts[selected]
+                samples = np.unique(
+                    np.clip(
+                        np.concatenate((boundaries - 1, boundaries, boundaries + 1, rng.integers(total, size=100))),
+                        0,
+                        total - 1,
+                    )
+                )
+                row = np.searchsorted(starts, samples, side="right") - 1
+                indices.extend(samples)
+                sizes.extend([size] * len(samples))
+                expected.extend(zip(row, samples - starts[row] + row + 1, strict=True))
+            indices.append(total)
+            sizes.append(size)
+            expected.append((-1, -1))
+            indices.append(-1)
+            sizes.append(size)
+            expected.append((-1, size - 1))
+        for device in get_test_devices():
+            with self.subTest(device=device):
+                broad_phase = BroadPhaseAllPairs(np.zeros(65536, dtype=np.int32), device=device)
+                self.assertEqual(broad_phase.num_kernel_threads, 65536 * 65535 // 2)
+                np.testing.assert_array_equal(broad_phase.world_cumsum_lower_tri.numpy(), [65536 * 65535 // 2] * 2)
+                pairs = wp.empty(len(indices), dtype=wp.vec2i, device=device)
+                wp.launch(
+                    _test_nxn_pair_indices,
+                    dim=len(indices),
+                    inputs=[wp.array(indices, dtype=int, device=device), wp.array(sizes, dtype=int, device=device)],
+                    outputs=[pairs],
+                    device=device,
+                )
+                np.testing.assert_array_equal(pairs.numpy(), expected)
+
+    def test_explicit_large_pair_warning_thresholds(self):
+        """Warn only when total and busiest-world pair thresholds are met."""
         cases = (
-            (63, "segmented", 63),
+            ("total boundary", [0, 3, 1], 3, False, 0),
+            ("below world threshold", [0, 2, 2], 4, False, 1),
+            ("multiworld prefix", [0, 2, 3], 4, False, 1),
+            ("world boundary", [0, 3, 1], 4, True, 1),
+            ("shared globals", [1, 2, 1], 4, True, 1),
+            ("many small worlds", [0, *([1] * 8)], 8, False, 1),
+            ("global-only worlds", [4, 0, 0, 0], 4, True, 1),
+            ("no regular worlds", [4], 4, True, 0),
+            ("single world", [0, 4], 4, True, 0),
+        )
+        with (
+            mock.patch.object(broad_phase_nxn, "_EXPLICIT_LARGE_PAIR_COUNT_TOTAL", 3),
+            mock.patch.object(broad_phase_nxn, "_EXPLICIT_LARGE_PAIR_COUNT_PER_WORLD", 3),
+            mock.patch.object(wp, "launch", side_effect=AssertionError("Launched warning kernel")),
+        ):
+            for device in get_test_devices():
+                for label, counts, count, expected_warning, expected_reads in cases:
+                    worlds = wp.array(np.repeat(np.arange(len(counts)) - 1, 2), dtype=wp.int32, device=device)
+                    pairs = np.repeat(np.arange(0, 2 * len(counts), 2)[:, None] + [0, 1], counts, axis=0)
+                    pairs = wp.array(pairs, dtype=wp.vec2i, device=device)[:count]
+                    with (
+                        self.subTest(device=device, case=label),
+                        mock.patch.object(pairs, "numpy", wraps=pairs.numpy) as read_pairs,
+                        mock.patch.object(worlds, "numpy", wraps=worlds.numpy) as read_worlds,
+                        warnings.catch_warnings(record=True) as caught,
+                    ):
+                        warnings.filterwarnings("always", message="Explicit broad phase tests", category=NewtonWarning)
+                        BroadPhaseExplicit()._warn_large_pair_count(pairs, worlds, len(counts) - 1)
+                    self.assertEqual(len(caught), int(expected_warning))
+                    self.assertEqual(read_pairs.call_count, expected_reads)
+                    self.assertEqual(read_worlds.call_count, expected_reads)
+                    if caught:
+                        self.assertIn("broad_phase='sap'", str(caught[0].message))
+
+    def test_sap_auto_sort_selection(self):
+        """Select bounded tile sizes for small and medium-sized SAP worlds."""
+        cases = (
+            (0, "segmented", 0),
+            (1, "tile", 32),
+            (32, "tile", 32),
+            (33, "tile", 64),
+            (63, "tile", 64),
             (64, "tile", 128),
             (129, "tile", 256),
             (257, "tile", 512),
@@ -222,57 +326,9 @@ class TestBroadPhase(unittest.TestCase):
         )
         self.assertEqual(int(candidate_pair_count.numpy()[0]), 3)
 
-    @unittest.skipUnless(wp.get_cuda_device_count() > 0, "CUDA is required for graph capture")
-    def test_sap_single_segment_capture_replay(self):
-        """Capture and replay single-segment SAP through segmented sorting."""
-        shape_count = 4
-        device = wp.get_device("cuda:0")
-        shape_lower = wp.full(shape_count, wp.vec3(-1.0), dtype=wp.vec3, device=device)
-        shape_upper = wp.full(shape_count, wp.vec3(1.0), dtype=wp.vec3, device=device)
-        shape_group = wp.array([0, 1, 1, -1], dtype=wp.int32, device=device)
-        shape_world = wp.full(shape_count, -1, dtype=wp.int32, device=device)
-        candidate_pair = wp.zeros(6, dtype=wp.vec2i, device=device)
-        candidate_pair_count = wp.zeros(1, dtype=wp.int32, device=device)
-        broad_phase = BroadPhaseSAP(shape_world, sort_type="segmented", device=device)
-
-        broad_phase.launch(
-            shape_lower,
-            shape_upper,
-            None,
-            shape_group,
-            shape_world,
-            shape_count,
-            candidate_pair,
-            candidate_pair_count,
-            device=device,
-        )
-        with mock.patch.object(
-            wp.utils,
-            "segmented_sort_pairs",
-            wraps=wp.utils.segmented_sort_pairs,
-        ) as segmented_sort:
-            with wp.ScopedCapture(device=device) as capture:
-                broad_phase.launch(
-                    shape_lower,
-                    shape_upper,
-                    None,
-                    shape_group,
-                    shape_world,
-                    shape_count,
-                    candidate_pair,
-                    candidate_pair_count,
-                    device=device,
-                )
-
-        segmented_sort.assert_called_once()
-        for _ in range(2):
-            wp.capture_launch(capture.graph)
-            wp.synchronize_device(device)
-            self.assertEqual(int(candidate_pair_count.numpy()[0]), 3)
-
     def test_sap_broadphase_auto(self):
         """Generate correct SAP pairs with automatic sort selection."""
-        for shape_count in (70, 150, 300):
+        for shape_count in (2, 31, 33, 63, 70, 150, 300):
             with self.subTest(shape_count=shape_count):
                 self._test_sap_broadphase_impl("auto", shape_count)
 
@@ -287,6 +343,171 @@ class TestBroadPhase(unittest.TestCase):
     def test_sap_edge_cases_auto(self):
         """Handle SAP edge cases with automatic sort selection."""
         self._test_sap_edge_cases_impl("auto")
+
+    def test_tree_broadphase(self):
+        """Generate the reference pairs with the implicit tree."""
+        for shape_count in (2, 3, 33, 300):
+            with self.subTest(shape_count=shape_count):
+                self._test_sap_broadphase_impl("tree", shape_count)
+        self._test_sap_broadphase_multiple_worlds_impl("tree")
+        self._test_sap_broadphase_with_shape_flags_impl("tree")
+        self._test_sap_edge_cases_impl("tree")
+
+    def test_tree_respects_active_shape_prefix(self):
+        """Exclude inactive shapes when reusing the tree for a shorter prefix."""
+        for device in get_test_devices():
+            with self.subTest(device=device):
+                worlds = wp.array([0, -1, 0, 1, 1], dtype=wp.int32, device=device)
+                lower = wp.zeros(5, dtype=wp.vec3, device=device)
+                upper = wp.full(5, wp.vec3(1.0), dtype=wp.vec3, device=device)
+                groups = wp.ones(5, dtype=wp.int32, device=device)
+                pairs = wp.empty(10, dtype=wp.vec2i, device=device)
+                count = wp.zeros(1, dtype=wp.int32, device=device)
+                tree = _BroadPhaseImplicitTree(worlds)
+                for active, expected in (
+                    (2, {(0, 1)}),
+                    (5, {(0, 1), (0, 2), (1, 2), (1, 3), (1, 4), (3, 4)}),
+                    (0, set()),
+                    (2, {(0, 1)}),
+                ):
+                    tree.launch(lower[:active], upper[:active], None, groups[:active], active, pairs, count)
+                    actual = pairs.numpy()[: int(count.numpy()[0])]
+                    self.assertEqual(len(actual), len(expected))
+                    self.assertEqual({tuple(pair) for pair in actual}, expected)
+
+                # Group zero disables arbitrary slots without changing world ranges.
+                for group in (0, 1):
+                    groups.assign(np.array([1, group, 1, 1, 1], dtype=np.int32))
+                    tree.launch(lower, upper, None, groups, 5, pairs, count)
+                    leaves = tree._leaf_shape.numpy()
+                    self.assertEqual(1 in leaves, bool(group))
+                    expected = {(0, 2), (3, 4)}
+                    if group:
+                        expected.update({(0, 1), (1, 2), (1, 3), (1, 4)})
+                    actual = pairs.numpy()[: int(count.numpy()[0])]
+                    self.assertEqual(sorted(map(tuple, actual)), sorted(expected))
+
+    def test_tree_skips_invalid_bounds(self):
+        """An invalid pose must not send spurious mesh pairs to the narrow phase."""
+        for device in get_test_devices():
+            with self.subTest(device=device):
+                worlds = wp.zeros(3, dtype=wp.int32, device=device)
+                bounds = np.zeros((3, 3), dtype=np.float32)
+                bounds[1] = np.nan
+                lower = wp.array(bounds, dtype=wp.vec3, device=device)
+                upper = wp.array(bounds + 1.0, dtype=wp.vec3, device=device)
+                groups = wp.ones(3, dtype=wp.int32, device=device)
+                pairs = wp.empty(6, dtype=wp.vec2i, device=device)
+                count = wp.zeros(1, dtype=wp.int32, device=device)
+                tree = _BroadPhaseImplicitTree(worlds)
+                motion = wp.array(bounds, dtype=wp.vec3, device=device)
+                tree.launch(lower, upper, None, groups, 3, pairs, count, shape_displacement=motion)
+                np.testing.assert_array_equal(pairs.numpy()[: int(count.numpy()[0])], [[0, 2]])
+
+    def test_tree_accepts_sparse_world_ids(self):
+        """Keep sparse worlds isolated and pair each one with global shapes."""
+        device = wp.get_device()
+        worlds = wp.array([0, 2147483647, -1, 2147483647], dtype=wp.int32, device=device)
+        lower = wp.zeros(4, dtype=wp.vec3, device=device)
+        upper = wp.full(4, wp.vec3(1.0), dtype=wp.vec3, device=device)
+        groups = wp.ones(4, dtype=wp.int32, device=device)
+        pairs = wp.empty(6, dtype=wp.vec2i, device=device)
+        count = wp.zeros(1, dtype=wp.int32, device=device)
+        _BroadPhaseImplicitTree(worlds).launch(lower, upper, None, groups, 4, pairs, count)
+        actual = pairs.numpy()[: int(count.numpy()[0])]
+        self.assertEqual(len(actual), 4)
+        self.assertEqual({tuple(pair) for pair in actual}, {(0, 2), (1, 2), (1, 3), (2, 3)})
+
+    def test_tree_ground_plane_preserves_morton_order(self):
+        """Keep nearby shapes spatially sorted and retain their ground-plane pairs."""
+        builder = ModelBuilder()
+        plane = builder.add_ground_plane()
+        boxes = []
+        for x in (2.0, 0.0, 1.0):
+            body = builder.add_link(xform=wp.transform(wp.vec3(x, 0.0, 0.2), wp.quat_identity()))
+            boxes.append(builder.add_shape_box(body, hx=0.25, hy=0.25, hz=0.25))
+        for device in get_test_devices():
+            with self.subTest(device=device):
+                model = builder.finalize(device=device)
+                pipeline = CollisionPipeline(model, broad_phase="tree", shape_pairs_max=16, rigid_contact_max=32)
+                pipeline.collide(model.state(), pipeline.contacts())
+                count = int(pipeline.broad_phase_pair_count.numpy()[0])
+                pairs = pipeline.broad_phase_shape_pairs.numpy()[:count]
+                self.assertEqual(sorted(map(tuple, pairs)), [(plane, box) for box in boxes])
+                leaves = pipeline.broad_phase._leaf_shape.numpy()
+                self.assertEqual([leaf for leaf in leaves if leaf in boxes], [boxes[1], boxes[2], boxes[0]])
+
+    def test_tree_matches_sap_on_coincident_worlds(self):
+        """Match SAP pairs for many overlapping worlds with global shapes and all pair filters.
+
+        Every world holds the same jittered boxes at the same place, so world runs and
+        global shapes share tree nodes and only the world ranges keep worlds apart.
+        """
+        device = wp.get_device()
+        rng = np.random.default_rng(7)
+        world_count, per_world, global_count = 37, 11, 3
+        world_shapes = world_count * per_world
+        count = world_shapes + global_count
+        centers = np.tile(rng.random((per_world, 3)), (world_count, 1)) + rng.normal(0.0, 0.01, (world_shapes, 3))
+        centers = np.vstack([centers, rng.random((global_count, 3))])
+        half = rng.uniform(0.05, 0.3, (count, 3))
+        worlds = np.append(np.repeat(np.arange(world_count), per_world), [-1] * global_count).astype(np.int32)
+        # Shapes 0 and 1 share a body, some shapes are static, and two pairs are excluded.
+        shape_body = np.arange(count, dtype=np.int32)
+        shape_body[1] = 0
+        shape_body[rng.choice(count, 20, replace=False)] = -1
+        shape_world = wp.array(worlds, device=device)
+        args = (
+            wp.array(centers - half, dtype=wp.vec3, device=device),
+            wp.array(centers + half, dtype=wp.vec3, device=device),
+            wp.array(rng.uniform(0.0, 0.05, count).astype(np.float32), device=device),
+            wp.array(rng.choice([-1, 1, 2], count).astype(np.int32), device=device),
+        )
+        kwargs = {
+            "filter_pairs": wp.array([(0, 2), (3, per_world + 3)], dtype=wp.vec2i, device=device),
+            "shape_body": wp.array(shape_body, device=device),
+            "body_flags": wp.zeros(count, dtype=wp.int32, device=device),
+            "shape_displacement": wp.array(rng.normal(0.0, 0.1, (count, 3)), dtype=wp.vec3, device=device),
+        }
+        results = []
+        for broad_phase in (BroadPhaseSAP(shape_world), _BroadPhaseImplicitTree(shape_world)):
+            pairs = wp.zeros(count * count, dtype=wp.vec2i, device=device)
+            pair_count = wp.zeros(1, dtype=wp.int32, device=device)
+            world_args = (shape_world,) if isinstance(broad_phase, BroadPhaseSAP) else ()
+            broad_phase.launch(*args, *world_args, count, pairs, pair_count, device=device, **kwargs)
+            found = pairs.numpy()[: int(pair_count.numpy()[0])]
+            results.append({tuple(pair) for pair in found})
+            self.assertEqual(len(results[-1]), len(found))
+        self.assertGreater(len(results[0]), world_shapes)
+        self.assertEqual(results[1], results[0])
+
+    def test_tree_graph_capture_follows_moving_shapes(self):
+        """Replay a captured tree launch after the shapes moved."""
+        device = wp.get_device()
+        if not device.is_cuda:
+            self.skipTest("CUDA graph capture requires a CUDA device")
+        count = 64
+        centers = np.zeros((count, 3), dtype=np.float32)
+        centers[:, 0] = np.arange(count) // 2
+        lower = wp.array(centers - 0.1, dtype=wp.vec3, device=device)
+        upper = wp.array(centers + 0.1, dtype=wp.vec3, device=device)
+        groups = wp.ones(count, dtype=wp.int32, device=device)
+        worlds = wp.zeros(count, dtype=wp.int32, device=device)
+        pairs = wp.empty(count, dtype=wp.vec2i, device=device)
+        pair_count = wp.zeros(1, dtype=wp.int32, device=device)
+        broad_phase = _BroadPhaseImplicitTree(worlds)
+        with wp.ScopedCapture(device=device) as capture:
+            broad_phase.launch(lower, upper, None, groups, count, pairs, pair_count)
+        for _ in range(2):
+            wp.capture_launch(capture.graph)
+            expected = {
+                (i, j) for i in range(count) for j in range(i + 1, count) if abs(centers[i, 0] - centers[j, 0]) < 0.2
+            }
+            self.assertEqual({tuple(pair) for pair in pairs.numpy()[: int(pair_count.numpy()[0])]}, expected)
+            # Move every odd shape onto the next pair.
+            centers[1::2, 0] = np.minimum(centers[1::2, 0] + 1.0, count // 2 - 1)
+            lower.assign(centers - 0.1)
+            upper.assign(centers + 0.1)
 
     def test_sap_chunk_advance_avoids_int32_overflow(self):
         """Stop dense SAP scheduling before the next chunk would overflow."""
@@ -410,16 +631,17 @@ class TestBroadPhase(unittest.TestCase):
                     shape_displacement=displacement,
                 )
             else:
+                world_args = () if isinstance(broad_phase, _BroadPhaseImplicitTree) else (shape_world,)
                 broad_phase.launch(
                     lower,
                     upper,
                     None,
                     shape_group,
-                    shape_world,
+                    *world_args,
                     2,
                     candidate_pair,
                     candidate_pair_count,
-                    device,
+                    device=device,
                     shape_displacement=displacement,
                 )
             return int(candidate_pair_count.numpy()[0])
@@ -442,6 +664,7 @@ class TestBroadPhase(unittest.TestCase):
         for broad_phase in (
             BroadPhaseAllPairs(shape_world, device=device),
             BroadPhaseSAP(shape_world, device=device),
+            _BroadPhaseImplicitTree(shape_world, device=device),
             BroadPhaseExplicit(),
         ):
             with self.subTest(broad_phase=type(broad_phase).__name__):
@@ -1212,14 +1435,14 @@ class TestBroadPhase(unittest.TestCase):
         shape_world = wp.array(np.full(ngeom, 0, dtype=np.int32), dtype=wp.int32)
 
         # Initialize BroadPhaseSAP with shape_world for precomputation
-        sap_broadphase = BroadPhaseSAP(shape_world, sort_type=sort_type)
+        sap_broadphase = _sorting_broad_phase(shape_world, sort_type)
 
         sap_broadphase.launch(
             geom_lower,
             geom_upper,
             geom_cutoff,
             collision_group,
-            shape_world,
+            *((shape_world,) if sort_type != "tree" else ()),
             ngeom,
             candidate_pair,
             candidate_pair_count,
@@ -1359,13 +1582,13 @@ class TestBroadPhase(unittest.TestCase):
         candidate_pair = wp.array(np.zeros((max_candidate_pair, 2), dtype=wp.int32), dtype=wp.vec2i)
 
         # Initialize and launch SAP broad phase
-        sap_broadphase = BroadPhaseSAP(shape_world, sort_type=sort_type)
+        sap_broadphase = _sorting_broad_phase(shape_world, sort_type)
         sap_broadphase.launch(
             geom_lower,
             geom_upper,
             geom_cutoff,
             collision_group,
-            shape_world,
+            *((shape_world,) if sort_type != "tree" else ()),
             ngeom,
             candidate_pair,
             candidate_pair_count,
@@ -1517,19 +1740,20 @@ class TestBroadPhase(unittest.TestCase):
         candidate_pair = wp.array(np.zeros((num_lower_tri_elements, 2), dtype=wp.int32), dtype=wp.vec2i)
 
         # Initialize SAP broad phase with shape_flags
-        sap_broadphase = BroadPhaseSAP(shape_world, shape_flags=shape_flags, sort_type=sort_type)
+        sap_broadphase = _sorting_broad_phase(shape_world, sort_type, shape_flags)
 
         # Verify num_regular_worlds is correct after filtering
         colliding_worlds = np.unique(np_shape_world[colliding_mask])
         colliding_worlds = colliding_worlds[colliding_worlds >= 0]  # Exclude -1
         expected_num_regular_worlds = len(colliding_worlds)
 
-        self.assertEqual(
-            sap_broadphase.num_regular_worlds,
-            expected_num_regular_worlds,
-            f"num_regular_worlds mismatch: expected {expected_num_regular_worlds} "
-            f"(after filtering), got {sap_broadphase.num_regular_worlds}",
-        )
+        if sort_type != "tree":
+            self.assertEqual(
+                sap_broadphase.num_regular_worlds,
+                expected_num_regular_worlds,
+                f"num_regular_worlds mismatch: expected {expected_num_regular_worlds} "
+                f"(after filtering), got {sap_broadphase.num_regular_worlds}",
+            )
 
         # Launch SAP broad phase
         sap_broadphase.launch(
@@ -1537,7 +1761,7 @@ class TestBroadPhase(unittest.TestCase):
             geom_upper,
             geom_cutoff,
             collision_group,
-            shape_world,
+            *((shape_world,) if sort_type != "tree" else ()),
             ngeom,
             candidate_pair,
             candidate_pair_count,
@@ -2320,13 +2544,13 @@ class TestBroadPhase(unittest.TestCase):
         candidate_pair = wp.array(np.zeros((num_lower_tri_elements, 2), dtype=wp.int32), dtype=wp.vec2i)
 
         # Initialize and launch SAP broad phase
-        sap_broadphase = BroadPhaseSAP(shape_world, sort_type=sort_type)
+        sap_broadphase = _sorting_broad_phase(shape_world, sort_type)
         sap_broadphase.launch(
             geom_lower,
             geom_upper,
             geom_cutoff,
             collision_group,
-            shape_world,
+            *((shape_world,) if sort_type != "tree" else ()),
             ngeom,
             candidate_pair,
             candidate_pair_count,
@@ -2491,6 +2715,44 @@ class TestBroadPhase(unittest.TestCase):
 
         self.assertTrue(has_sphere_b_ground, "SAP: Sphere B (large margin) should overlap ground")
         self.assertFalse(has_sphere_a_ground, "SAP: Sphere A (small margin) should NOT overlap ground")
+
+    def test_sap_conditional_capture_retains_overlapping_pairs(self):
+        """Capture SAP without allocating scan storage inside a conditional body."""
+        device = wp.get_device()
+        if not device.is_cuda or not wp.is_conditional_graph_supported():
+            self.skipTest("Conditional graph capture requires a supported CUDA device")
+        if not hasattr(wp.utils, "array_scan_temp_storage_size"):
+            self.skipTest("Conditional SAP capture requires Warp scan storage support")
+
+        count = 128
+        centers = np.zeros((count, 3), dtype=np.float32)
+        centers[:, 0] = np.arange(count) // 2
+        lower = wp.array(centers - 0.1, dtype=wp.vec3, device=device)
+        upper = wp.array(centers + 0.1, dtype=wp.vec3, device=device)
+        groups = wp.ones(count, dtype=wp.int32, device=device)
+        worlds = wp.zeros(count, dtype=wp.int32, device=device)
+        pairs = wp.empty(count // 2, dtype=wp.vec2i, device=device)
+        pair_count = wp.zeros(1, dtype=wp.int32, device=device)
+        enabled = wp.ones(1, dtype=wp.int32, device=device)
+        broad_phase = BroadPhaseSAP(worlds, device=device)
+
+        def launch():
+            broad_phase.launch(lower, upper, None, groups, worlds, count, pairs, pair_count, device=device)
+
+        launch()
+        pair_count.zero_()
+        with wp.ScopedCapture(device=device) as capture:
+            wp.capture_if(enabled, on_true=launch)
+        for _ in range(2):
+            wp.capture_launch(capture.graph)
+            actual_count = int(pair_count.numpy()[0])
+            self.assertEqual(actual_count, count // 2)
+            actual_pairs = {tuple(pair) for pair in pairs.numpy()[:actual_count]}
+            self.assertEqual(actual_pairs, {(i, i + 1) for i in range(0, count, 2)})
+        enabled.zero_()
+        pair_count.zero_()
+        wp.capture_launch(capture.graph)
+        self.assertEqual(int(pair_count.numpy()[0]), 0)
 
 
 if __name__ == "__main__":

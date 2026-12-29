@@ -3,7 +3,9 @@
 
 from .articulation import eval_fk, eval_ik, eval_inverse_dynamics_force, eval_jacobian, eval_mass_matrix
 from .builder import ModelBuilder
+from .camera import CameraLensType
 from .collide import CollisionPipeline
+from .collision_schedule import CollisionSubstepScheduler
 from .contact_kinematics import eval_rigid_contact_kinematics
 from .contacts import Contacts
 from .control import Control
@@ -12,6 +14,7 @@ from .enums import (
     JointTargetMode,
     JointType,
     ModelFlags,
+    ShapeFrictionMode,
     StateFlags,
 )
 from .inverse_dynamics import eval_inverse_dynamics_passive
@@ -19,10 +22,13 @@ from .joint_mimic import eval_mimic
 from .model import Model
 from .rod import Rod
 from .state import State
+from .tendon import TendonGuide, TendonGuideFlags, TendonGuideType
 
 __all__ = [
     "BodyFlags",
+    "CameraLensType",
     "CollisionPipeline",
+    "CollisionSubstepScheduler",
     "Contacts",
     "Control",
     "JointTargetMode",
@@ -31,8 +37,12 @@ __all__ = [
     "ModelBuilder",
     "ModelFlags",
     "Rod",
+    "ShapeFrictionMode",
     "State",
     "StateFlags",
+    "TendonGuide",
+    "TendonGuideFlags",
+    "TendonGuideType",
     "eval_fk",
     "eval_ik",
     "eval_inverse_dynamics_force",
