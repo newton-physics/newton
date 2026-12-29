@@ -25,8 +25,7 @@ from .raycast import ray_intersect_box, ray_intersect_cylinder
 from .simplex_solver import GJK_CUTOFF_TOLERANCE, coordinate_scale, create_solve_closest_distance
 from .support_function import (
     _CONVEX_SUPPORT_RESOLUTION_MASK,
-    _TRIANGLE_BOUNDARY_VERTEX_ONLY,
-    _TRIANGLE_FLAT_INTERIOR,
+    _TRIANGLE_SKIP_EDGE_REFINEMENT,
     GeoTypeEx,
     _has_verified_hull,
     _octahedral_support_seed,
@@ -394,6 +393,11 @@ def _create_triangle_hull_edge_refiner(support_func: Any, raycast: Any):
         best_depth = -distance - tolerance
         if best_depth <= 0.0 or wp.length_sq(face) == 0.0:
             return point_a, point_b, normal, distance
+        # If a disk of radius d fits around the projected witness at depth >= d,
+        # any axis at angle theta to the front normal has at least
+        # d * (cos(theta) + sin(theta)) >= d overlap in the front hemisphere.
+        if wp.dot(face, point_b) <= -best_depth and triangle_contains_projection(triangle, point_b, -best_depth):
+            return point_a, point_b, normal, distance
         # Evaluate the triangle and the scaled hull in the same frame.
         a = wp.quat_rotate_inv(rotation, -position)
         ab = wp.quat_rotate_inv(rotation, triangle.scale)
@@ -419,7 +423,8 @@ def _create_triangle_hull_edge_refiner(support_func: Any, raycast: Any):
         nearest = float(1.0e30)
         # At a boundary vertex all three edges may be coplanar seams.
         # In that case try in-plane normals to the nearby hull edges.
-        vertex_only = (triangle.smooth_edges & _TRIANGLE_BOUNDARY_VERTEX_ONLY) != 0
+        seams = (triangle.smooth_edges >> 6) & 7
+        vertex_only = seams == 7
         tangent = front
         ab_hull = wp.vec3(0.0)
         ac_hull = wp.vec3(0.0)
@@ -427,7 +432,7 @@ def _create_triangle_hull_edge_refiner(support_func: Any, raycast: Any):
             axis = front
             if feature < 3:
                 # Ignore coplanar seams, where the mesh continues.
-                if vertex_only or (triangle.smooth_edges & (1 << feature)) != 0:
+                if (seams & (1 << feature)) != 0:
                     continue
                 edge = ab if feature == 0 else (ac - ab if feature == 1 else -ac)
                 axis = wp.normalize(wp.cross(edge, front))
@@ -628,7 +633,7 @@ def create_solve_convex_multi_contact(
             if (
                 geom_a.shape_type == int(GeoTypeEx.TRIANGLE)
                 and geom_b.shape_type == GeoType.CONVEX_MESH
-                and (geom_a.smooth_edges & _TRIANGLE_FLAT_INTERIOR) == 0
+                and (geom_a.smooth_edges & _TRIANGLE_SKIP_EDGE_REFINEMENT) == 0
                 and signed_distance < 0.0
             ):
                 point_a, point_b, normal, signed_distance = triangle_hull_edge_refiner(

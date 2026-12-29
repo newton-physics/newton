@@ -43,8 +43,7 @@ _CENTERED_BOX_SUPPORT_TIE_EPSILON = 1.0e-6
 _CONVEX_HULL_VALID = wp.constant(1 << 16)
 _MESH_COPLANAR_EDGES = wp.constant(1 << 17)
 _CONVEX_SUPPORT_RESOLUTION_MASK = wp.constant((1 << 16) - 1)
-_TRIANGLE_FLAT_INTERIOR = wp.constant(1 << 6)
-_TRIANGLE_BOUNDARY_VERTEX_ONLY = wp.constant(1 << 7)
+_TRIANGLE_SKIP_EDGE_REFINEMENT = wp.constant(1 << 9)
 
 TRIANGLE_PRISM_EXTRUSION = 1.0
 """Depth [m] a triangle is extruded along -Z to give a heightfield cell volume."""
@@ -237,7 +236,7 @@ class GenericShapeData:
     center: wp.vec3  # Precomputed local AABB center for convex seed initialization.
     bounds_half: wp.vec3  # Optional enclosing local AABB half-extents for penetration bounds.
     shape_index: int  # Index for optional model-owned support-map acceleration data.
-    smooth_edges: int  # Coplanar AB/BC/CA in bits 0-2, concave in bits 3-5, triangle flags above.
+    smooth_edges: int  # AB/BC/CA masks: manifold seams in bits 0-2, concave in 3-5, continuous surface in 6-8.
 
 
 @wp.func
@@ -255,8 +254,8 @@ def triangle_smooth_edges(
         return 0
     mask = topology[index]
     if scale[0] * scale[1] * scale[2] < 0.0:
-        # Swap AB and CA in both masks, preserving the triangle-wide flags.
-        mask = ((mask & 0b001001) << 2) | (mask & ~0b101101) | ((mask & 0b100100) >> 2)
+        # Swap AB and CA in each mask, preserving the triangle-wide flags.
+        mask = ((mask & 0b001_001_001) << 2) | (mask & ~0b101_101_101) | ((mask & 0b100_100_100) >> 2)
     return mask
 
 

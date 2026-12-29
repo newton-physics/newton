@@ -104,7 +104,15 @@ def _explicit_mesh_support(
     neighbors = model._convex_support_neighbors
     metadata = model._shape_support_data.numpy().copy()
     chunks = []
-    _pack_mesh_seams(model.shape_source, mesh_indices.tolist(), metadata, chunks, len(neighbors))
+    _pack_mesh_seams(
+        model.shape_source,
+        mesh_indices.tolist(),
+        metadata,
+        chunks,
+        len(neighbors),
+        mesh_ids=model.shape_source_ptr.numpy(),
+        finalized_meshes={mesh.id: mesh for mesh in model._mesh_keep_alive},
+    )
     if not chunks:
         return None
     extra = np.concatenate(chunks)

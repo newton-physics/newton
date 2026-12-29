@@ -817,6 +817,27 @@ def test_refinement_triangle_hull_finite_edge(test, device):
                     if not closed or direction[0] == 1.0:
                         np.testing.assert_allclose(relative @ frame_side, 0.0, atol=2.0e-5)
 
+    # Extend the isolated wall past the rim. The two half-edges above z=0
+    # cover the long edge below it, so neither side offers a vertical exit.
+    vertices = [(0, -1, -1), (0, 1, 0), (0, -1, 0), (0, 0, 0), (0, 0, 1)]
+    for split, double_sided in ((True, False), (True, True), (False, True)):
+        with test.subTest(split=split, double_sided=double_sided):
+            faces = [(0, 1, 2)] + ([(2, 3, 4), (3, 1, 4)] if split else [(2, 1, 4)])
+            hull, wall, normals = _contacts(
+                test,
+                device,
+                (0.05, 0.02, 0.005),
+                vertices,
+                faces + [face[::-1] for face in faces] if double_sided else faces,
+                wp.transform((-0.031, -0.1, -0.003), wp.quat_identity()),
+                (1.0, 1.0, 1.0),
+                triangle=True,
+                hull_box=True,
+                gap=0.0,
+            )
+            np.testing.assert_allclose(normals[:, 0], -1.0, atol=1.0e-5)
+            np.testing.assert_allclose(wall[:, 0] - hull[:, 0], 0.019, atol=2.0e-5)
+
 
 def test_refinement_triangle_hull_boundary_vertex(test, device):
     """A triangle with three internal edges can still touch the rim at a vertex."""

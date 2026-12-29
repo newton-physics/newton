@@ -16860,15 +16860,17 @@ class ModelBuilder:
                 mesh_id = int(geo_sources[shape_idx])
                 if mesh_id not in boundary_starts:
                     closed = shape_mesh_properties[shape_idx] & int(MeshProperties.WATERTIGHT)
-                    mesh = None if closed else finalized_meshes.get(mesh_id)
+                    # Doubled sheets can pass the watertightness check even
+                    # with split seams. Only their first seam pass needs the BVH.
+                    mesh = finalized_meshes.get(mesh_id)
                     start = -1
-                    if mesh is not None or source._coplanar_edge_masks is None:
+                    if (not closed and mesh is not None) or source._coplanar_edge_masks is None:
                         flags, masks = _compute_mesh_edge_flags(
                             source.vertices, source.indices, mesh, compute_seams=source._coplanar_edge_masks is None
                         )
                         if masks is not None:
                             source._coplanar_edge_masks = masks
-                        if flags is not None:
+                        if not closed and flags is not None:
                             start = boundary_offset
                             boundary_chunks.append(flags)
                             boundary_offset += len(flags)
@@ -16935,6 +16937,8 @@ class ModelBuilder:
                 shape_support_data,
                 support_neighbor_chunks,
                 neighbor_offset,
+                mesh_ids=geo_sources,
+                finalized_meshes=finalized_meshes,
             )
 
             m._shape_support_data = wp.array(shape_support_data, dtype=wp.vec4i, device=device)
