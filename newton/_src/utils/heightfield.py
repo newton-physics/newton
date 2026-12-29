@@ -357,6 +357,38 @@ def sample_sdf_grad_heightfield(
 
 
 @wp.func
+def _samples_coplanar(h: wp.array[wp.float32], a: int, b: int, c: int, d: int) -> wp.bool:
+    """Whether four normalized samples lie in one plane, given that ``ab`` and ``cd`` share a midpoint."""
+    return wp.abs((h[a] + h[b]) - (h[c] + h[d])) <= 1.0e-6
+
+
+@wp.func
+def _heightfield_smooth_edges(
+    hfd: HeightfieldData, elevation_data: wp.array[wp.float32], row: int, col: int, tri_sub: int
+) -> int:
+    """Return the AB/BC/CA bits of the triangle edges whose neighbor is coplanar."""
+    n = hfd.ncol
+    i = hfd.data_offset + row * n + col
+    diagonal = _samples_coplanar(elevation_data, i, i + n + 1, i + 1, i + n)
+    edges = 0
+    if tri_sub == 0:
+        if row > 0 and _samples_coplanar(elevation_data, i - n, i + n + 1, i, i + 1):
+            edges |= 1
+        if col < n - 2 and _samples_coplanar(elevation_data, i, i + n + 2, i + 1, i + n + 1):
+            edges |= 2
+        if diagonal:
+            edges |= 4
+    else:
+        if diagonal:
+            edges |= 1
+        if row < hfd.nrow - 2 and _samples_coplanar(elevation_data, i, i + 2 * n + 1, i + n, i + n + 1):
+            edges |= 2
+        if col > 0 and _samples_coplanar(elevation_data, i - 1, i + n + 1, i, i + n):
+            edges |= 4
+    return edges
+
+
+@wp.func
 def get_triangle_shape_from_heightfield(
     hfd: HeightfieldData,
     elevation_data: wp.array[wp.float32],
@@ -438,6 +470,7 @@ def get_triangle_shape_from_heightfield(
     shape_data.scale = v1_local - v0_local  # B - A in local space
     shape_data.auxiliary = v2_local - v0_local  # C - A in local space
     shape_data.center = wp.vec3(0.0, 0.0, 0.0)
+    shape_data.smooth_edges = _heightfield_smooth_edges(hfd, elevation_data, row, col, tri_sub)
 
     return shape_data, v0_world
 

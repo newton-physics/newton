@@ -803,6 +803,51 @@ class TestHeightfield(unittest.TestCase):
         self.assertGreater(float(np.dot(normal[deepest], expected_normal)), 0.999)
         self.assertAlmostEqual(float(point0[deepest][2] - slope * point0[deepest][0]), 0.0, places=5)
 
+    def test_heightfield_coplanar_seams_keep_face_normal(self):
+        """Verify edges between coplanar heightfield triangles do not push a shape sideways."""
+        radius = 0.022
+        depth = 0.006
+        # Both sides of a column edge, a row edge and a cell diagonal.
+        points = ((-0.003, 0.033), (0.003, 0.033), (0.067, -0.003), (0.067, 0.003), (0.052, 0.048), (0.048, 0.052))
+        grid = np.linspace(-0.2, 0.2, 5, dtype=np.float32)
+        for slope_x, slope_y in ((0.0, 0.0), (0.3, 0.2)):
+            elevation = slope_x * grid[None, :] + slope_y * grid[:, None]
+            face_normal = np.array((-slope_x, -slope_y, 1.0)) / np.sqrt(slope_x**2 + slope_y**2 + 1.0)
+            for x, y in points:
+                for half_height in (0.0, 0.001):
+                    with self.subTest(slope=(slope_x, slope_y), point=(x, y), half_height=half_height):
+                        builder = newton.ModelBuilder()
+                        builder.add_shape_heightfield(heightfield=Heightfield(elevation, 5, 5, hx=0.2, hy=0.2))
+                        center = np.array((x, y, slope_x * x + slope_y * y)) + (radius - depth) * face_normal
+                        body = builder.add_body(xform=wp.transform(wp.vec3(*center), wp.quat_identity()))
+                        if half_height:
+                            builder.add_shape_capsule(body, radius=radius, half_height=half_height)
+                        else:
+                            builder.add_shape_sphere(body, radius=radius)
+                        model = builder.finalize()
+                        distance, normal, _ = self._get_contact_kinematics(model, model.state())
+                        normals = normal[distance < 0.0]
+                        self.assertGreater(len(normals), 0)
+                        np.testing.assert_allclose(normals, np.tile(face_normal, (len(normals), 1)), atol=1.0e-3)
+
+    def test_heightfield_ridge_keeps_edge_normal(self):
+        """Verify a crease between two cells still supports a sphere from its edge."""
+        radius = 0.022
+        depth = 0.006
+        elevation = np.tile(-np.abs(np.linspace(-0.2, 0.2, 5, dtype=np.float32)), (5, 1))
+        builder = newton.ModelBuilder()
+        builder.add_shape_heightfield(heightfield=Heightfield(elevation, 5, 5, hx=0.2, hy=0.2))
+        body = builder.add_body(xform=wp.transform((0.0, 0.033, radius - depth), wp.quat_identity()))
+        builder.add_shape_sphere(body, radius=radius)
+        model = builder.finalize()
+
+        distance, normal, _ = self._get_contact_kinematics(model, model.state())
+
+        self.assertAlmostEqual(float(np.min(distance)), -depth, places=4)
+        np.testing.assert_allclose(
+            normal[distance < 0.0], np.tile((0.0, 0.0, 1.0), (np.sum(distance < 0.0), 1)), atol=1e-3
+        )
+
     def test_heightfield_recovers_buried_sphere(self):
         """Recover from deep burial along the face normal on planar terrain and vertically in a steep valley."""
         radius = 0.034
