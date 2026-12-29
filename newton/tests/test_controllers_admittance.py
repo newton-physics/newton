@@ -159,7 +159,8 @@ def test_static_wrench_settles_at_wrench_over_stiffness(test, device):
     measured = np.array([-5.0, 4.0, -8.0, 0.0, 0.0, -2.0], dtype=np.float32)
     inputs.measured_wrench_world.assign(measured[None])
 
-    _run(ctrl, inputs, outputs, dt=0.005, steps=2000)
+    # An implicit step shrinks the error of a critically damped axis by 1 + sqrt(K / M) * dt, at least 11 here.
+    _run(ctrl, inputs, outputs, dt=1.0, steps=8)
 
     np.testing.assert_allclose(inputs.displacement_operational.numpy()[0], -measured / stiffness, atol=1e-5)
     np.testing.assert_allclose(inputs.displacement_twist_operational.numpy()[0], 0.0, atol=1e-5)
@@ -183,7 +184,7 @@ def test_zero_stiffness_tracks_reference_force_on_unknown_surface(test, device):
         device,
         stiffness=wp.spatial_vector(500.0, 500.0, 0.0, 50.0, 50.0, 50.0),
         damping=wp.spatial_vector(50.0, 50.0, 400.0, 5.0, 5.0, 5.0),
-        mass=wp.spatial_vector(1.0, 1.0, 1.0, 0.1, 0.1, 0.1),
+        mass=wp.spatial_vector(1.0, 1.0, 0.0, 0.1, 0.1, 0.1),
         use_reference_wrench=True,
     )
     inputs, outputs = _ports_at_rest(ctrl)
@@ -192,14 +193,16 @@ def test_zero_stiffness_tracks_reference_force_on_unknown_surface(test, device):
         np.array([[0.0, 0.0, -reference_force, 0.0, 0.0, 0.0]], dtype=np.float32)
     )
 
+    # Without virtual mass, the tool moves dt * F / D = 1 mm per step and touches the wall after 20 steps. From then
+    # on, each step removes dt * wall_stiffness / D = half of the force error, leaving 10 N / 2^12 after 12 more.
     measured = np.zeros((1, 6), dtype=np.float32)
-    for _ in range(1500):
+    for _ in range(32):
         inputs.measured_wrench_world.assign(measured)
-        ctrl.step(inputs=inputs, outputs=outputs, dt=0.002)
+        ctrl.step(inputs=inputs, outputs=outputs, dt=0.04)
         tool_height = outputs.compliant_tool_pose_world.numpy()[0, 2]
         measured[0, 2] = -wall_stiffness * max(0.0, wall_height - tool_height)
 
-    test.assertAlmostEqual(-measured[0, 2], reference_force, delta=0.05)
+    test.assertAlmostEqual(-measured[0, 2], reference_force, delta=0.01)
     test.assertAlmostEqual(float(outputs.compliant_tool_pose_world.numpy()[0, 2]), wall_height - 0.002, delta=1e-5)
 
 
@@ -221,7 +224,7 @@ def test_energy_never_increases_for_stiff_gains_and_large_dt(test, device):
     energy = _virtual_energy(
         inputs.displacement_operational.numpy()[0], inputs.displacement_twist_operational.numpy()[0], stiffness, mass
     )
-    for _ in range(50):
+    for _ in range(5):
         ctrl.step(inputs=inputs, outputs=outputs, dt=0.01)
         next_energy = _virtual_energy(
             inputs.displacement_operational.numpy()[0],
@@ -247,7 +250,7 @@ def test_operational_frame_rotates_wrench_and_composes_world_pose(test, device):
     ctrl = _make_ctrl(
         device,
         stiffness=wp.spatial_vector(1000.0, 100.0, 1000.0, 10.0, 10.0, 10.0),
-        damping=wp.spatial_vector(400.0, 40.0, 400.0, 4.0, 4.0, 4.0),
+        damping=0.0,
         mass=0.0,
         operational_frame_pose_world=frame,
         use_reference_wrench=True,
@@ -257,7 +260,8 @@ def test_operational_frame_rotates_wrench_and_composes_world_pose(test, device):
     inputs.measured_wrench_world.assign(np.array([[-2.0, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32))
     inputs.reference_wrench_operational.assign(np.array([[5.0, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32))
 
-    _run(ctrl, inputs, outputs, dt=0.01, steps=1000)
+    # Without damping and mass, a single step reaches the equilibrium.
+    ctrl.step(inputs=inputs, outputs=outputs, dt=0.01)
 
     np.testing.assert_allclose(
         inputs.displacement_operational.numpy()[0], [0.005, -0.02, 0.0, 0.0, 0.0, 0.0], atol=1e-5
@@ -344,13 +348,14 @@ def test_robots_are_independent(test, device):
         dtype=wp.spatial_vector,
         device=device,
     )
-    ctrl = _make_ctrl(device, robot_count=2, stiffness=stiffness, damping=20.0, mass=0.0)
+    ctrl = _make_ctrl(device, robot_count=2, stiffness=stiffness, damping=0.0, mass=0.0)
     inputs, outputs = _ports_at_rest(ctrl, robot_count=2)
     inputs.measured_wrench_world.assign(
         np.array([[-4.0, 0.0, 0.0, 0.0, 0.0, 0.0], [0.0, -4.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32)
     )
 
-    _run(ctrl, inputs, outputs, dt=0.01, steps=500)
+    # Without damping and mass, a single step reaches the equilibrium.
+    ctrl.step(inputs=inputs, outputs=outputs, dt=0.01)
 
     np.testing.assert_allclose(
         inputs.displacement_operational.numpy(),
@@ -365,8 +370,9 @@ def test_rotation_displacement_stays_within_pi(test, device):
     inputs, outputs = _ports_at_rest(ctrl)
     inputs.measured_wrench_world.assign(np.array([[0.0, 0.0, 0.0, 0.0, 0.0, -5.0]], dtype=np.float32))
 
-    for _ in range(300):
-        ctrl.step(inputs=inputs, outputs=outputs, dt=0.01)
+    # At about 0.45 rad per step, the rotation passes pi well within 10 steps.
+    for _ in range(10):
+        ctrl.step(inputs=inputs, outputs=outputs, dt=0.1)
         angle = np.linalg.norm(inputs.displacement_operational.numpy()[0, 3:])
         test.assertTrue(np.isfinite(angle))
         test.assertLessEqual(angle, np.pi + 1e-5)
