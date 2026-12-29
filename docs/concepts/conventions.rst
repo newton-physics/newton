@@ -449,12 +449,11 @@ result to linear light once per ray. Pass
 ``sh_color_space=newton.utils.ColorSpace.LINEAR`` for scene-linear radiance,
 which is blended in linear light and not decoded. :class:`~newton.sensors.SensorCamera`
 clamps negative radiance to zero in both cases before blending, while values
-above one are kept as HDR. It evaluates every stored spherical-harmonics band,
-up to degree 3, along the direction from the camera to the splat's center in the
-asset's frame, so rotating the shape rotates its view-dependent color with it.
-``sh_coeffs`` stores the RGB triple of each basis function together, as USD does;
-:meth:`newton.Gaussian.create_from_ply` reorders the channel-by-channel
-coefficients of a PLY file to match.
+above one are kept as HDR. It evaluates spherical harmonics up to degree 3 along
+the direction from the ray's origin to the splat's center, in the asset's frame.
+For pinhole cameras, the ray's origin is the camera position. ``sh_coeffs`` keeps
+the RGB values of each coefficient together, as USD does.
+:meth:`newton.Gaussian.create_from_ply` reorders PLY coefficients to match.
 
 .. note::
 
