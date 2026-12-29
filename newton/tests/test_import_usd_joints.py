@@ -843,6 +843,7 @@ def Xform "World" (
             ("MergedHinge", UsdPhysics.RevoluteJoint, "E", {"physxJoint:jointFriction": 0.5}),
             ("Fixed", UsdPhysics.FixedJoint, "F", {"physxJoint:jointFriction": 0.5}),
             ("Locked", UsdPhysics.Joint, "L", {"physxJoint:jointFriction": 0.5}),
+            ("Distance", UsdPhysics.DistanceJoint, "I", {"physxJoint:jointFriction": 0.5}),
             ("Zero", UsdPhysics.RevoluteJoint, "G", {"physxJoint:jointFriction": 0.0}),
             ("Newton", UsdPhysics.RevoluteJoint, "H", {"physxJoint:jointFriction": 0.5, "newton:friction": 0.25}),
         )
@@ -865,10 +866,11 @@ def Xform "World" (
             builder.default_joint_cfg.friction = 0.125
             result = builder.add_usd(stage, schema_resolvers=resolvers)
             self.assertEqual(result["path_joint_map"]["/MergedSlide"], result["path_joint_map"]["/MergedHinge"])
-            return builder, builder.joint_qd_start[result["path_joint_map"]["/Newton"]]
+            dof_start = {path: builder.joint_qd_start[joint] for path, joint in result["path_joint_map"].items()}
+            return builder, dof_start
 
         with self.assertLogs("newton", "WARNING") as logs:
-            builder, newton_dof = import_stage([SchemaResolverPhysx(), SchemaResolverNewton()])
+            builder, dof_start = import_stage([SchemaResolverPhysx(), SchemaResolverNewton()])
         self.assertEqual(len(logs.records), 1)
         message = logs.records[0].getMessage()
         self.assertIn("physxJoint:jointFriction on 5 joint(s)", message)
@@ -877,7 +879,9 @@ def Xform "World" (
             self.assertEqual(f"/{name}" in message, ignored, name)
         # The coefficient never reaches joint_friction, and an authored Newton friction still does.
         expected = np.full(builder.joint_dof_count, 0.125)
-        expected[newton_dof] = 0.25
+        expected[dof_start["/Newton"]] = 0.25
+        # Distance joints import without friction, whatever the default is.
+        expected[dof_start["/Distance"] : dof_start["/Distance"] + 6] = 0.0
         np.testing.assert_array_equal(builder.joint_friction, expected)
 
         # Without SchemaResolverNewton the coefficient on /Newton is ignored too, and the list is shortened.
