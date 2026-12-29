@@ -29,7 +29,7 @@ from .contact_reduction_global import (
 from .flags import MeshSignMethod
 from .kernels import mesh_query_point_sign, resolve_mesh_sign_method, triangle_closest_point
 from .sdf_planar_recovery import MeshRecoveryData, pair_was_recovered
-from .support_function import _MESH_COPLANAR_EDGES
+from .support_function import _MESH_COPLANAR_EDGES, _TRIANGLE_BOUNDARY_VERTEX_ONLY, _TRIANGLE_FLAT_INTERIOR
 from .utils import WARP_DETERMINISM_OFF, scan_with_total
 
 # Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
@@ -311,7 +311,7 @@ def compute_mesh_boundary_flags(mesh: wp.Mesh) -> np.ndarray:
 
 
 def _pack_mesh_seams(sources, mesh_indices, metadata, chunks, offset):
-    """Append one coplanar edge mask per triangle of each distinct mesh to the support topology."""
+    """Append one edge mask per triangle of each distinct mesh to the support topology."""
     packed = {}
     for index in mesh_indices:
         source = sources[index]
@@ -337,7 +337,7 @@ def _pack_mesh_seams(sources, mesh_indices, metadata, chunks, offset):
 def _compute_mesh_edge_flags(
     vertices: np.ndarray, indices: np.ndarray, mesh: wp.Mesh | None, *, compute_seams: bool
 ) -> tuple[np.ndarray | None, np.ndarray | None]:
-    """Share the exact edge grouping between boundary and coplanar seam detection.
+    """Share the exact edge grouping between boundary, seam, and concave crease detection.
 
     Closed meshes omit the boundary sweep by passing no Warp mesh.
     """
@@ -360,10 +360,14 @@ def _compute_mesh_edge_flags(
     starts = np.r_[0, np.flatnonzero(sorted_keys[1:] != sorted_keys[:-1]) + 1]
     counts = np.diff(np.r_[starts, len(order)])
     first_slot = order[starts]
+    slot_edge = np.empty_like(order)
+    slot_edge[order] = np.repeat(np.arange(len(starts)), counts)
 
     if compute_seams:
-        pairs = starts[counts == 2]
-        first, second = order[pairs], order[pairs + 1]
+        # Compare every other face on an edge to its first face.
+        second = np.delete(order, starts)
+        group = slot_edge[second]
+        first = first_slot[group]
         a, b = first // 3, second // 3
         v = points.astype(np.float64)
         origin = v[faces[:, 0]]
@@ -377,19 +381,42 @@ def _compute_mesh_edge_flags(
         volume = np.einsum("ij,ij->i", normals[a], offset)
         extent = np.maximum(np.abs(ab), np.abs(ac))
         bound = np.einsum("ij,ij->i", np.abs(normals[a]), np.maximum(extent[a], np.abs(offset)))
-        flat = (
-            (start[first] == end[second])
-            & (np.einsum("ij,ij->i", normals[a], normals[b]) > 0.0)
-            & (np.abs(volume) <= 8.0 * np.finfo(np.float32).eps * bound)
-        )
-        for slots in (first[flat], second[flat]):
-            # Seam bits index the edge starting at each vertex.
-            np.bitwise_or.at(masks, slots // 3, 1 << ((slots + 1) % 3))
+        reversed_edge = start[first] == end[second]
+        tolerance = 8.0 * np.finfo(np.float32).eps * bound
+        alignment = np.einsum("ij,ij->i", normals[a], normals[b])
+        coplanar = np.abs(volume) <= tolerance
+        # Only manifold pairs participate in seam and concavity handling.
+        paired = reversed_edge & (counts[group] == 2)
+        flat = paired & (alignment > 0.0) & coplanar
+        if np.any(counts > 2):
+            # Group by edge direction and normal relative to the first face.
+            # Each winding present must continue on both sides of the edge.
+            covered = np.zeros((len(counts), 2, 2), dtype=bool)
+            covered[:, 0, 0] = True
+            covered[group, reversed_edge.astype(np.int8), (alignment < 0.0).astype(np.int8)] = True
+            continuous = (covered[:, 0] == covered[:, 1]).all(axis=1)
+            continuous[group[~coplanar | (alignment == 0.0)]] = False
+        else:
+            continuous = np.zeros(len(counts), dtype=bool)
+            continuous[group[flat]] = True
+        # Even a triangle with three seams can touch a real boundary at a vertex.
+        boundary_slots = first_slot[~continuous]
+        interior_vertex = np.ones(position_count, dtype=bool)
+        interior_vertex[start[boundary_slots]] = False
+        interior_vertex[end[boundary_slots]] = False
+        interior = interior_vertex[corners].all(axis=1)
+        masks[interior] |= _TRIANGLE_FLAT_INTERIOR
+        masks[~interior & continuous[slot_edge].reshape(-1, 3).all(axis=1)] |= _TRIANGLE_BOUNDARY_VERTEX_ONLY
+        # A neighbor protruding in front of the face blocks a slide past the
+        # shared edge. Keep this separate from the three coplanar seam bits.
+        concave = paired & (volume > tolerance)
+        for selection, shift in ((flat, 0), (concave, 3)):
+            for slots in (first[selection], second[selection]):
+                # Bits index the edge starting at each vertex.
+                np.bitwise_or.at(masks, slots // 3, 1 << ((slots + 1) % 3 + shift))
     if mesh is None:
         return None, masks
 
-    slot_edge = np.empty_like(order)
-    slot_edge[order] = np.repeat(np.arange(len(starts)), counts)
     edges = np.column_stack((start[first_slot], end[first_slot]))
     # Slots of the same degenerate triangle are consecutive in a stable sort.
     # Count each face once even when two of its edges coincide.

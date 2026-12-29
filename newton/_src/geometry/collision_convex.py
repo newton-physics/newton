@@ -24,7 +24,14 @@ from .penetration import create_solve_box_penetration
 from .raycast import ray_intersect_box, ray_intersect_cylinder
 from .simplex_solver import GJK_CUTOFF_TOLERANCE, coordinate_scale, create_solve_closest_distance
 from .support_function import (
+    _CONVEX_SUPPORT_RESOLUTION_MASK,
+    _TRIANGLE_BOUNDARY_VERTEX_ONLY,
+    _TRIANGLE_FLAT_INTERIOR,
+    GeoTypeEx,
     _has_verified_hull,
+    _octahedral_support_seed,
+    support_map_accelerated,
+    triangle_barycentric,
     triangle_contains_projection,
     triangle_edge_outward,
     triangle_prism_witness_on_proxy_face,
@@ -329,7 +336,10 @@ def _create_triangle_seam_contact(support_map_b: Any):
             # A lateral exit across a seam can put both convex witnesses
             # outside the triangle. Recover only a proven finite overlap.
             projects = wp.dot(normal, face) > 0.0 and triangle_contains_projection(geom_a, point_b, tolerance)
-            if not projects or wp.dot(face, point_b) >= 0.0:
+            # Roundoff in a tangential exit must not expand a convex hull's
+            # overhanging end into a full face manifold.
+            limit = -tolerance if overhang and geom_b.shape_type == GeoType.CONVEX_MESH else 0.0
+            if not projects or wp.dot(face, point_b) >= limit:
                 if overhang and (
                     geom_b.shape_type == GeoType.BOX
                     or (geom_b.shape_type == GeoType.CYLINDER and geom_b.scale[2] == 0.0)
@@ -363,6 +373,140 @@ def _create_triangle_seam_contact(support_map_b: Any):
     return triangle_seam_contact
 
 
+def _create_triangle_hull_edge_refiner(support_func: Any, raycast: Any):
+    """Find a shorter exit from a finite triangle and recover its physical witnesses."""
+    accelerated = support_func is support_map_accelerated
+
+    @wp.func(inline=False)
+    def refine(
+        triangle: Any,
+        hull: Any,
+        rotation: wp.quat,
+        position: wp.vec3,
+        provider: Any,
+        point_a: wp.vec3,
+        point_b: wp.vec3,
+        normal: wp.vec3,
+        distance: float,
+    ) -> tuple[wp.vec3, wp.vec3, wp.vec3, float]:
+        face = wp.normalize(wp.cross(triangle.scale, triangle.auxiliary))
+        tolerance = triangle_witness_tolerance(point_a)
+        best_depth = -distance - tolerance
+        if best_depth <= 0.0 or wp.length_sq(face) == 0.0:
+            return point_a, point_b, normal, distance
+        # Evaluate the triangle and the scaled hull in the same frame.
+        a = wp.quat_rotate_inv(rotation, -position)
+        ab = wp.quat_rotate_inv(rotation, triangle.scale)
+        ac = wp.quat_rotate_inv(rotation, triangle.auxiliary)
+        front = wp.quat_rotate_inv(rotation, face)
+        anchor = wp.quat_rotate_inv(rotation, point_a - position)
+        witness = wp.quat_rotate_inv(rotation, point_b - position)
+        mesh_id = unpack_mesh_ptr(hull.auxiliary)
+        mesh = wp.mesh_get(mesh_id)
+        # As in MPR, a walk on unverified topology cannot certify a bound.
+        query = hull
+        if wp.static(accelerated):
+            resolution = int(0)
+            lut_start = int(0)
+            if hull.shape_index >= 0 and hull.shape_index < provider.shape_support_data.shape[0]:
+                metadata = provider.shape_support_data[hull.shape_index]
+                if metadata[3] > 0:
+                    resolution = metadata[3] & _CONVEX_SUPPORT_RESOLUTION_MASK
+                lut_start = metadata[0]
+            if not _has_verified_hull(hull, provider):
+                query.shape_index = -1
+        best_axis = wp.vec3(0.0)
+        nearest = float(1.0e30)
+        # At a boundary vertex all three edges may be coplanar seams.
+        # In that case try in-plane normals to the nearby hull edges.
+        vertex_only = (triangle.smooth_edges & _TRIANGLE_BOUNDARY_VERTEX_ONLY) != 0
+        tangent = front
+        ab_hull = wp.vec3(0.0)
+        ac_hull = wp.vec3(0.0)
+        for feature in range(8):
+            axis = front
+            if feature < 3:
+                # Ignore coplanar seams, where the mesh continues.
+                if vertex_only or (triangle.smooth_edges & (1 << feature)) != 0:
+                    continue
+                edge = ab if feature == 0 else (ac - ab if feature == 1 else -ac)
+                axis = wp.normalize(wp.cross(edge, front))
+                start = a + ab if feature == 1 else a
+                edge_distance = wp.abs(wp.dot(anchor - start, axis))
+                if edge_distance < nearest:
+                    nearest = edge_distance
+                    tangent = edge
+            elif feature > 3:
+                # The source mesh need not be the hull. Use one nearby face
+                # and its edges only to suggest axes, never to measure depth.
+                if feature == 4:
+                    size = hull.scale
+                    if mesh.indices.shape[0] < 3 or wp.min(wp.abs(size)) == 0.0:
+                        break
+                    hit = wp.mesh_query_ray(mesh_id, wp.cw_div(anchor, size), wp.cw_div(-front, size), 1.0e10)
+                    if not hit.result:
+                        break
+                    axis = wp.normalize(wp.cw_div(hit.normal, size))
+                    offset = 3 * hit.face
+                    vertex = mesh.points[mesh.indices[offset]]
+                    ab_hull = wp.cw_mul(mesh.points[mesh.indices[offset + 1]] - vertex, size)
+                    ac_hull = wp.cw_mul(mesh.points[mesh.indices[offset + 2]] - vertex, size)
+                else:
+                    chord = ab_hull if feature == 5 else (ac_hull - ab_hull if feature == 6 else -ac_hull)
+                    axis = wp.normalize(wp.cross(tangent, chord))
+                if wp.length_sq(axis) == 0.0:
+                    continue
+                # In-plane axes have no front component. Orient them toward the hull.
+                reference = hull.center - anchor if vertex_only and feature > 4 else front
+                if wp.dot(axis, reference) < 0.0:
+                    axis = -axis
+            farthest = wp.dot(a, axis) + wp.max(0.0, wp.max(wp.dot(ab, axis), wp.dot(ac, axis)))
+            # Both points are in the hull. Skip any direction whose overlap
+            # already exceeds the original penetration using either point.
+            if farthest - wp.min(wp.dot(hull.center, axis), wp.dot(witness, axis)) >= best_depth:
+                continue
+            if wp.static(accelerated):
+                # The lookup seed alone often rules out an axis without a hull walk.
+                if resolution > 0:
+                    direction = wp.cw_mul(-axis, hull.scale)
+                    seed = _octahedral_support_seed(direction, resolution, lut_start, provider.support_lut)
+                    if farthest + wp.dot(mesh.points[seed], direction) >= best_depth:
+                        continue
+            support = support_func(query, -axis, provider)
+            depth = farthest - wp.dot(support, axis)
+            if depth < best_depth:
+                best_depth = depth
+                best_axis = axis
+
+        if wp.length_sq(best_axis) > 0.0:
+            # Support planes bound the travel but the two support points may
+            # be far apart tangentially. Recover witnesses on the actual shapes.
+            axis = wp.quat_rotate(rotation, best_axis)
+            pa, pb, n, depth, resolved = raycast(triangle, hull, rotation, position, 0.0, provider, axis, 1.0e-5)
+            # Accept a back-leaning normal only if a slide along the triangle
+            # plane clears it within the certified travel, as for triangle-box.
+            side = wp.dot(n, face)
+            lateral = wp.sqrt(wp.max(1.0 - side * side, 0.0)) if side < 0.0 else 1.0
+            if resolved and wp.dot(n, axis) > 0.0 and lateral > 0.0 and depth <= (best_depth + tolerance) * lateral:
+                # Sliding off a concave crease can enter its neighbor. Require
+                # a shorter exit along the front normal itself: moving by the
+                # original depth must clear the new support plane.
+                concave = (triangle.smooth_edges >> 3) & 7
+                if concave != 0 and -distance * side <= depth + tolerance:
+                    u, v, _face, area = triangle_barycentric(triangle.scale, triangle.auxiliary, pa)
+                    if (
+                        ((concave & 1) != 0 and v * area <= tolerance * wp.length(ab))
+                        or ((concave & 2) != 0 and (1.0 - u - v) * area <= tolerance * wp.length(ac - ab))
+                        or ((concave & 4) != 0 and u * area <= tolerance * wp.length(ac))
+                    ):
+                        return point_a, point_b, normal, distance
+                return pa, pb, n, -depth
+
+        return point_a, point_b, normal, distance
+
+    return refine
+
+
 def create_solve_convex_multi_contact(
     support_func: Any,
     writer_func: Any,
@@ -388,11 +532,15 @@ def create_solve_convex_multi_contact(
     # Create support functions ONCE — shared between MPR and GJK.
     support_funcs = create_support_map_function(support_func, use_precomputed_center)
     solve_mpr = create_solve_mpr(
-        support_func, _support_funcs=support_funcs, depth_certificate=create_solve_box_penetration
+        support_func,
+        _support_funcs=support_funcs,
+        depth_certificate=create_solve_box_penetration,
+        share_raycast=resolve_triangle_seams,
     )
     solve_gjk = create_solve_closest_distance(support_func, _support_funcs=support_funcs)
     has_penetration_refiner = penetration_refiner is not None
     triangle_seam_contact = _create_triangle_seam_contact(support_funcs[0])
+    triangle_hull_edge_refiner = _create_triangle_hull_edge_refiner(support_func, solve_mpr.raycast_core)
 
     @wp.func
     def solve_convex_multi_contact(
@@ -477,7 +625,24 @@ def create_solve_convex_multi_contact(
                     return 0
 
         if wp.static(resolve_triangle_seams):
-            # Keep seam resolution out of convex kernels without mesh triangles.
+            if (
+                geom_a.shape_type == int(GeoTypeEx.TRIANGLE)
+                and geom_b.shape_type == GeoType.CONVEX_MESH
+                and (geom_a.smooth_edges & _TRIANGLE_FLAT_INTERIOR) == 0
+                and signed_distance < 0.0
+            ):
+                point_a, point_b, normal, signed_distance = triangle_hull_edge_refiner(
+                    geom_a,
+                    geom_b,
+                    relative_orientation_b,
+                    relative_position_b,
+                    data_provider,
+                    point_a,
+                    point_b,
+                    normal,
+                    signed_distance,
+                )
+            # A refined witness can itself lie on a coplanar seam.
             keep, single_witness, point_a, point_b, normal, signed_distance = triangle_seam_contact(
                 geom_a,
                 geom_b,
