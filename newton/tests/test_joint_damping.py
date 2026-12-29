@@ -699,6 +699,100 @@ def test_xpbd_damping_added_after_construction(test: TestJointDamping, device):
         np.testing.assert_allclose(simulate(0.0, notify_in_graph=True), expected, rtol=1.0e-6)
 
 
+def test_xpbd_offset_joint_damping_matches_backward_euler(test: TestJointDamping, device):
+    """Damping of a joint far from the body's COM accounts for the directions the joint locks.
+
+    The joint keeps the slider's body from rotating and makes the hinge's and the ball's COM swing about the anchor,
+    so the DOF's effective mass is ``m`` and ``I + m * r**2``, whatever the solver's iteration count.
+    """
+    inertia, dt, steps = 0.01 / 6.0, 1.0 / 60.0, 10
+
+    def simulate(joint_type, offset, damping, iterations):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0), up_axis=newton.Axis.Y)
+        body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * inertia), lock_inertia=True)
+        xform = wp.transform((0.0, offset, 0.0), wp.quat_identity())
+        kwargs = {"parent": -1, "child": body, "parent_xform": xform, "child_xform": xform, "damping": damping}
+        if joint_type == "slider":
+            joint = builder.add_joint_prismatic(axis=newton.Axis.X, **kwargs)
+        elif joint_type == "hinge":
+            joint = builder.add_joint_revolute(axis=newton.Axis.Z, **kwargs)
+        else:
+            joint = builder.add_joint_ball(**kwargs)
+        builder.add_articulation([joint])
+        dof = 2 if joint_type == "ball" else 0
+        builder.joint_qd[dof] = 1.0
+        model = builder.finalize(device=device)
+        solver = newton.solvers.SolverXPBD(model, iterations=iterations, angular_damping=0.0)
+        state_0, state_1 = model.state(), model.state()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+        state_0, _ = _step(model, solver, state_0, state_1, model.control(), steps, dt)
+        newton.eval_ik(model, state_0, state_0.joint_q, state_0.joint_qd)
+        return state_0.joint_qd.numpy()[dof]
+
+    for joint_type, damping in (("slider", 10.0), ("hinge", 0.1), ("ball", 0.1)):
+        for offset in (0.0, 0.1):
+            effective_mass = 1.0 if joint_type == "slider" else inertia + offset**2
+            expected = (1.0 + dt * damping / effective_mass) ** -steps
+            for iterations in (2, 32):
+                with test.subTest(joint_type=joint_type, offset=offset, iterations=iterations):
+                    np.testing.assert_allclose(simulate(joint_type, offset, damping, iterations), expected, rtol=1.0e-2)
+
+
+def test_xpbd_damping_far_from_com_only_loses_energy(test: TestJointDamping, device):
+    """Stiff damping of a body whose anchor is 1e4 radii of gyration from its COM does not add energy."""
+    inertia = 1.0e-10
+    for linear, angular in ((True, True), (True, False), (False, True)):
+        with test.subTest(linear=linear, angular=angular):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0), up_axis=newton.Axis.Y)
+            body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * inertia), lock_inertia=True)
+            xform = wp.transform((0.0, 0.1, 0.0), wp.quat_identity())
+            dof = newton.ModelBuilder.JointDofConfig
+            joint = builder.add_joint_d6(
+                parent=-1,
+                child=body,
+                parent_xform=xform,
+                child_xform=xform,
+                linear_axes=[dof(axis=newton.Axis.X, damping=1.0e3, armature=0.0, friction=0.0)] if linear else [],
+                angular_axes=[dof(axis=newton.Axis.Z, damping=1.0e3, armature=0.0, friction=0.0)] if angular else [],
+            )
+            builder.add_articulation([joint])
+            builder.joint_qd[:] = [1.0] * (linear + angular)
+            model = builder.finalize(device=device)
+            solver = _xpbd(model)
+            state_0, state_1 = model.state(), model.state()
+            control = model.control()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+            energy = []
+            for _ in range(6):
+                qd = state_0.body_qd.numpy()[0].astype(np.float64)
+                energy.append(0.5 * qd[:3] @ qd[:3] + 0.5 * inertia * qd[3:] @ qd[3:])
+                state_0, state_1 = _step(model, solver, state_0, state_1, control, 1)
+            test.assertTrue(np.all(np.isfinite(energy)))
+            test.assertLess(max(energy[1:]), 0.05 * energy[0])
+
+
+def test_xpbd_replayed_reset_keeps_damping(test: TestJointDamping, device):
+    """A captured reset that sets the damping keeps it on when replayed after an eager notification without damping."""
+    flag = newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES
+    model = _build_revolute_model(device, 0.0)
+    solver = _xpbd(model)
+    test.assertTrue(solver.is_notify_model_changed_graphable(flag))
+    state_0, state_1 = model.state(), model.state()
+    control = model.control()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+
+    with wp.ScopedCapture(device=device) as reset:
+        model.joint_damping.fill_(3.0)
+        solver.notify_model_changed(flag)
+    model.joint_damping.zero_()
+    solver.notify_model_changed(flag)
+    wp.capture_launch(reset.graph)
+    with wp.ScopedCapture(device=device) as step:
+        solver.step(state_0, state_1, control, None, 0.01)
+    wp.capture_launch(step.graph)
+    np.testing.assert_allclose(state_1.body_qd.numpy()[0, 5], 1.0 / 1.03, rtol=1.0e-4)  # from 1 rad/s
+
+
 def test_xpbd_stiff_damped_chain_only_loses_energy(test: TestJointDamping, device):
     """Joints with very different damping sharing bodies must not add energy together."""
     for dampings in ((1.0e4,) * 5, (1.0e4, 1.0e-3, 10.0, 1.0e-6, 1.0e2)):
@@ -887,6 +981,30 @@ for device in devices:
         TestJointDamping,
         "test_xpbd_huge_joint_damping_stays_finite",
         test_xpbd_huge_joint_damping_stays_finite,
+        devices=[device],
+    )
+
+for device in devices:
+    add_function_test(
+        TestJointDamping,
+        "test_xpbd_damping_far_from_com_only_loses_energy",
+        test_xpbd_damping_far_from_com_only_loses_energy,
+        devices=[device],
+    )
+
+for device in devices:
+    add_function_test(
+        TestJointDamping,
+        "test_xpbd_offset_joint_damping_matches_backward_euler",
+        test_xpbd_offset_joint_damping_matches_backward_euler,
+        devices=[device],
+    )
+
+for device in get_cuda_test_devices():
+    add_function_test(
+        TestJointDamping,
+        "test_xpbd_replayed_reset_keeps_damping",
+        test_xpbd_replayed_reset_keeps_damping,
         devices=[device],
     )
 

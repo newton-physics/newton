@@ -114,9 +114,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
           are not enforced outside the measured window.
         - Passive :attr:`~newton.Model.joint_damping` is applied to PRISMATIC, REVOLUTE, BALL, and D6 joints,
           implicitly over each joint's DOFs, from the joint velocities at the start of the step and
-          :attr:`~newton.Control.joint_f`, so stiff damping does not limit the time step. Combined linear and
-          angular D6 damping can lose accuracy and add energy in single precision when the child anchor is far from
-          a body's center of mass relative to that body's radius of gyration.
+          :attr:`~newton.Control.joint_f`, so stiff damping does not limit the time step.
           Gravity, contacts and :attr:`~newton.State.body_f` are not included, so under those loads a stiffly damped
           joint creeps faster than ``force / damping``.
           All damped joints are solved at once, each with a share of its bodies' mass, so on bodies with several
@@ -285,6 +283,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
         # shares of each body's mass among its damped joints, recomputed each step
         self._joint_damping_weight = wp.zeros(model.joint_count, dtype=wp.vec2, device=model.device)
         self._body_damping_weight = wp.zeros(model.body_count, dtype=float, device=model.device)
+        self._joint_damping_captured = False
         self._refresh_joint_damping_enabled()
         self._particle_inv_mass_eff = wp.empty_like(model.particle_inv_mass) if model.particle_count else None
 
@@ -357,10 +356,12 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
         if joint_damping is None or joint_damping.size == 0:
             self._joint_damping_enabled = False
         elif joint_damping.device.is_capturing:
-            # the values cannot be read back while a graph is captured, so assume there is damping
+            # The values cannot be read back while a graph is captured, and replaying the graph can change them
+            # without a call to this function, so from here on assume there is damping.
+            self._joint_damping_captured = True
             self._joint_damping_enabled = True
         else:
-            self._joint_damping_enabled = bool(np.any(joint_damping.numpy()))
+            self._joint_damping_enabled = self._joint_damping_captured or bool(np.any(joint_damping.numpy()))
 
     def _apply_joint_damping(
         self,
@@ -419,6 +420,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                 joint_damping_weight,
                 body_damping_weight,
                 differentiate_damping,
+                requires_grad,
                 model.joint_type,
                 model.joint_enabled,
                 model.joint_parent,
