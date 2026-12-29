@@ -122,9 +122,7 @@ can inherit ``model.vbd`` settings.
        candidate slot. A drape can slip too far and a gripper can release
        the cloth late.
    * - ``particle_enable_self_contact`` (False)
-     - Vertex-triangle and edge-edge self-contact with DAT. Without
-       ``rigid_soft_enable_dat``, particles are also truncated against
-       analytic contacts with static shapes.
+     - Vertex-triangle and edge-edge self-contact with DAT.
      - Cloth folds or stacks; soft bodies touch themselves.
      - Detection cost; requires a non-``NONE`` self-contact schedule.
    * - ``particle_self_contact_margin`` (0.2)
@@ -160,12 +158,12 @@ can inherit ``model.vbd`` settings.
      - None in normal use.
    * - ``collision_frequency_type``, ``collision_frequency``
        (``SOFT_SELF_CONTACT`` slot)
-     - When self-contact detection runs. ``AUTO`` resolves to before and
-       after the inertial step. ``ITERATIONS`` with frequency :math:`k`
-       detects before the inertial step and then before iterations
-       :math:`k, 2k, \ldots`; the pass after the inertial step does not run,
-       so a :math:`k` above the iteration count detects less often than
-       ``AUTO``.
+     - When self-contact detection runs. ``AUTO`` resolves to before the
+       inertial step and once halfway through the iterations, or to before and
+       after the inertial step with ``rigid_soft_enable_dat``. ``ITERATIONS``
+       with frequency :math:`k` detects before the inertial step and then
+       before iterations :math:`k, 2k, \ldots`, so a :math:`k` above the
+       iteration count detects less often than ``AUTO``.
      - Fast motion with a small gap; for jitter only as the last resort.
      - One detection pass per refresh.
    * - ``rigid_soft_contact_use_log_barrier`` (False)
@@ -507,9 +505,13 @@ arrays, the four distances are:
        query radius in the model, with ``rigid_soft_enable_dat``
 
 The force kernels act below the interaction distance; detection finds pairs
-out to the query radius. The default self-contact schedule detects before and
-after the inertial step of every substep, so the motion budget is refreshed
-twice per substep.
+out to the query radius. The default self-contact schedule detects before the
+inertial step of every substep and once halfway through its iterations, so the
+motion budget is refreshed twice per substep (once with a single iteration).
+The second detection waits for the iterations because DAT measures motion from
+the last detection. Right after the inertial step (``PRE_POST_INIT``) that pose
+has moved with gravity but not yet with the contact forces, and a pile of cloth
+at rest can then sink into its support a little in every substep.
 
 **What DAT does to motion.** DAT works on the displacement each vertex has
 accumulated since the last detection, and it has two distinct parts. Its knobs
@@ -517,7 +519,7 @@ are :class:`~newton.solvers.SolverVBD` constructor arguments
 (:ref:`vbd-solver-parameters`): ``dat_conservative_bound_relaxation`` is the
 relaxation factor used below (default 0.85), ``particle_self_contact_margin``
 and ``particle_self_contact_gap`` set the self-contact query radius,
-``rigid_soft_enable_dat`` turns on the full rigid-soft part, and
+``rigid_soft_enable_dat`` turns on the rigid-soft part, and
 ``collision_frequency_type`` with ``collision_frequency`` sets how often
 detection refreshes the budget.
 
@@ -554,18 +556,6 @@ in the pipeline; see :ref:`contact matching <vbd-contact-matching>` on the
 solver page). When self-contact is enabled too, the ``RIGID`` and
 ``SOFT_SELF_CONTACT`` slots must use the same schedule type, and the same
 frequency for ``ITERATIONS``; the solver raises otherwise.
-
-With ``rigid_soft_enable_dat`` off and self-contact on, DAT still applies
-planar truncation to particles, not bodies, against analytic contacts with
-static shapes, using the contacts passed to ``step()``. That pass adds
-no rigid-soft radius cap, so it covers only particles found within the soft
-contact margin at detection. It skips body-attached shapes and full-surface
-mesh rows that pair complete mesh primitives; those need the option.
-Penetration-recovery rows of a full-surface static mesh, and its rows from
-the ``"sdf"`` mesh back-end, are truncated like analytic contacts, so a
-particle inside the mesh may move toward its surface but not deeper. The
-pass truncates from the self-contact reference, so with a solver-owned
-pipeline every rigid detection also reruns self-contact detection.
 
 Both parts remove motion. A cloth that falls fast onto a shape, or a sheet
 pressed between fingers, can therefore move slower than physics would predict,
@@ -936,7 +926,7 @@ Work through these steps in order and stop at the first one that fixes it.
       )
 
    This detects before the inertial step and then before every second
-   iteration, in place of the pass after the inertial step. With
+   iteration, in place of the default pass halfway through the iterations. With
    ``rigid_soft_enable_dat`` on, give the ``RIGID`` slot the same type and
    frequency; the solver raises in ``step`` otherwise, because the two DAT
    families share one motion reference. A ``RIGID`` slot on ``ITERATIONS``

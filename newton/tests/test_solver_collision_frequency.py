@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import itertools
 import unittest
 import warnings
 from unittest.mock import patch
@@ -658,6 +659,123 @@ def test_vbd_collision_refresh_resets_only_active_dat_references(test, device):
         test.assertEqual(solver.collision_events, expected_events)
 
 
+def test_vbd_default_self_contact_schedule(test, device):
+    """Without rigid DAT, detect before initialization and once halfway through the iterations."""
+
+    class _TrackingSolver(SolverVBD):
+        def __init__(self, *args, **kwargs):
+            self.events = []
+            super().__init__(*args, **kwargs)
+
+        def _refresh_collision_sets(self, *args, **kwargs):
+            self.events.append("detect")
+            super()._refresh_collision_sets(*args, **kwargs)
+
+        def _initialize_particles(self, *args, **kwargs):
+            self.events.append("initialize")
+            super()._initialize_particles(*args, **kwargs)
+
+        def _solve_particle_iteration(self, *args, **kwargs):
+            self.events.append("iterate")
+            super()._solve_particle_iteration(*args, **kwargs)
+
+    builder = newton.ModelBuilder()
+    builder.add_cloth_grid(
+        pos=wp.vec3(0.0, 0.0, 1.0),
+        rot=wp.quat_identity(),
+        vel=wp.vec3(0.0),
+        dim_x=2,
+        dim_y=2,
+        cell_x=0.1,
+        cell_y=0.1,
+        mass=0.01,
+    )
+    builder.color()
+    model = builder.finalize(device=device)
+    solver = _TrackingSolver(
+        model,
+        particle_enable_self_contact=True,
+        particle_self_contact_margin=0.01,
+        particle_self_contact_gap=0.01,
+    )
+    # The iteration count can change between steps. Before: iterations ahead of the second detection.
+    for iterations, before in ((0, None), (1, None), (2, 1), (5, 2), (20, 10)):
+        with test.subTest(iterations=iterations):
+            solver.iterations = iterations
+            solver.events.clear()
+            solver.step(model.state(), model.state(), None, None, 1.0e-3)
+            iterates = ["iterate"] * iterations
+            if before is not None:
+                iterates.insert(before, "detect")
+            test.assertEqual(solver.events, ["detect", "initialize", *iterates])
+
+
+def test_vbd_default_schedule_keeps_cloth_stack_on_support(test, device):
+    """A stack of cloth at rest stays on a static plane and on a dynamic box.
+
+    With the second self-contact detection right after the inertial step, the layers above
+    block the bottom sheet from recovering that step's descent and it sinks into the support.
+    """
+    cells, cell, layers, layer_gap = 4, 0.01, 8, 3.0e-4
+    for dynamic_support, iterations in itertools.product((False, True), (1, 5, 20)):
+        with test.subTest(dynamic_support=dynamic_support, iterations=iterations):
+            builder = newton.ModelBuilder()
+            cfg = newton.ModelBuilder.ShapeConfig(ke=1.0e5, kd=0.0, mu=0.0)
+            if dynamic_support:
+                body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, -0.05), wp.quat_identity()))
+                builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.05, cfg=cfg)
+                builder.add_ground_plane(height=-0.1, cfg=cfg)
+            else:
+                builder.add_ground_plane(cfg=cfg)
+            for layer in range(layers):
+                # Shift each sheet sideways so that vertices do not line up between layers.
+                builder.add_cloth_grid(
+                    pos=wp.vec3(
+                        -0.5 * cells * cell + 1.3e-3 * layer,
+                        -0.5 * cells * cell + 0.7e-3 * layer,
+                        5.0e-4 + layer_gap * layer,
+                    ),
+                    rot=wp.quat_identity(),
+                    vel=wp.vec3(0.0),
+                    dim_x=cells,
+                    dim_y=cells,
+                    cell_x=cell,
+                    cell_y=cell,
+                    mass=1.0e-6,
+                    tri_ke=1.0,
+                    tri_ka=0.0,
+                    tri_kd=0.0,
+                    edge_ke=1.0e-6,
+                    edge_kd=0.0,
+                    particle_radius=5.0e-4,
+                )
+            builder.color()
+            model = builder.finalize(device=device)
+            model.soft_contact_ke, model.soft_contact_kd, model.soft_contact_mu = 300.0, 0.0, 0.0
+            pipeline = newton.CollisionPipeline(model)
+            contacts = pipeline.contacts()
+            solver = SolverVBD(
+                model,
+                iterations=iterations,
+                particle_enable_self_contact=True,
+                particle_self_contact_margin=5.0e-4,
+                particle_self_contact_gap=5.0e-4,
+            )
+            state_in, state_out = model.state(), model.state()
+            for _ in range(60):
+                state_in.clear_forces()
+                pipeline.collide(state_in, contacts)
+                solver.step(state_in, state_out, None, contacts, 5.0e-3)
+                state_in, state_out = state_out, state_in
+
+            points = state_in.particle_q.numpy()
+            if dynamic_support:
+                to_box = wp.transform_inverse(wp.transform(*state_in.body_q.numpy()[body]))
+                points = np.array([wp.transform_point(to_box, wp.vec3(*point)) for point in points])
+                points[:, 2] -= 0.05
+            test.assertGreater(points[:, 2].min(), 0.0)
+
+
 def test_vbd_dat_rejects_disabled_collision_schedules(test, device):
     """Require an active collision schedule for each enabled DAT family."""
     builder = newton.ModelBuilder(gravity=wp.vec3(0.0))
@@ -877,6 +995,18 @@ add_function_test(
     TestSolverCollisionFrequency,
     "test_vbd_dat_collision_schedule_coordination",
     test_vbd_dat_collision_schedule_coordination,
+    devices=devices,
+)
+add_function_test(
+    TestSolverCollisionFrequency,
+    "test_vbd_default_self_contact_schedule",
+    test_vbd_default_self_contact_schedule,
+    devices=devices,
+)
+add_function_test(
+    TestSolverCollisionFrequency,
+    "test_vbd_default_schedule_keeps_cloth_stack_on_support",
+    test_vbd_default_schedule_keeps_cloth_stack_on_support,
     devices=devices,
 )
 add_function_test(

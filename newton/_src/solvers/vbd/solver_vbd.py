@@ -847,13 +847,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 Sampling and bisection alone can miss a rigid trajectory that crosses and
                 returns between samples; enable the experimental interval path to certify
                 the complete rigid trajectory.
-
-                With this option off and ``particle_enable_self_contact`` on, DAT still
-                truncates particle motion against analytic contacts with static shapes in the
-                ``contacts`` passed to :meth:`step` (particle side only; body-attached shapes
-                and full-surface mesh rows that pair complete mesh primitives need this option,
-                while full-surface penetration-recovery rows and rows from the ``"sdf"`` mesh
-                back-end are truncated like analytic contacts).
             rigid_soft_dat_use_interval_arithmetic: Selector for rigid DAT trajectory
                 truncation. ``False`` uses sampling and bisection, plus an interval
                 derivative bound that releases rows starting inside the empty band only
@@ -1060,6 +1053,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     else ""
                 )
             )
+        # The default self-contact schedule depends on the iteration count.
+        self.iterations = iterations
         # Per-step schedule cache; refreshed at every step() so runtime
         # set_collision_frequency() changes take effect at the next step.
         self._self_contact_mode_this_step, self._self_contact_freq_this_step = self._resolve_self_contact_schedule()
@@ -1147,7 +1142,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             )
 
         # Common parameters
-        self.iterations = iterations
         self.friction_epsilon = friction_epsilon
         self.rigid_soft_contact_use_log_barrier = bool(rigid_soft_contact_use_log_barrier)
 
@@ -1470,16 +1464,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         )
         self.rigid_avbd_gamma = rigid_avbd_gamma
         self._validate_contact_materials()
-        # Self-contact DAT truncates particles against static-shape contacts only when a
-        # world-attached shape exists. This is structural, so it is set once here. During
-        # graph capture the shape arrays cannot be read, so the pass stays enabled and the
-        # kernel filters the rows.
-        if self.model.shape_count == 0:
-            self._has_static_shapes = False
-        elif self.device.is_capturing:
-            self._has_static_shapes = True
-        else:
-            self._has_static_shapes = bool(np.any(self.model.shape_body.numpy() < 0))
         self._validate_compliant_joint_dof_materials()
 
         # Joint alpha precedence: joint override > shared override > default.
@@ -2147,10 +2131,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         self.body_body_contact_lambda = wp.zeros(rigid_contact_max, dtype=wp.vec3, device=self.device)
         self.body_body_contact_lambda_angular = wp.zeros(rigid_contact_max, dtype=wp.vec3, device=self.device)
         self.body_body_contact_C0 = wp.zeros(rigid_contact_max, dtype=wp.vec3, device=self.device)
-
-    def _static_shape_dat_active(self) -> bool:
-        """Return whether self-contact DAT also truncates particles against static-shape contacts."""
-        return self.particle_enable_self_contact and not self.rigid_soft_enable_dat and self._has_static_shapes
 
     def _validate_contact_materials(self) -> None:
         """Validate shape materials for particle contacts and compliant rigid contacts."""
@@ -3776,11 +3756,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         run_soft_self_collision: bool,
     ):
         """Run selected collision detectors, then reset their DAT references."""
-        if run_rigid_collision and self._static_shape_dat_active():
-            # The static-shape pass truncates particles against these contacts from the
-            # particle reference, so that reference must be reset where they are detected.
-            # It also anchors self-contact DAT, so self-contact is detected again with it.
-            run_soft_self_collision = True
         if run_rigid_collision:
             self._run_rigid_collision(state, dt)
         if run_soft_self_collision:
@@ -3834,7 +3809,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     self.model.body_com,
                     self.dat_conservative_bound_relaxation,
                     self.rigid_soft_dat_use_interval_arithmetic,
-                    False,
                 ],
                 outputs=[
                     self.truncation_ts,
@@ -3882,12 +3856,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             device=self.device,
         )
 
-    def _penetration_free_truncation(self, state: State, contacts: Contacts | None, static_shapes: bool = True):
+    def _penetration_free_truncation(self, state: State, contacts: Contacts | None):
         """
         Truncate the accumulated particle and rigid updates in ``state`` in place.
-
-        ``static_shapes`` selects whether self-contact DAT without rigid-soft DAT
-        also truncates particles against static-shape contacts in this call.
 
         When rigid DAT is enabled and ``contacts`` are provided, additionally
         truncates the accumulated rigid pose updates (``state.body_q`` relative to
@@ -3956,51 +3927,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     self.model.body_com,
                     self.dat_conservative_bound_relaxation,
                     self.rigid_soft_dat_use_interval_arithmetic,
-                    False,
                 ],
                 outputs=[
                     self.truncation_ts,
                     self.body_truncation_ts,
-                ],
-                device=self.device,
-            )
-        elif (
-            static_shapes and self._static_shape_dat_active() and contacts is not None and contacts.soft_contact_max > 0
-        ):
-            # Self-contact planes can cut a particle's motion out of a static shape while
-            # its motion into the shape stays free, which walks a resting pile through the
-            # shape. Truncate the particle side of analytic static-shape contacts as well;
-            # static shapes have no reference pose, so the given contacts suffice. Full-surface
-            # rows with complete mesh primitives stay with rigid-soft DAT, whose uncertified
-            # rows freeze the particle. Mesh penetration-recovery rows and SDF mesh rows carry
-            # no primitive and are truncated like analytic rows.
-            wp.launch(
-                kernel=apply_rigid_soft_truncation,
-                dim=contacts.soft_contact_max,
-                inputs=[
-                    contacts.soft_contact_count,
-                    contacts.soft_contact_indices,
-                    contacts.soft_contact_shape,
-                    contacts.soft_contact_body_pos,
-                    contacts.soft_contact_normal,
-                    contacts.soft_contact_barycentric,
-                    contacts.soft_contact_rigid_indices,
-                    self.model.shape_body,
-                    self.model.shape_transform,
-                    self.model.shape_scale,
-                    self.model.shape_source_ptr,
-                    self.pos_prev_collision_detection,
-                    self.particle_displacements,
-                    None,
-                    None,
-                    None,
-                    self.dat_conservative_bound_relaxation,
-                    self.rigid_soft_dat_use_interval_arithmetic,
-                    True,
-                ],
-                outputs=[
-                    self.truncation_ts,
-                    None,
                 ],
                 device=self.device,
             )
@@ -4939,13 +4869,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     ],
                     device=self.device,
                 )
-            # A static-shape plane bounds only the particle's own motion, and truncation
-            # moves the particle back along its ray from the detection pose, which keeps
-            # every self-contact plane satisfied. Enforcing it once per iteration, after
-            # the last color, therefore suffices.
-            self._penetration_free_truncation(
-                state_in, contacts, static_shapes=color == len(self.model.particle_color_groups) - 1
-            )
+            self._penetration_free_truncation(state_in, contacts)
 
         wp.copy(state_out.particle_q, state_in.particle_q)
 
@@ -5770,10 +5694,14 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             wp.copy(state_out.vbd.relaxation_twist_reference, state_in.vbd.relaxation_twist_reference)
 
     def _default_collision_frequency_type(self, slot: SolverBase.CollisionSlot) -> SolverBase.CollisionFrequencyType:
-        """Resolve ``AUTO``: ``PRE_POST_INIT`` for enabled self-contact and rigid DAT, else the base default."""
+        """Resolve ``AUTO``: ``ITERATIONS`` for self-contact, ``PRE_POST_INIT`` with rigid DAT, else the base default."""
         Frequency = SolverBase.CollisionFrequencyType
         if slot == SolverBase.CollisionSlot.SOFT_SELF_CONTACT and self.particle_enable_self_contact:
-            return Frequency.PRE_POST_INIT
+            # DAT truncates displacements from the last detection pose. A detection right after
+            # the inertial step would make that pose the reference before any contact force has
+            # acted, and a resting pile would then keep part of its inertial descent in every step.
+            # Rigid DAT shares the reference and needs the same schedule in both slots.
+            return Frequency.PRE_POST_INIT if self.rigid_soft_enable_dat else Frequency.ITERATIONS
         if slot == SolverBase.CollisionSlot.RIGID and self.rigid_soft_enable_dat:
             # Symmetric to the self-contact slot: rigid DAT references reset at each
             # detection, so AUTO detects before and right after initialization.
@@ -5801,8 +5729,14 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
 
     def _resolve_self_contact_schedule(self) -> tuple[SolverBase.CollisionFrequencyType, int]:
         """Resolve the soft self-contact slot to its effective mode and frequency."""
+        Frequency = SolverBase.CollisionFrequencyType
         slot = SolverBase.CollisionSlot.SOFT_SELF_CONTACT
-        return self._resolved_collision_frequency_type(slot), self._collision_frequency[slot]
+        mode = self._resolved_collision_frequency_type(slot)
+        if self._collision_frequency_type[slot] == Frequency.AUTO and mode == Frequency.ITERATIONS:
+            # Halfway through the iterations and at most once: twice this frequency is past the
+            # last iteration. A single iteration has no midpoint and keeps the first detection.
+            return mode, max(2, self.iterations // 2 + 1)
+        return mode, self._collision_frequency[slot]
 
     def _self_contact_is_due(self, iter_num: int) -> bool:
         """Return whether iterative soft self-contact detection is due before this iteration."""

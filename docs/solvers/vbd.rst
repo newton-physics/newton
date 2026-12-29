@@ -416,8 +416,10 @@ buffers of ``particle_vertex_contact_buffer_size`` and
 ``particle_edge_contact_buffer_size`` entries, and filtered by topological
 distance (``particle_topological_contact_filter_threshold``) and rest-shape
 distance (``particle_rest_shape_contact_exclusion_radius``). It runs on the
-schedule of the ``SOFT_SELF_CONTACT`` collision slot, by default before and
-after the inertial step of every substep. Rigid-soft records (particles, and
+schedule of the ``SOFT_SELF_CONTACT`` collision slot, by default before the
+inertial step of every substep and, with two or more iterations, once halfway
+through them (before and after the inertial step with
+``rigid_soft_enable_dat``). Rigid-soft records (particles, and
 with ``enable_rigid_soft_full_surface_contact`` also soft edges and faces) and
 body-body records come from the :class:`~newton.CollisionPipeline`, which
 detects out to its ``soft_contact_gap`` beyond :attr:`~newton.Model.particle_radius` plus the
@@ -437,17 +439,7 @@ bypass the test, and every stored record is kept for truncation.
 between detections, through the planar and the radius truncation of
 :ref:`vbd-dat`. The guarantee holds for pairs that were separated at
 detection and found within the query radius; the rigid trajectory check is
-sampled unless ``rigid_soft_dat_use_interval_arithmetic`` is on. With
-self-contact on and ``rigid_soft_enable_dat`` off, particle motion is also
-truncated against analytic contacts with static shapes, using the
-contacts passed to :meth:`~newton.solvers.SolverVBD.step`. Only the particle
-side is truncated and no rigid-soft radius cap is added, so this covers
-particles found within the soft contact margin at detection. Body-attached
-shapes and full-surface mesh rows that pair complete mesh primitives are left
-to rigid-soft DAT. Penetration-recovery rows of a full-surface static mesh,
-and its rows from the ``"sdf"`` mesh back-end, name no rigid primitive and
-are truncated like analytic contacts: a particle inside the mesh may move
-toward its surface but not deeper.
+sampled unless ``rigid_soft_dat_use_interval_arithmetic`` is on.
 
 How to set the distances, and what they cost, is on the tuning page:
 :ref:`vbd-contact-handling` and :ref:`vbd-margin-gap-guide`. The contact
@@ -629,7 +621,8 @@ The real call tree, with the control flow written out:
      _initialize_particle_body_attachments -> step_particle_body_attachment_lambda_rho
                                 (attachment rho from the endpoints' support; retained
                                  multipliers scaled by 0.999 by default)
-     collision detection (default: self-contact before and after this initialization;
+     collision detection (default: self-contact before this initialization and halfway through the
+                          iterations, or before and after it with rigid-soft DAT;
                           rigid contacts before it only, or before and after it with rigid-soft DAT)
      for iteration in range(iterations):
          if detection is due in this iteration (ITERATIONS schedule only):
@@ -1133,10 +1126,8 @@ shape margin); that budget is fixed at construction. The pass runs after the
 forward step and after every body colour of every iteration, and the particle
 pass re-enforces the same planes after the particles move. Kinematic bodies
 move outside the solver and are not truncated. A pair for which no separating
-plane can be certified freezes. With the option off and self-contact on, only
-the particle side of analytic contacts with static shapes is
-truncated, as described under Truncation above. :ref:`vbd-contact-handling`
-describes the parts for tuning and illustrates the planes.
+plane can be certified freezes. :ref:`vbd-contact-handling` describes the
+parts for tuning and illustrates the planes.
 
 The guarantee has a price: a vertex cannot move faster than about one motion
 budget per detection cycle. The motion that the truncation removes is called
