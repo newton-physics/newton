@@ -8,7 +8,8 @@ Style3D
 and rigid bodies with affine body dynamics. Cloth and rigid bodies can
 share one implicit solve, including two-way particle-shape contact response.
 The solver runs on CPU and CUDA and supports articulated rigid bodies.
-Edge or triangle soft contacts are not supported.
+Deformable-only solves can also use edge and triangle contacts with
+prescribed shapes.
 
 Selecting dynamics
 ------------------
@@ -349,6 +350,33 @@ accepts the correction when it reduces the preconditioned residual norm.
 Finite contact stiffness permits penetration. Tune the contact material
 separately from ``affine_rigidity_ratio``.
 
+Cloth surface contacts
+----------------------
+
+A small collider can pass between cloth vertices even at rest. To detect
+contact along edges and inside triangles, use the full-surface collision
+pipeline with ``Dynamics.DEFORMABLE`` (the default):
+
+.. code-block:: python
+
+   collision = newton.CollisionPipeline(model, enable_rigid_soft_full_surface_contact=True)
+   contacts = collision.contacts()
+   collision.collide(state_in, contacts)
+   solver.step(state_in, state_out, control, contacts, 1.0 / 600.0)
+
+For each contributing contact, Style3D evaluates the force at the
+barycentric point and distributes it to the vertices by their weights.
+The block-diagonal contact tangent uses the row sum of the corresponding
+blocks. For analytic shapes and SDFs, a minimum on a triangle boundary
+belongs to the edge or vertex. This assumes that the cloth includes its
+triangle edges, as provided by the Style3D cloth builders. For mesh shapes
+using the BVH back-end, the solver applies the same feature selection as
+:class:`~newton.solvers.SolverVBD`.
+
+This option increases :ref:`contact storage and computation <full-surface-mesh-contact-costs>`.
+It samples the surface at the collision detection step and does not provide
+continuous collision detection. ``Dynamics.ALL`` requires particle-only soft contacts.
+
 .. _style3d-contact-forces:
 
 Contact force observables
@@ -368,15 +396,15 @@ Each row contains world-frame force [N] followed by torque [N·m]. Rigid rows
 ``[0, contacts.rigid_contact_max)`` report the force on body 0 by body 1 and
 its torque about body 0's center of mass. Soft rows start at
 ``contacts.rigid_contact_max`` and report the force on the contacted shape's
-body by the particle, with torque about that body's center of mass. For a
+body by the cloth, with torque about that body's center of mass. For a
 world-attached shape the torque reference is the world origin.
 
 ``Dynamics.AFFINE_BODY`` exports rigid rows, ``Dynamics.DEFORMABLE`` exports
 soft rows, and ``Dynamics.ALL`` exports both. In deformable-only mode the
 reported reaction is not applied to the prescribed body. ``Dynamics.NONE``,
 empty solves, unsolved segments, and inactive contact slots report zero.
-Only particle-shape soft contacts are supported; cloth self-contact forces
-are not exported. :class:`~newton.sensors.SensorContact` consumes only rigid
+Cloth self-contact forces are not exported.
+:class:`~newton.sensors.SensorContact` consumes only rigid
 rows, so read the soft segment directly for cloth contact loads.
 
 Forces are evaluated once at the final internal configuration, using the
@@ -387,7 +415,7 @@ projection to rigid poses.
 
 For rigid-rigid contacts, Style3D computes torque using the skeleton point
 for the normal force and the offset surface point for friction. For
-particle-shape contacts, both forces act at the same shape-side contact point.
+cloth-shape contacts, both forces act at the same shape-side contact point.
 
 Dynamic-body torques refer to the final COM. Prescribed-body torques refer
 to the input COM, even when their contact positions use predicted motion.

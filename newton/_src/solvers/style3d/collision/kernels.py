@@ -3,9 +3,10 @@
 
 import warp as wp
 
+from newton._src.geometry.soft_contacts_mesh import _soft_contact_force_enabled, _SoftContactFilterData
 from newton._src.sim import ShapeFrictionMode
 from newton._src.solvers.solver import contact_friction_mode
-from newton._src.solvers.vbd.rigid_vbd_kernels import evaluate_body_particle_contact
+from newton._src.solvers.vbd.rigid_vbd_kernels import _eval_soft_ef_contact, evaluate_body_particle_contact
 
 
 @wp.func
@@ -121,6 +122,101 @@ def eval_body_contact_kernel(
             point = wp.transform_point(pose, contact_body_pos[t_id])
             force = -body_contact_force
             contact_f[t_id] = wp.spatial_vector(force, wp.cross(point - center, force))
+
+
+@wp.kernel(module="unique")
+def eval_surface_contact_kernel(
+    # inputs
+    dt: float,
+    pos_prev: wp.array[wp.vec3],
+    pos: wp.array[wp.vec3],
+    soft_contact_ke: float,
+    soft_contact_kd: float,
+    friction_mu: float,
+    friction_epsilon: float,
+    particle_radius: wp.array[float],
+    indices: wp.array[wp.vec3i],
+    barycentric: wp.array[wp.vec3],
+    contact_filter: _SoftContactFilterData,
+    contact_count: wp.array[int],
+    contact_max: int,
+    shape_material_mu: wp.array[float],
+    shape_material_friction_mode: wp.array[wp.int32],
+    shape_body: wp.array[int],
+    body_q: wp.array[wp.transform],
+    body_q_prev: wp.array[wp.transform],
+    body_qd: wp.array[wp.spatial_vector],
+    body_com: wp.array[wp.vec3],
+    contact_shape: wp.array[int],
+    contact_body_pos: wp.array[wp.vec3],
+    contact_body_vel: wp.array[wp.vec3],
+    contact_normal: wp.array[wp.vec3],
+    shape_margin: wp.array[float],
+    # Optional outputs: particle forces, Hessians, and shape-side wrenches.
+    forces: wp.array[wp.vec3],
+    hessians: wp.array[wp.mat33],
+    contact_f: wp.array[wp.spatial_vector],
+):
+    row = wp.tid()
+    if row >= wp.min(contact_max, contact_count[0]) or not _soft_contact_force_enabled(row, contact_filter):
+        return
+
+    corners = indices[row]
+    weights = barycentric[row]
+    shape = contact_shape[row]
+    if corners[0] < 0 or shape < 0:
+        return
+
+    # Mesh records already have feature ownership. For analytic shapes a minimum
+    # on a boundary belongs to the lower-dimensional feature (edge or vertex).
+    if not contact_filter.features or contact_filter.features[row][0] < 0:
+        for k in range(3):
+            if corners[k] >= 0 and weights[k] <= 1.0e-6:
+                return
+
+    mu = float(0.0)
+    if contact_friction_mode(shape_material_friction_mode, shape, -1) != int(ShapeFrictionMode.NONE):
+        mu = wp.sqrt(friction_mu * shape_material_mu[shape])
+
+    force, hessian, point = _eval_soft_ef_contact(
+        row,
+        corners,
+        weights,
+        pos,
+        pos_prev,
+        particle_radius,
+        soft_contact_ke,
+        soft_contact_kd,
+        mu,
+        friction_epsilon,
+        shape_body,
+        body_q,
+        body_q_prev,
+        body_qd,
+        body_com,
+        contact_shape,
+        contact_body_pos,
+        contact_body_vel,
+        contact_normal,
+        shape_margin,
+        dt,
+        False,
+    )
+
+    for k in range(3):
+        if corners[k] >= 0:
+            if forces:
+                wp.atomic_add(forces, corners[k], weights[k] * force)
+            if hessians:
+                # Lump w_i w_j H by row sum to preserve stiffness under a uniform displacement.
+                wp.atomic_add(hessians, corners[k], weights[k] * hessian)
+
+    if contact_f:
+        body = shape_body[shape]
+        center = wp.vec3(0.0)
+        if body >= 0:
+            center = wp.transform_point(body_q[body], body_com[body])
+        contact_f[row] = wp.spatial_vector(-force, wp.cross(point - center, -force))
 
 
 @wp.kernel(module="unique")

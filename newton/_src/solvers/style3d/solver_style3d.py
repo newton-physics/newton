@@ -107,8 +107,10 @@ class SolverStyle3D(SolverBase):
     system. Particle-rigid contacts use :attr:`Model.soft_contact_ke`,
     :attr:`Model.soft_contact_kd`, and :attr:`Model.soft_contact_kf`; friction
     mixes :attr:`Model.soft_contact_mu` with the shape coefficient geometrically.
-    Only particle soft contacts are supported, not edge or triangle contacts.
-    Deformable-only solves retain the one-way response to prescribed bodies.
+    :attr:`Dynamics.ALL` requires particle-only soft contacts. With
+    :attr:`Dynamics.DEFORMABLE`, the one-way response to prescribed bodies
+    also supports edge and triangle contacts from :class:`~newton.CollisionPipeline`
+    when ``enable_rigid_soft_full_surface_contact=True``.
 
     References:
         1. Baraff, D. & Witkin, A. "Large Steps in Cloth Simulation."
@@ -713,8 +715,8 @@ class SolverStyle3D(SolverBase):
 
         # Reject incompatible contacts before validate_observables records their layout.
         self._require_unreduced_contacts(contacts)
-        if self._particle_count and isinstance(contacts, Contacts):
-            contacts._assert_particle_only_soft_contacts("SolverStyle3D")
+        if self._particle_count and self._contact is not None and isinstance(contacts, Contacts):
+            contacts._assert_particle_only_soft_contacts("SolverStyle3D with affine body dynamics")
         self.validate_observables(observables, contacts)
 
         if self.dynamics == SolverStyle3D.Dynamics.NONE or self._dof_block_count == 0:
@@ -1203,7 +1205,13 @@ class SolverStyle3D(SolverBase):
     def _configure_determinism(self, deterministic: wp.DeterministicMode | None) -> None:
         """Configure deterministic accumulation and record bounds for the solver kernels."""
         effective_deterministic = deterministic if deterministic is not None else wp.config.deterministic
-        for module in (style3d_kernels, affine_body_kernels, collision_kernels, contact_kernels):
+        for module in (
+            style3d_kernels,
+            affine_body_kernels,
+            collision_kernels,
+            contact_kernels,
+            collision_kernels.eval_surface_contact_kernel.module,
+        ):
             self._set_module_options(
                 {"deterministic": effective_deterministic, "deterministic_max_records": 0}, module=module
             )
