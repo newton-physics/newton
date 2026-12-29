@@ -771,6 +771,49 @@ def test_xpbd_damping_far_from_com_only_loses_energy(test: TestJointDamping, dev
             test.assertLess(max(energy[1:]), 0.05 * energy[0])
 
 
+def test_xpbd_damping_ignores_motion_the_joint_removes(test: TestJointDamping, device):
+    """Damping adds no energy to a body that starts out moving along the directions its joint locks.
+
+    At an anchor away from the COM, a slider's locked spin looks like sliding. Damping that as DOF motion pushes the
+    COM, while the joint's reaction leaves the spin unchanged.
+    """
+    inertia = 0.01 / 6.0
+    for joint_type in ("slider", "hinge"):
+        for compliance in (0.0, 1.0e-2, 1.0, 1.0e6):
+            for damping in (1.0, 100.0):
+                with test.subTest(joint_type=joint_type, compliance=compliance, damping=damping):
+                    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0), up_axis=newton.Axis.Y)
+                    body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * inertia), lock_inertia=True)
+                    xform = wp.transform((0.0, 1.0, 0.0), wp.quat_identity())
+                    kwargs = {"parent": -1, "child": body, "parent_xform": xform, "child_xform": xform}
+                    if joint_type == "slider":
+                        joint = builder.add_joint_prismatic(axis=newton.Axis.X, damping=damping, **kwargs)
+                        body_qd = (0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+                    else:
+                        joint = builder.add_joint_revolute(axis=newton.Axis.Z, damping=damping, **kwargs)
+                        body_qd = (1.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+                    builder.add_articulation([joint])
+                    model = builder.finalize(device=device)
+                    solver = newton.solvers.SolverXPBD(
+                        model,
+                        iterations=2,
+                        angular_damping=0.0,
+                        joint_linear_compliance=compliance,
+                        joint_angular_compliance=compliance,
+                    )
+                    state_0, state_1 = model.state(), model.state()
+                    control = model.control()
+                    newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+                    state_0.body_qd.assign(np.array([body_qd], dtype=np.float32))
+                    energy = []
+                    for _ in range(10):
+                        qd = state_0.body_qd.numpy()[0].astype(np.float64)
+                        energy.append(0.5 * qd[:3] @ qd[:3] + 0.5 * inertia * qd[3:] @ qd[3:])
+                        state_0, state_1 = _step(model, solver, state_0, state_1, control, 1, 1.0 / 60.0)
+                    test.assertTrue(np.all(np.isfinite(energy)))
+                    test.assertLessEqual(max(energy[1:]), 1.001 * energy[0])
+
+
 def test_xpbd_replayed_reset_keeps_damping(test: TestJointDamping, device):
     """A captured reset that sets the damping keeps it on when replayed after an eager notification without damping."""
     flag = newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES
@@ -997,6 +1040,14 @@ for device in devices:
         TestJointDamping,
         "test_xpbd_offset_joint_damping_matches_backward_euler",
         test_xpbd_offset_joint_damping_matches_backward_euler,
+        devices=[device],
+    )
+
+for device in devices:
+    add_function_test(
+        TestJointDamping,
+        "test_xpbd_damping_ignores_motion_the_joint_removes",
+        test_xpbd_damping_ignores_motion_the_joint_removes,
         devices=[device],
     )
 

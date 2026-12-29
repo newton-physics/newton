@@ -991,24 +991,28 @@ def _solve_joint_forces(
     A_aa: wp.mat33d,
     locked_lin: wp.vec3d,
     locked_ang: wp.vec3d,
+    alpha_lin: wp.float64,
+    alpha_ang: wp.float64,
     d_lin: wp.vec3d,
     d_ang: wp.vec3d,
     b_lin: wp.vec3d,
     b_ang: wp.vec3d,
     dt: wp.float64,
 ):
-    """Forces ``x`` with ``x + dt * d * (A * x) = b`` along the free directions and ``A * x = 0`` along the locked ones.
+    """Forces ``x`` with ``x + dt * d * (A * x) = b`` along free directions and ``alpha * x + A * x = b`` along locked ones.
 
     ``locked_lin``/``locked_ang`` are 1 for the directions the joint locks and 0 for its DOFs. The forces along the
-    locked directions are the joint's reaction to the forces along the free ones.
+    locked directions are the joint's reaction, with ``alpha`` the joint's compliance over ``dt**2``.
     """
     one = wp.vec3d(wp.float64(1.0), wp.float64(1.0), wp.float64(1.0))
     tiny = wp.float64(1.0e-30) * one
     # rows e * x + c * (A * x) = b, scaled to a unit diagonal so that the determinants stay in range
-    e_l = one - locked_lin
-    e_a = one - locked_ang
-    c_l = locked_lin + dt * wp.cw_mul(e_l, d_lin)
-    c_a = locked_ang + dt * wp.cw_mul(e_a, d_ang)
+    f_l = one - locked_lin
+    f_a = one - locked_ang
+    e_l = f_l + alpha_lin * locked_lin
+    e_a = f_a + alpha_ang * locked_ang
+    c_l = locked_lin + dt * wp.cw_mul(f_l, d_lin)
+    c_a = locked_ang + dt * wp.cw_mul(f_a, d_ang)
     s_l = wp.cw_div(one, wp.max(e_l + wp.cw_mul(c_l, wp.get_diag(A_ll)), tiny))
     s_a = wp.cw_div(one, wp.max(e_a + wp.cw_mul(c_a, wp.get_diag(A_aa)), tiny))
     # keeps the rows of locked directions that no force can move, as on a kinematic body, solvable
@@ -1144,7 +1148,6 @@ def apply_joint_damping(
     joint_damping_weight: wp.array[wp.vec2],
     body_damping_weight: wp.array[float],
     differentiate_damping: bool,
-    differentiate_joint_f: bool,
     joint_type: wp.array[int],
     joint_enabled: wp.array[bool],
     joint_parent: wp.array[int],
@@ -1156,6 +1159,8 @@ def apply_joint_damping(
     joint_axis: wp.array[wp.vec3],
     joint_damping: wp.array[float],
     joint_f: wp.array[float],
+    joint_linear_compliance: float,
+    joint_angular_compliance: float,
     dt: float,
     body_f: wp.array[wp.spatial_vector],
     joint_impulse: wp.array[wp.spatial_vector],
@@ -1331,14 +1336,27 @@ def apply_joint_damping(
     q_ang = wp.vec3d(G * (w_c - w_p))
     dt_d = wp.float64(dt)
     zero = wp.vec3d()
-    if not (f_lin == wp.vec3(0.0) and f_ang == wp.vec3(0.0)) or differentiate_joint_f:
-        # rates after joint_f and the joint's reaction to it, on the bodies' full mass
-        A_ll, A_la, A_aa = _joint_inverse_mass(L, G, inv_m_c + inv_m_p, inv_inertia_c, r_c, inv_inertia_p, r_p)
-        x_lin, x_ang = _solve_joint_forces(
-            A_ll, A_la, A_aa, locked_lin, locked_ang, zero, zero, wp.vec3d(f_lin), wp.vec3d(f_ang), dt_d
-        )
-        q_lin += dt_d * (A_ll * x_lin + A_la * x_ang)
-        q_ang += dt_d * (wp.transpose(A_la) * x_lin + A_aa * x_ang)
+    alpha_lin = wp.float64(joint_linear_compliance) / (dt_d * dt_d)
+    alpha_ang = wp.float64(joint_angular_compliance) / (dt_d * dt_d)
+    # Rates after joint_f and the joint's reaction, on the bodies' full mass. The reaction also stops motion along the
+    # locked directions, which the solver removes later in the step and which must not be damped as DOF motion.
+    A_ll, A_la, A_aa = _joint_inverse_mass(L, G, inv_m_c + inv_m_p, inv_inertia_c, r_c, inv_inertia_p, r_p)
+    x_lin, x_ang = _solve_joint_forces(
+        A_ll,
+        A_la,
+        A_aa,
+        locked_lin,
+        locked_ang,
+        alpha_lin,
+        alpha_ang,
+        zero,
+        zero,
+        wp.vec3d(f_lin) - wp.cw_mul(locked_lin, q_lin) / dt_d,
+        wp.vec3d(f_ang) - wp.cw_mul(locked_ang, q_ang) / dt_d,
+        dt_d,
+    )
+    q_lin += dt_d * (A_ll * x_lin + A_la * x_ang)
+    q_ang += dt_d * (wp.transpose(A_la) * x_lin + A_aa * x_ang)
 
     # damping forces and the joint's reaction to them, on the joint's share of the bodies' mass
     d_lin_d = wp.vec3d(wp.min(d_lin, wp.vec3(_DAMPING_MAX)))
@@ -1352,6 +1370,8 @@ def apply_joint_damping(
         B_aa,
         locked_lin,
         locked_ang,
+        alpha_lin,
+        alpha_ang,
         d_lin_d,
         d_ang_d,
         -wp.cw_mul(d_lin_d, q_lin),
