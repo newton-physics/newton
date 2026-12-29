@@ -1,7 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+from contextlib import nullcontext
+
 import warp as wp
+
+# Remove the fallback once Newton's minimum Warp version includes warp.tasks.
+try:
+    import warp.tasks as wt
+except ModuleNotFoundError as exc:
+    if exc.name != "warp.tasks":
+        raise
+    wt = None
 
 from newton import Contacts, Model
 from newton._src.solvers.style3d.collision.bvh import BvhEdge, BvhTri
@@ -87,45 +97,54 @@ class Collision:
             particle_qd: Array of vertex velocities.
             dt: simulation time step.
         """
+        self.refit_bvh(particle_q)
+
+        # The queries read the refitted BVHs and write separate candidate buffers.
+        # Join them before the solver starts accumulating contact forces.
+        if wt is not None and self.model.device.is_capturing:
+            with wp.ScopedDevice(self.model.device), wt.TaskGroup(on_unsupported="sequential"):
+                self._query_bvhs(particle_q, wt.Task)
+        else:
+            self._query_bvhs(particle_q, nullcontext)
+
+    def _query_bvhs(self, particle_q: wp.array[wp.vec3], task):
         max_dist = self.radius * 3.0
         query_radius = self.radius
 
-        self.refit_bvh(particle_q)
-
-        # Vertex-face collision candidates
         if self.stiff_vf > 0.0:
-            self.tri_bvh.triangle_vs_point(
-                particle_q,
-                particle_q,
-                self.model.tri_indices,
-                self.broad_phase_vf,
-                True,
-                max_dist,
-                query_radius,
-            )
+            with task():
+                self.tri_bvh.triangle_vs_point(
+                    particle_q,
+                    particle_q,
+                    self.model.tri_indices,
+                    self.broad_phase_vf,
+                    True,
+                    max_dist,
+                    query_radius,
+                )
 
-        # Edge-edge collision candidates
         if self.stiff_ee > 0.0:
-            self.edge_bvh.edge_vs_edge(
-                particle_q,
-                self.model.edge_indices,
-                particle_q,
-                self.model.edge_indices,
-                self.broad_phase_ee,
-                True,
-                max_dist,
-                query_radius,
-            )
+            with task():
+                self.edge_bvh.edge_vs_edge(
+                    particle_q,
+                    self.model.edge_indices,
+                    particle_q,
+                    self.model.edge_indices,
+                    self.broad_phase_ee,
+                    True,
+                    max_dist,
+                    query_radius,
+                )
 
-        # Face-edge collision candidates
         if self.stiff_ef > 0.0:
-            self.tri_bvh.aabb_vs_aabb(
-                self.edge_bvh.lower_bounds,
-                self.edge_bvh.upper_bounds,
-                self.broad_phase_ef,
-                query_radius,
-                False,
-            )
+            with task():
+                self.tri_bvh.aabb_vs_aabb(
+                    self.edge_bvh.lower_bounds,
+                    self.edge_bvh.upper_bounds,
+                    self.broad_phase_ef,
+                    query_radius,
+                    False,
+                )
 
     def accumulate_contact_force(
         self,
