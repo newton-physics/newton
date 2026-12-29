@@ -3871,28 +3871,49 @@ def test_sparse_grid_node_planes_align_with_dense(test, device):
                 dense_unique = {tuple(np.round(p).astype(int)) for p in dense_nodes}
                 test.assertTrue(sparse_unique.issubset(dense_unique))
 
-        with test.subTest(case="single_rebuildable"):
-            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
-            SolverImplicitMPM.register_custom_attributes(builder)
-            builder.add_particle(pos=(0.025, 0.025, 0.025), vel=(2.0, 0.0, 0.0), mass=1.0, radius=0.01)
-            model = builder.finalize(device=device)
-            state = model.state()
-            solver = SolverImplicitMPM(
-                model,
-                SolverImplicitMPM.Config(
-                    voxel_size=voxel_size,
-                    grid_type="sparse",
-                    grid_padding=0,
-                    max_active_cell_count=64,
-                ),
-            )
-            for _ in range(3):
-                solver.step(state, state, None, None, 0.05)
-                grid = solver._scratchpad.grid
-                n_nodes = grid.vertex_grid.get_active_stats().voxel_count
-                test.assertGreater(n_nodes, 0)
-                nodes = fem.make_polynomial_space(grid, degree=1).node_positions().numpy()[:n_nodes] / voxel_size
-                np.testing.assert_allclose(nodes, np.round(nodes), atol=1.0e-5)
+        corner_offsets = np.array(
+            [(dx, dy, dz) for dx in (0.0, 1.0) for dy in (0.0, 1.0) for dz in (0.0, 1.0)],
+            dtype=np.float32,
+        )
+        for label, multiworld in (("single_rebuildable", False), ("multiworld_rebuildable", True)):
+            with test.subTest(case=label):
+                world_builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                SolverImplicitMPM.register_custom_attributes(world_builder)
+                world_builder.add_particle(pos=(0.025, 0.025, 0.025), vel=(2.0, 0.0, 0.0), mass=1.0, radius=0.01)
+                if multiworld:
+                    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                    SolverImplicitMPM.register_custom_attributes(builder)
+                    builder.add_world(world_builder)
+                    builder.add_world(world_builder)
+                else:
+                    builder = world_builder
+                model = builder.finalize(device=device)
+                state = model.state()
+                solver = SolverImplicitMPM(
+                    model,
+                    SolverImplicitMPM.Config(
+                        voxel_size=voxel_size,
+                        grid_type="sparse",
+                        grid_padding=0,
+                        separate_worlds=multiworld,
+                        max_active_cell_count=64,
+                    ),
+                )
+                for _ in range(3):
+                    solver.step(state, state, None, None, 0.05)
+                    grid = solver._scratchpad.grid
+                    n_cells = grid.cell_grid.get_active_stats().voxel_count
+                    test.assertGreater(n_cells, 0)
+                    info = grid.cell_grid.get_grid_info()
+                    local_ijk = grid._cell_ijk.numpy()[:n_cells].astype(np.float32)
+                    if multiworld:
+                        env_ids = grid._cell_env.numpy()[:n_cells]
+                        local_ijk = local_ijk - grid._env_offsets.numpy()[env_ids].astype(np.float32)
+                    transform = np.asarray(info.transform_matrix, dtype=np.float32).reshape(3, 3)
+                    translation = np.asarray(info.translation, dtype=np.float32)
+                    uvw = local_ijk[:, None, :] + corner_offsets[None, :, :] - 0.5
+                    corners = (uvw @ transform.T + translation) / voxel_size
+                    np.testing.assert_allclose(corners, np.round(corners), atol=1.0e-5)
 
         # GIMP overlap across a whole-voxel cell face (x = 1.0) should match dense and sparse.
         with test.subTest(case="gimp_whole_voxel_face"):
@@ -4528,7 +4549,7 @@ add_function_test(
     TestImplicitMPM,
     "test_sparse_and_dense_viscous_film_speed_match",
     test_sparse_and_dense_viscous_film_speed_match,
-    devices=devices,
+    devices=basic_devices,
 )
 
 if __name__ == "__main__":

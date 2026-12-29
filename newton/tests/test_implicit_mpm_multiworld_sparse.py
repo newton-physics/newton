@@ -380,6 +380,8 @@ def test_sparse_multiworld_node_capacities_are_total_reserves(test, device):
     positions = model.particle_q.numpy()
     positions[::2, 1] = -0.06
     positions[1::2, 1] = 0.06
+    # Keep z >= 0 so only y spans two lower-node octants with half-voxel sparse alignment.
+    positions[:, 2] += 0.05
     model.particle_q.assign(positions)
     config = _make_sparse_capture_config()
     config.max_active_cell_count = 256
