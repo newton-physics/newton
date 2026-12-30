@@ -111,6 +111,7 @@ from .kernels import (
     mass_matrix_diagonal_kernel,
     push_inputs_to_mjwarp_kernel,
     repeat_array_kernel,
+    reset_history_clock_kernel,
     reset_joint_state_kernel,
     reset_particle_state_kernel,
     reset_sleeping_state_kernel,
@@ -6256,11 +6257,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         if self.mjw_model.nhistory:
             # Commands still waiting in actuator delay buffers belong to the old episode.
             # Their timestamps start at zero, so the clock restarts too, as in mjwarp.reset_data.
-            selected = np.ones(d.nworld, dtype=bool) if world_mask is None else world_mask.numpy()[: d.nworld]
-            times = d.time.numpy().copy()
-            times[selected] = 0.0
-            d.time.assign(times)
-            history_mask = wp.array(selected, dtype=wp.bool, device=self.model.device)
+            history_mask = wp.empty(d.nworld, dtype=wp.bool, device=self.model.device)
+            wp.launch(
+                reset_history_clock_kernel,
+                dim=d.nworld,
+                inputs=[world_mask],
+                outputs=[d.time, history_mask],
+                device=self.model.device,
+            )
             self._mujoco_warp.reset_history(self.mjw_model, d, reset=history_mask)
         self._update_xfrc_gravity_correction(world_mask, replace=True)
         if self.enable_sleeping:
@@ -13497,7 +13501,15 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if np.any(row_counts != row_counts[0]):
                 raise ValueError("SolverMuJoCo requires matching actuator layouts across worlds.")
             rows = rows[np.argsort(actuator_world[rows], kind="stable")].reshape(world_count, row_counts[0])
-            for name in ("actuator_damping", "actuator_dampingpoly", "actuator_armature", "actuator_ctrlspec"):
+            for name in (
+                "actuator_damping",
+                "actuator_dampingpoly",
+                "actuator_armature",
+                "actuator_ctrlspec",
+                "actuator_delay",
+                "actuator_nsample",
+                "actuator_interp",
+            ):
                 attribute = getattr(mujoco_attrs, name, None)
                 if attribute is not None:
                     values = attribute.numpy()[rows]

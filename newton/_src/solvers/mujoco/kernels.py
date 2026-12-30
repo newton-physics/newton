@@ -4501,6 +4501,25 @@ def update_pair_properties_kernel(
 
 
 @wp.kernel(enable_backward=False)
+def reset_history_clock_kernel(
+    world_mask: wp.array[wp.bool],
+    time: wp.array[wp.float32],
+    selected: wp.array[wp.bool],
+):
+    """Restart the clock of the reset worlds and mark them for a history reset.
+
+    A ``None`` ``world_mask`` resets every world.
+    """
+    worldid = wp.tid()
+    reset = True
+    if world_mask:
+        reset = world_mask[worldid]
+    selected[worldid] = reset
+    if reset:
+        time[worldid] = 0.0
+
+
+@wp.kernel(enable_backward=False)
 def reset_world_buffers_kernel(
     world_mask: wp.array[wp.bool],
     qacc_warmstart: wp.array2d[wp.float32],

@@ -1204,6 +1204,7 @@ class TestImportMjcfBasic(unittest.TestCase):
         self.assertTrue(collision_flags & ShapeFlags.COLLIDE_SHAPES)
         self.assertTrue(collision_flags & ShapeFlags.VISIBLE)
 
+    @requires(*MUJOCO_MODULES)
     def test_actuator_delay_and_reset(self):
         """A delayed MJCF actuator applies its command late, and reset drops pending commands."""
         mjcf = """
@@ -1254,6 +1255,27 @@ class TestImportMjcfBasic(unittest.TestCase):
                 if not use_mujoco_cpu:
                     # The world that was not reset keeps receiving its command.
                     self.assertTrue(np.all(np.diff(speeds[:, 1]) > 0.0))
+
+    @requires(*MUJOCO_MODULES)
+    def test_actuator_delay_must_match_across_worlds(self):
+        """Reject worlds with different actuator delays, which MuJoCo-Warp cannot batch."""
+        builder = newton.ModelBuilder()
+        newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+        for delay in ("0.03", "0.06"):
+            world = newton.ModelBuilder()
+            newton.solvers.SolverMuJoCo.register_custom_attributes(world)
+            world.add_mjcf(
+                f'''
+<mujoco>
+    <worldbody><body><joint name="j" axis="0 1 0"/><geom size="0.1"/></body></worldbody>
+    <actuator><motor joint="j" delay="{delay}" nsample="3"/></actuator>
+</mujoco>
+''',
+                ctrl_direct=True,
+            )
+            builder.add_world(world)
+        with self.assertRaisesRegex(ValueError, "actuator_delay"):
+            newton.solvers.SolverMuJoCo(builder.finalize())
 
     def test_massless_fixed_root_default_preserves_topology(self):
         builder = newton.ModelBuilder()
