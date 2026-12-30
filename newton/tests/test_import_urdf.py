@@ -3006,6 +3006,36 @@ class TestUrdfJointFriction(unittest.TestCase):
         self.assertEqual(builder.shape_count, 1)
         self.assertEqual(tuple(builder.shape_color[0]), (0.0, 1.0, 0.0))
 
+    def test_inline_named_material_resolves_across_links(self):
+        """A material defined inside a visual should resolve by name on a link imported before it."""
+        urdf = """
+<robot name="inline_named_mat_test">
+    <link name="wheel">
+        <visual>
+            <geometry><sphere radius="0.5"/></geometry>
+            <material name="red"><color rgba="1.0 0.0 0.0 1.0"/></material>
+        </visual>
+    </link>
+    <link name="base_link">
+        <visual>
+            <geometry><box size="1 1 1"/></geometry>
+            <material name="red"/>
+        </visual>
+    </link>
+    <joint name="wheel_joint" type="continuous">
+        <parent link="base_link"/>
+        <child link="wheel"/>
+    </joint>
+</robot>
+"""
+        builder = newton.ModelBuilder()
+        parse_urdf(urdf, builder)
+        self.assertEqual(builder.shape_count, 2)
+        # base_link is the root, so its visual is imported before the wheel's defines the material.
+        self.assertEqual(builder.body_label[builder.shape_body[0]], "inline_named_mat_test/base_link")
+        for i in range(2):
+            self.assertEqual(tuple(builder.shape_color[i]), (1.0, 0.0, 0.0), f"shape {i}")
+
     @requires("trimesh")
     def test_named_material_color_on_mesh(self):
         """Robot-level named materials should resolve to colors on mesh shapes."""

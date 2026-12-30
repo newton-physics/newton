@@ -373,9 +373,14 @@ def parse_urdf(
 
         return filename, file_tmp
 
+    # Parsed properties per material element, so that an element is read (and warns) only once.
+    material_properties: dict[ET.Element, tuple] = {}
+
     def _parse_material_properties(material_element):
         if material_element is None:
             return None, None, None
+        if material_element in material_properties:
+            return material_properties[material_element]
 
         color = None
         opacity = None
@@ -408,6 +413,7 @@ def parse_urdf(
                     if tmpfile is not None:
                         os.remove(tmpfile.name)
 
+        material_properties[material_element] = (color, opacity, texture)
         return color, opacity, texture
 
     materials: dict[str, dict[str, object | None]] = {}
@@ -421,6 +427,16 @@ def parse_urdf(
             "opacity": opacity,
             "texture": texture,
         }
+
+    # A material defined inside a visual can be referenced by name from any link. The links are
+    # not imported in document order, so register these definitions before importing them.
+    for material in urdf_root.findall("link/visual/material"):
+        mat_name = material.get("name")
+        if not mat_name or mat_name in materials or len(material) == 0:
+            continue
+        color, opacity, texture = _parse_material_properties(material)
+        if any(value is not None for value in (color, opacity, texture)):
+            materials[mat_name] = {"color": color, "opacity": opacity, "texture": texture}
 
     def resolve_material(material_element):
         if material_element is None:
