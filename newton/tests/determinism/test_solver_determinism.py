@@ -213,6 +213,7 @@ def _assert_style3d_deterministic_options(solver):
         (style3d_kernels, 0),
         (style3d_contact_kernels, 0),
         (style3d_collision_kernels.eval_body_contact_kernel.module, 0),
+        (style3d_collision_kernels.eval_surface_contact_kernel.module, 0),
         (style3d_collision_kernels.handle_vertex_triangle_contacts_kernel.module, expected_records),
         (style3d_collision_kernels.handle_edge_edge_contacts_kernel.module, expected_records),
         (style3d_collision_kernels.solve_untangling_kernel.module, expected_records),

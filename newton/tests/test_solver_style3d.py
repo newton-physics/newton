@@ -389,6 +389,7 @@ class TestSolverStyle3D(unittest.TestCase):
             (affine_body_kernels, 0),
             (contact_kernels, 0),
             (collision_kernels.eval_body_contact_kernel.module, 0),
+            (collision_kernels.eval_surface_contact_kernel.module, 0),
             (collision_kernels.handle_vertex_triangle_contacts_kernel.module, expected_records),
             (collision_kernels.handle_edge_edge_contacts_kernel.module, expected_records),
             (collision_kernels.solve_untangling_kernel.module, expected_records),
@@ -1516,6 +1517,17 @@ def test_soft_contact_linear_system(test, device):
         solver._A_diag.numpy(), solver._A_diag_base.numpy()[:, None, None] * np.eye(3), atol=1e-5
     )
 
+    # The affine contact tangent still needs one particle per record. Reject
+    # incompatible contacts before changing the last successful export.
+    full_surface = newton.CollisionPipeline(
+        model, rigid_contact_max=1, soft_contact_max=1, enable_rigid_soft_full_surface_contact=True
+    ).contacts()
+    previous = observables.contact_f.numpy().copy()
+    with test.assertRaisesRegex(NotImplementedError, "full-surface soft contacts"):
+        solver.step(state_in, state_out, None, full_surface, dt, observables=observables)
+    test.assertIs(observables.contacts, contacts)
+    np.testing.assert_array_equal(observables.contact_f.numpy(), previous)
+
     # Reuse the two output rows for rigid contacts only, with particles still selected.
     rigid_only = newton.Contacts(2, 0, device=device)
     rigid_only.rigid_contact_count.fill_(1)
@@ -1691,15 +1703,6 @@ def test_deformable_contact_observables(test, device):
             )
             np.testing.assert_allclose(observables.contact_f.numpy()[3], expected, rtol=2e-5, atol=1e-5)
 
-    # Rejected contacts must not change the layout of the last successful export.
-    full_surface = newton.CollisionPipeline(
-        model, rigid_contact_max=1, soft_contact_max=1, enable_rigid_soft_full_surface_contact=True
-    ).contacts()
-    with test.assertRaisesRegex(NotImplementedError, "full-surface soft contacts"):
-        solver.step(state_in, state_out, None, full_surface, dt, observables=observables)
-    test.assertIs(observables.contacts, contacts)
-    np.testing.assert_allclose(observables.contact_f.numpy()[3], expected, rtol=2e-5, atol=1e-5)
-
     # Capture also covers changing live counts; export never allocates contact scratch.
     graph = None
     if wp.get_device(device).is_cuda:
@@ -1729,6 +1732,119 @@ def test_deformable_contact_observables(test, device):
     test.assertIs(observables.contacts, smaller)
     np.testing.assert_allclose(observables.contact_f.numpy()[1], expected, rtol=2e-5, atol=1e-5)
     np.testing.assert_array_equal(observables.contact_f.numpy()[[0, 2, 3, 4]], 0.0)
+
+
+def _surface_contact_builder():
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    newton.solvers.SolverStyle3D.register_custom_attributes(builder)
+    newton.solvers.style3d.add_cloth_grid(
+        builder,
+        pos=wp.vec3(0.0),
+        rot=wp.quat_identity(),
+        vel=wp.vec3(0.0),
+        dim_x=2,
+        dim_y=2,
+        cell_x=0.04,
+        cell_y=0.04,
+        mass=0.01,
+        particle_radius=0.002,
+        tri_aniso_ke=wp.vec3(0.0),
+        edge_aniso_ke=wp.vec3(0.0),
+    )
+    return builder
+
+
+def test_deformable_surface_mesh_contacts(test, device):
+    """Preserve mesh force selection and friction beyond the particle-only launch bound."""
+    builder = _surface_contact_builder()
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.02, 0.02, 0.025), wp.quat_identity()))
+    builder.add_shape_mesh(body, mesh=newton.Mesh.create_box(0.024, duplicate_vertices=False))
+    model = builder.finalize(device=device)
+    model.soft_contact_ke = 400.0
+    model.soft_contact_kd = 0.0
+    model.soft_contact_mu = 0.5
+    solver_type = newton.solvers.SolverStyle3D
+    solver = solver_type(model, config=solver_type.Config(iterations=2, linear_iterations=3))
+    state, out = model.state(), model.state()
+    pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.001, enable_rigid_soft_full_surface_contact=True)
+    contacts = pipeline.contacts()
+    observables = solver.observables({solver.ObservableKind.CONTACT_F}, contacts=contacts)
+    pipeline.collide(state, contacts)
+    contacts.soft_contact_body_vel.fill_(wp.vec3(0.05, 0.0, 0.0))
+
+    def reaction():
+        solver.step(state, out, None, contacts, 1.0 / 600.0, observables=observables)
+        return observables.contact_f.numpy()[contacts.rigid_contact_max :].sum(axis=0)
+
+    sliding = reaction()
+    loads = observables.contact_f.numpy()[contacts.rigid_contact_max :, 2]
+    test.assertGreater(np.count_nonzero(loads), model.particle_count * model.shape_count)
+    test.assertLess(sliding[0], 0.0)
+    test.assertGreater(sliding[2], 0.0)
+    model.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.NONE))
+    np.testing.assert_allclose(reaction()[0], 0.0, atol=5e-5)
+    # Mesh eligibility uses live activity even when the detected rows are reused.
+    model.particle_flags.zero_()
+    np.testing.assert_array_equal(reaction(), 0.0)
+
+
+def test_deformable_surface_contacts(test, device):
+    """Load each feature once when a sphere moves between vertices, then release it."""
+    builder = _surface_contact_builder()
+    solver_type = newton.solvers.SolverStyle3D
+    body = builder.add_body()
+    builder.add_shape_sphere(body, radius=0.004)
+    model = builder.finalize(device=device)
+    model.soft_contact_ke = 400.0
+    model.soft_contact_mu = 0.0
+    model.soft_contact_kd = 0.0
+    solver = solver_type(model, config=solver_type.Config(iterations=2, linear_iterations=3))
+    pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.001, enable_rigid_soft_full_surface_contact=True)
+    contacts = pipeline.contacts()
+    observables = solver.observables({solver.ObservableKind.CONTACT_F}, contacts=contacts)
+    state, out = model.state(), model.state()
+    dt = 1.0 / 600.0
+
+    def step():
+        pipeline.collide(state, contacts)
+        solver.step(state, out, None, contacts, dt, observables=observables)
+
+    graph = None
+    if wp.get_device(device).is_cuda:
+        with wp.ScopedCapture(device=device) as capture:
+            step()
+        graph = capture.graph
+
+    # The two faces sharing the diagonal return the same minimum as the edge.
+    for x, z, vertices in ((0.02, 0.003, 2), (0.01, 0.003, 3), (0.0, 0.003, 1), (0.0, 0.1, 0)):
+        with test.subTest(vertices=vertices):
+            pose = wp.transform(wp.vec3(x, x, z), wp.quat_identity())
+            state.body_q.fill_(pose)
+            out.body_q.fill_(pose)
+            if graph is None:
+                step()
+            else:
+                wp.capture_launch(graph)
+            reactions = observables.contact_f.numpy()[contacts.rigid_contact_max :]
+            loaded = np.flatnonzero(np.linalg.norm(reactions[:, :3], axis=1))
+            if not vertices:
+                np.testing.assert_array_equal(reactions, 0.0)
+                np.testing.assert_allclose(out.particle_q.numpy(), state.particle_q.numpy(), atol=1e-7)
+                continue
+            test.assertEqual(len(loaded), 1)
+            row = loaded[0]
+            indices = contacts.soft_contact_indices.numpy()[row, :vertices]
+            weights = contacts.soft_contact_barycentric.numpy()[row, :vertices]
+            test.assertTrue(np.all(indices >= 0))
+            np.testing.assert_allclose(weights.sum(), 1.0, atol=1e-6)
+            height = weights @ out.particle_q.numpy()[indices, 2]
+            test.assertLess(height, 0.0)
+            # The effective overlap also includes the cloth particle radius.
+            expected = model.soft_contact_ke * (0.004 + 0.002 - z + height)
+            np.testing.assert_allclose(reactions[row], [0, 0, expected, 0, 0, 0], atol=1e-5)
+            diagonal = np.zeros(model.particle_count)
+            diagonal[indices] = weights * model.soft_contact_ke
+            np.testing.assert_allclose(solver.collision.contact_hessian_diags.numpy()[:, 2, 2], diagonal, atol=1e-4)
 
 
 def test_rigid_contact_stacking(test, device):
@@ -3107,6 +3223,23 @@ add_function_test(
     test_bend_force_is_translation_invariant,
     devices=devices,
 )
+
+add_function_test(
+    TestSolverStyle3D,
+    "test_deformable_surface_mesh_contacts",
+    test_deformable_surface_mesh_contacts,
+    devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestSolverStyle3D,
+    "test_deformable_surface_contacts",
+    test_deformable_surface_contacts,
+    devices=devices,
+    check_output=False,
+)
+
 add_function_test(
     TestSolverStyle3D,
     "test_deformable_contact_observables",

@@ -4,9 +4,11 @@
 import warp as wp
 
 from newton import Contacts, Model
+from newton._src.geometry.soft_contacts_mesh import _make_soft_contact_filter_data
 from newton._src.solvers.style3d.collision.bvh import BvhEdge, BvhTri
 from newton._src.solvers.style3d.collision.kernels import (
     eval_body_contact_kernel,
+    eval_surface_contact_kernel,
     handle_edge_edge_contacts_kernel,
     handle_vertex_triangle_contacts_kernel,
     hessian_multiply_kernel,
@@ -247,9 +249,23 @@ class Collision:
         Pass ``None`` for particle forces and Hessians to export reaction
         wrenches without changing assembly buffers.
         """
+        body_q = body_q_1 if self.integrate_with_external_rigid_solver else body_q_0
+        if contacts._enable_rigid_soft_full_surface_contact:
+            kernel = eval_surface_contact_kernel
+            dim = contacts.soft_contact_max
+            features = (
+                contacts.soft_contact_indices,
+                contacts.soft_contact_barycentric,
+                _make_soft_contact_filter_data(self.model, contacts, particle_q, body_q),
+            )
+        else:
+            kernel = eval_body_contact_kernel
+            dim = min(self.body_contact_max, contacts.soft_contact_max)
+            features = (contacts.soft_contact_particle,)
+
         wp.launch(
-            kernel=eval_body_contact_kernel,
-            dim=min(self.body_contact_max, contacts.soft_contact_max),
+            kernel=kernel,
+            dim=dim,
             inputs=[
                 dt,
                 particle_q_prev,
@@ -260,13 +276,13 @@ class Collision:
                 self.model.soft_contact_mu,
                 self.friction_epsilon,
                 self.model.particle_radius,
-                contacts.soft_contact_particle,
+                *features,
                 contacts.soft_contact_count,
                 contacts.soft_contact_max,
                 self.model.shape_material_mu,
                 self.model.shape_material_friction_mode,
                 self.model.shape_body,
-                body_q_1 if self.integrate_with_external_rigid_solver else body_q_0,
+                body_q,
                 body_q_0 if self.integrate_with_external_rigid_solver else None,
                 body_qd_0,
                 self.model.body_com,

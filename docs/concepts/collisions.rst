@@ -1926,14 +1926,15 @@ keeps the default ``"bvh"`` contacts, which the rest of this section describes.
 
 With the ``"bvh"`` mesh back-end, detection retains
 the returned feature pairs, including endpoint contacts. :class:`~solvers.SolverVBD`
-selects force contributions inside each consuming kernel using its current particle
-and body positions, including during CUDA graph replay. Selection can change
+and deformable-only :class:`~solvers.SolverStyle3D` select force contributions
+from the current particle and body positions inside each consuming kernel,
+including during CUDA graph replay. Selection can change
 without another collision detection; it does not change the contact count,
 row order, or detected geometry. Coupling copies ownership and mesh provenance;
 the consuming solver evaluates eligibility. If the source contact buffer
-has overflowed, VBD bypasses geometric selection for stored mesh rows, including
-through coupling. A mesh row still needs a resolved inside/outside sign and at
-least one active soft participant to contribute forces.
+has overflowed, both solvers bypass geometric selection for stored mesh rows.
+A mesh row still needs a resolved inside/outside sign and at least one
+active soft participant to contribute forces.
 Rigid-soft division-plane constraints consume the detected rows independently
 of force selection.
 
@@ -1944,7 +1945,7 @@ Full-surface mesh detection includes all rigid triangle edges, independently of
 SDF-selected edges. If the narrow vertex sign query fails, an expanded query
 supplies the sign for nearby vertex-triangle rows and, for an interior point, a
 recovery contact. Pairs whose sign remains unresolved are retained for DAT but
-do not contribute VBD forces until a subsequent detection resolves their sign.
+do not contribute forces until a subsequent detection resolves their sign.
 Edge penetration-recovery records are not ordinary edge-edge quadrature samples.
 
 .. _full-surface-mesh-contact-costs:

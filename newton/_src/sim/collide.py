@@ -2253,8 +2253,9 @@ class CollisionPipeline:
                 triangle edges participate, including edges omitted from SDF preprocessing.
                 The consuming solver selects the pairs it applies forces to. Only meshes
                 with :attr:`~newton.ShapeFlags.COLLIDE_PARTICLES` set at construction get them,
-                others keep per-particle contact. These full-surface contacts are consumed only by
-                :class:`~newton.solvers.SolverVBD`; other solvers raise on such contacts. Records are
+                others keep per-particle contact. Full-surface contacts are supported by
+                :class:`~newton.solvers.SolverVBD` and by :class:`~newton.solvers.SolverStyle3D`
+                in deformable-only mode. Unsupported solvers raise on such contacts. Records are
                 emitted into :attr:`Contacts.soft_contact_indices`. Defaults to False. Fixed at
                 construction because it sizes the soft-contact buffer headroom.
                 Fine meshes and large contact bands can generate many more records than
