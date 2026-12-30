@@ -260,30 +260,68 @@ def apply_subgrid_impulse_warmstart(
 
 
 @wp.kernel
+def compute_collider_node_multiplicity(
+    offsets: wp.array[int],
+    columns: wp.array[int],
+    values: wp.array[float],
+    row_colors: wp.array[int],
+    node_multiplicity: wp.array2d[float],
+):
+    """Sum absolute contact weights per velocity node, optionally within each strain color."""
+    node = wp.tid()
+    if not row_colors:
+        total = float(0.0)
+        for k in range(offsets[node], offsets[node + 1]):
+            total += wp.abs(values[k])
+        node_multiplicity[0, node] = total
+        return
+
+    # Each thread owns a transpose row. Disabled contacts sort after the last color.
+    for color in range(node_multiplicity.shape[0]):
+        node_multiplicity[color, node] = 0.0
+    for k in range(offsets[node], offsets[node + 1]):
+        color = row_colors[columns[k]]
+        if color < node_multiplicity.shape[0]:
+            node_multiplicity[color, node] = node_multiplicity[color, node] + wp.abs(values[k])
+
+
+@wp.kernel
 def compute_collider_delassus_diagonal(
     collider_mat_offsets: wp.array[int],
     collider_mat_columns: wp.array[int],
     collider_mat_values: wp.array[float],
     collider_inv_mass: wp.array[float],
-    transposed_collider_mat_offsets: wp.array[int],
+    row_colors: wp.array[int],
+    node_multiplicity: wp.array2d[float],
     inv_volume: wp.array[float],
     delassus_diagonal: wp.array[float],
 ):
+    """Mass-split Delassus diagonal of each contact row.
+
+    Each row receives the share ``|w| / s`` of a node's mass, with ``w`` its
+    interpolation weight and ``s`` the node multiplicity, the sum of the
+    absolute weights of the rows solved in parallel at the node. By the
+    Cauchy-Schwarz inequality, the diagonal with entries ``sum |w| s / m``
+    majorizes the grid contribution to the Delassus operator. The full
+    diagonal also includes the effective inverse mass of the collider.
+    """
     i = wp.tid()
 
     block_beg = collider_mat_offsets[i]
     block_end = collider_mat_offsets[i + 1]
 
-    inv_mass = collider_inv_mass[i]
-    w = inv_mass
+    color = int(0)
+    if row_colors:
+        color = row_colors[i]
+        if color >= node_multiplicity.shape[0]:
+            delassus_diagonal[i] = 0.0
+            return
+    w = collider_inv_mass[i]
 
     for b in range(block_beg, block_end):
         u_i = collider_mat_columns[b]
-        weight = collider_mat_values[b]
-
-        multiplicity = transposed_collider_mat_offsets[u_i + 1] - transposed_collider_mat_offsets[u_i]
-
-        w += weight * weight * inv_volume[u_i] * float(multiplicity)
+        weight = wp.abs(collider_mat_values[b])
+        w += weight * inv_volume[u_i] * node_multiplicity[color, u_i]
 
     delassus_diagonal[i] = w
 
@@ -350,139 +388,12 @@ def compute_collider_unsplit_diagonal(
     diagonal[i] = w
 
 
-@wp.func
-def _solve_cell_contacts_gs_generic(
-    cell: int,
-    cell_offsets: wp.array[int],
-    cell_rows: wp.array[int],
-    offsets: wp.array[int],
-    columns: wp.array[int],
-    values: wp.array[float],
-    friction: wp.array[float],
-    adhesion: wp.array[float],
-    normal: wp.array[wp.vec3],
-    diagonal: wp.array[float],
-    boundary_velocity: wp.array[wp.vec3],
-    inv_volume: wp.array[float],
-    velocity: wp.array[wp.vec3],
-    impulse: wp.array[wp.vec3],
-    delta_impulse: wp.array[wp.vec3],
-):
-    # Same-cell contacts overlap, so update them sequentially with the true diagonal.
-    for entry in range(cell_offsets[cell], cell_offsets[cell + 1]):
-        i = cell_rows[entry]
-        w = diagonal[i]
-        if w > 0.0 and friction[i] >= 0.0:
-            u0 = -boundary_velocity[i]
-            for b in range(offsets[i], offsets[i + 1]):
-                u0 += values[b] * velocity[columns[b]]
-            n = normal[i]
-            u = solve_coulomb_isotropic(friction[i], n, u0 - (impulse[i] + adhesion[i] * n) * w)
-            delta = (u - u0) / w
-            impulse[i] += delta
-            delta_impulse[i] = delta
-            for b in range(offsets[i], offsets[i + 1]):
-                node = columns[b]
-                velocity[node] += inv_volume[node] * values[b] * delta
-
-
-_ContactScalar8 = wp.types.vector(length=8, dtype=float)
-_ContactIndex8 = wp.types.vector(length=8, dtype=int)
-
-
-@wp.func
-def solve_cell_contacts_gs(
-    cell: int,
-    cell_offsets: wp.array[int],
-    cell_rows: wp.array[int],
-    offsets: wp.array[int],
-    columns: wp.array[int],
-    values: wp.array[float],
-    friction: wp.array[float],
-    adhesion: wp.array[float],
-    normal: wp.array[wp.vec3],
-    diagonal: wp.array[float],
-    boundary_velocity: wp.array[wp.vec3],
-    inv_volume: wp.array[float],
-    velocity: wp.array[wp.vec3],
-    impulse: wp.array[wp.vec3],
-    delta_impulse: wp.array[wp.vec3],
-):
-    beg = cell_offsets[cell]
-    end = cell_offsets[cell + 1]
-    if beg == end:
-        return
-
-    first = cell_rows[beg]
-    full_rows = bool(True)
-    for entry in range(beg, end):
-        row = cell_rows[entry]
-        if offsets[row + 1] - offsets[row] != 8:
-            full_rows = False
-    if not full_rows:
-        _solve_cell_contacts_gs_generic(
-            cell,
-            cell_offsets,
-            cell_rows,
-            offsets,
-            columns,
-            values,
-            friction,
-            adhesion,
-            normal,
-            diagonal,
-            boundary_velocity,
-            inv_volume,
-            velocity,
-            impulse,
-            delta_impulse,
-        )
-        return
-
-    # Full eight-node rows in one cell share its sorted velocity nodes.
-    # Cache them across the sequential local contacts, scattering only once.
-    nodes = _ContactIndex8()
-    mass = _ContactScalar8()
-    vx = _ContactScalar8()
-    vy = _ContactScalar8()
-    vz = _ContactScalar8()
-    for k in range(8):
-        node = columns[offsets[first] + k]
-        nodes[k] = node
-        mass[k] = inv_volume[node]
-        v = velocity[node]
-        vx[k] = v[0]
-        vy[k] = v[1]
-        vz[k] = v[2]
-
-    for entry in range(beg, end):
-        i = cell_rows[entry]
-        w = diagonal[i]
-        if w > 0.0 and friction[i] >= 0.0:
-            weights = _ContactScalar8()
-            for k in range(8):
-                weights[k] = values[offsets[i] + k]
-            u0 = wp.vec3(wp.dot(weights, vx), wp.dot(weights, vy), wp.dot(weights, vz)) - boundary_velocity[i]
-            n = normal[i]
-            u = solve_coulomb_isotropic(friction[i], n, u0 - (impulse[i] + adhesion[i] * n) * w)
-            delta = (u - u0) / w
-            impulse[i] += delta
-            delta_impulse[i] = delta
-            mw = wp.cw_mul(mass, weights)
-            vx += mw * delta[0]
-            vy += mw * delta[1]
-            vz += mw * delta[2]
-
-    for k in range(8):
-        velocity[nodes[k]] = wp.vec3(vx[k], vy[k], vz[k])
-
-
 @wp.struct
 class ColoredContacts:
-    """Particle contact rows grouped by strain cell, solved within the colored strain sweep."""
+    """Particle contact rows grouped by strain cell (PIC) or strain color (wider stencils)."""
 
-    cell_offsets: wp.array[int]
-    cell_rows: wp.array[int]
+    group_offsets: wp.array[int]
+    group_rows: wp.array[int]
     offsets: wp.array[int]
     columns: wp.array[int]
     values: wp.array[float]
@@ -493,6 +404,166 @@ class ColoredContacts:
     boundary_velocity: wp.array[wp.vec3]
     impulse: wp.array[wp.vec3]
     delta_impulse: wp.array[wp.vec3]
+
+
+@wp.func
+def _solve_cell_contacts_gs_generic(
+    cell: int,
+    contacts: ColoredContacts,
+    inv_volume: wp.array[float],
+    velocity: wp.array[wp.vec3],
+):
+    # Same-cell contacts overlap, so update them sequentially with the true diagonal.
+    for entry in range(contacts.group_offsets[cell], contacts.group_offsets[cell + 1]):
+        i = contacts.group_rows[entry]
+        w = contacts.diagonal[i]
+        if w > 0.0 and contacts.friction[i] >= 0.0:
+            u0 = -contacts.boundary_velocity[i]
+            for b in range(contacts.offsets[i], contacts.offsets[i + 1]):
+                u0 += contacts.values[b] * velocity[contacts.columns[b]]
+            n = contacts.normal[i]
+            u = solve_coulomb_isotropic(
+                contacts.friction[i], n, u0 - (contacts.impulse[i] + contacts.adhesion[i] * n) * w
+            )
+            delta = (u - u0) / w
+            contacts.impulse[i] += delta
+            contacts.delta_impulse[i] = delta
+            for b in range(contacts.offsets[i], contacts.offsets[i + 1]):
+                node = contacts.columns[b]
+                velocity[node] += inv_volume[node] * contacts.values[b] * delta
+
+
+_ContactScalar8 = wp.types.vector(length=8, dtype=float)
+_ContactIndex8 = wp.types.vector(length=8, dtype=int)
+
+
+@wp.kernel
+def cache_contact_row_offsets(
+    cell_offsets: wp.array[int],
+    cell_rows: wp.array[int],
+    offsets: wp.array[int],
+):
+    """Reuse the second half of the radix-sort buffer to index full Q1 contact rows."""
+    cell = wp.tid()
+    beg = cell_offsets[cell]
+    end = cell_offsets[cell + 1]
+    scratch = cell_rows.shape[0] // 2
+    for entry in range(beg, end):
+        row = cell_rows[entry]
+        start = offsets[row]
+        if offsets[row + 1] - start != 8:
+            # Partial rows require the generic path for the entire cell.
+            cell_rows[scratch + beg] = -1
+            return
+        cell_rows[scratch + entry] = start
+
+
+@wp.struct
+class _PicContactRow:
+    index: int
+    weights: _ContactScalar8
+    diagonal: float
+    friction: float
+    normal: wp.vec3
+    boundary_velocity: wp.vec3
+    impulse: wp.vec3
+    adhesion: float
+
+
+@wp.func
+def _load_pic_row(contacts: ColoredContacts, entry: int):
+    row = _PicContactRow()
+    i = contacts.group_rows[entry]
+    start = contacts.group_rows[contacts.group_rows.shape[0] // 2 + entry]
+    row.index = i
+    row.diagonal = contacts.diagonal[i]
+    row.friction = contacts.friction[i]
+    row.normal = contacts.normal[i]
+    row.boundary_velocity = contacts.boundary_velocity[i]
+    row.impulse = contacts.impulse[i]
+    row.adhesion = contacts.adhesion[i]
+    weights = _ContactScalar8()
+    for k in range(8):
+        weights[k] = contacts.values[start + k]
+    row.weights = weights
+    return row
+
+
+@wp.func
+def _apply_pic_row(
+    contacts: ColoredContacts,
+    row: _PicContactRow,
+    mass: _ContactScalar8,
+    vx: _ContactScalar8,
+    vy: _ContactScalar8,
+    vz: _ContactScalar8,
+):
+    w = row.diagonal
+    if w > 0.0 and row.friction >= 0.0:
+        weights = row.weights
+        u0 = wp.vec3(wp.dot(weights, vx), wp.dot(weights, vy), wp.dot(weights, vz)) - row.boundary_velocity
+        u = solve_coulomb_isotropic(row.friction, row.normal, u0 - (row.impulse + row.adhesion * row.normal) * w)
+        delta = (u - u0) / w
+        contacts.impulse[row.index] = row.impulse + delta
+        contacts.delta_impulse[row.index] = delta
+        mw = wp.cw_mul(mass, weights)
+        vx += mw * delta[0]
+        vy += mw * delta[1]
+        vz += mw * delta[2]
+    return vx, vy, vz
+
+
+@wp.func
+def solve_cell_contacts_gs(
+    cell: int,
+    contacts: ColoredContacts,
+    inv_volume: wp.array[float],
+    velocity: wp.array[wp.vec3],
+):
+    beg = contacts.group_offsets[cell]
+    end = contacts.group_offsets[cell + 1]
+    if beg == end:
+        return
+
+    scratch = contacts.group_rows.shape[0] // 2
+    first = contacts.group_rows[scratch + beg]
+    if first < 0:
+        _solve_cell_contacts_gs_generic(cell, contacts, inv_volume, velocity)
+        return
+
+    # Full eight-node rows in one cell share its sorted velocity nodes.
+    # Cache them across the sequential local contacts, scattering only once.
+    nodes = _ContactIndex8()
+    mass = _ContactScalar8()
+    vx = _ContactScalar8()
+    vy = _ContactScalar8()
+    vz = _ContactScalar8()
+    for k in range(8):
+        node = contacts.columns[first + k]
+        nodes[k] = node
+        mass[k] = inv_volume[node]
+        v = velocity[node]
+        vx[k] = v[0]
+        vy[k] = v[1]
+        vz[k] = v[2]
+
+    # Load independent row data together, then propagate each correction to the next row.
+    # A short final group repeats the last valid load and skips its extra solves.
+    for entry in range(beg, end, 4):
+        row0 = _load_pic_row(contacts, entry)
+        row1 = _load_pic_row(contacts, wp.min(entry + 1, end - 1))
+        row2 = _load_pic_row(contacts, wp.min(entry + 2, end - 1))
+        row3 = _load_pic_row(contacts, wp.min(entry + 3, end - 1))
+        vx, vy, vz = _apply_pic_row(contacts, row0, mass, vx, vy, vz)
+        if entry + 1 < end:
+            vx, vy, vz = _apply_pic_row(contacts, row1, mass, vx, vy, vz)
+        if entry + 2 < end:
+            vx, vy, vz = _apply_pic_row(contacts, row2, mass, vx, vy, vz)
+        if entry + 3 < end:
+            vx, vy, vz = _apply_pic_row(contacts, row3, mass, vx, vy, vz)
+
+    for k in range(8):
+        velocity[nodes[k]] = wp.vec3(vx[k], vy[k], vz[k])
 
 
 def make_solve_colored_cell_contacts(nodes_per_cell: int):
@@ -506,22 +577,69 @@ def make_solve_colored_cell_contacts(nodes_per_cell: int):
         inv_volume: wp.array[float],
         velocity: wp.array[wp.vec3],
     ):
-        wp.static(solve_cell)(
-            cell,
-            contacts.cell_offsets,
-            contacts.cell_rows,
-            contacts.offsets,
-            contacts.columns,
-            contacts.values,
-            contacts.friction,
-            contacts.adhesion,
-            contacts.normal,
-            contacts.diagonal,
-            contacts.boundary_velocity,
-            inv_volume,
-            velocity,
-            contacts.impulse,
-            contacts.delta_impulse,
-        )
+        wp.static(solve_cell)(cell, contacts, inv_volume, velocity)
 
     return solve_colored_cell_contacts
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+#pragma unroll
+for (int offset = 16; offset > 0; offset >>= 1)
+    value += __shfl_down_sync(0xffffffffu, value, offset);
+#endif
+return value;
+""")
+def _contact_warp_sum(value: float) -> float: ...
+
+
+@wp.kernel
+def gather_colored_contacts(
+    color: int,
+    stride: int,
+    lanes: int,
+    gate: EnvironmentGate,
+    contacts: ColoredContacts,
+    velocity: wp.array[wp.vec3],
+):
+    """Solve a color against frozen velocities with one CUDA warp or one CPU thread per row."""
+    row, lane = wp.tid()
+    for entry in range(contacts.group_offsets[color] + row, contacts.group_offsets[color + 1], stride):
+        i = contacts.group_rows[entry]
+        w = contacts.diagonal[i]
+        delta = wp.vec3(0.0)
+        if w > 0.0 and not environment_stopped(gate, i):
+            v = wp.vec3(0.0)
+            for k in range(contacts.offsets[i] + lane, contacts.offsets[i + 1], lanes):
+                v += contacts.values[k] * velocity[contacts.columns[k]]
+            # Even lanes beyond the end of a short stencil participate in the reduction.
+            u0 = wp.vec3(_contact_warp_sum(v[0]), _contact_warp_sum(v[1]), _contact_warp_sum(v[2]))
+            if lane == 0:
+                u0 -= contacts.boundary_velocity[i]
+                n = contacts.normal[i]
+                u = solve_coulomb_isotropic(
+                    contacts.friction[i], n, u0 - (contacts.impulse[i] + contacts.adhesion[i] * n) * w
+                )
+                delta = (u - u0) / w
+                contacts.impulse[i] += delta
+        if lane == 0:
+            contacts.delta_impulse[i] = delta
+
+
+@wp.kernel
+def scatter_colored_contacts(
+    color: int,
+    stride: int,
+    lanes: int,
+    contacts: ColoredContacts,
+    inv_volume: wp.array[float],
+    velocity: wp.array[wp.vec3],
+):
+    """Commit a complete color before the next strain solve reads its shared nodes."""
+    row, lane = wp.tid()
+    for entry in range(contacts.group_offsets[color] + row, contacts.group_offsets[color + 1], stride):
+        i = contacts.group_rows[entry]
+        delta = contacts.delta_impulse[i]
+        for k in range(contacts.offsets[i] + lane, contacts.offsets[i + 1], lanes):
+            node = contacts.columns[k]
+            wp.atomic_add(velocity, node, inv_volume[node] * contacts.values[k] * delta)

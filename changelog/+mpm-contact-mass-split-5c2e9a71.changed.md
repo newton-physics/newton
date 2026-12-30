@@ -1,0 +1,1 @@
+Split each grid node's mass among parallel contact rows in `SolverImplicitMPM` in proportion to the absolute values of their interpolation weights. Previously each row received an equal share. Recheck contact-dependent results at your current `max_iterations` and adjust the iteration budget if needed.

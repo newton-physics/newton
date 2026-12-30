@@ -26,9 +26,12 @@ from .contact_solver_kernels import (
     apply_subgrid_impulse_warmstart,
     compute_collider_delassus_diagonal,
     compute_collider_inv_mass,
+    compute_collider_node_multiplicity,
     compute_collider_unsplit_diagonal,
     environment_index,
     environment_stopped,
+    gather_colored_contacts,
+    scatter_colored_contacts,
     solve_nodal_friction,
     solve_subgrid_friction,
 )
@@ -46,13 +49,13 @@ from .rheology_solver_kernels import (
     build_strain_to_batch,
     commit_batched_stress,
     compute_batch_base_offsets,
-    compute_delassus_diagonal,
     compute_vel_node_multiplicity,
     evaluate_strain_residual,
     expand_flat_ids,
     fill_batch_transpose,
     globalize_batch_offsets,
     jacobi_preconditioner,
+    make_compute_delassus_diagonal,
     make_gs_solve_kernel,
     make_jacobi_solve_kernel,
     mat13,
@@ -689,6 +692,11 @@ class CollisionData:
         has_colliders: True when at least one collider mesh is present in the
             scene; used to reject linear-only solvers that do not support
             contact.
+        contact_group_offsets: Ranges of particle contacts per cell for direct
+            PIC updates or per strain color for parallel updates.
+        contact_group_rows: Collider row indices sorted by group.
+        contact_row_colors: Color of each collider row for parallel colored
+            contacts, or ``None`` for direct PIC and uncolored contacts.
         collider_environment_offsets: Collider-node offsets delimiting
             independent environments, or ``None`` for a shared solve.
     """
@@ -702,8 +710,9 @@ class CollisionData:
     rigidity_operator: tuple[sp.BsrMatrix, sp.BsrMatrix] | None
     collider_impulse: wp.array[wp.vec3]
     has_colliders: bool = False
-    colored_cell_offsets: wp.array[int] | None = None
-    colored_cell_rows: wp.array[int] | None = None
+    contact_group_offsets: wp.array[int] | None = None
+    contact_group_rows: wp.array[int] | None = None
+    contact_row_colors: wp.array[int] | None = None
     colored_velocity_nodes_per_cell: int = 0
     collider_environment_offsets: wp.array[int] | None = None
 
@@ -752,7 +761,7 @@ class _DelassusOperator:
             mass_multiplicity: Pre-computed per-batch per-velocity-node
                 multiplicity (float 2D array, shape ``[n_batches, n_vel]``).
                 Overrides *split_mass* when provided.
-            majorize: Bound spherical/deviatoric coupling for nonlinear updates.
+            majorize: Bound spherical/deviatoric coupling and simultaneous compliance updates.
         """
         if (
             mass_multiplicity is None
@@ -793,7 +802,7 @@ class _DelassusOperator:
 
         strain_mat_values = self.rheology.strain_mat.values.view(dtype=mat13)
         wp.launch(
-            kernel=compute_delassus_diagonal,
+            kernel=make_compute_delassus_diagonal(split_mass or mass_multiplicity is not None),
             dim=self.size,
             inputs=[
                 self.rheology.strain_mat.offsets,
@@ -1241,11 +1250,12 @@ class _GaussSeidelSolver(_RheologySolver):
         self.contact_solver = contact_solver
         self.contacts = None
         self.contact_nodes = 0
+        self.split_contact_launches = ()
         if contact_solver is not None:
             c = contact_solver.collision
             self.contacts = ColoredContacts()
-            self.contacts.cell_offsets = c.colored_cell_offsets
-            self.contacts.cell_rows = c.colored_cell_rows
+            self.contacts.group_offsets = c.contact_group_offsets
+            self.contacts.group_rows = c.contact_group_rows
             self.contacts.offsets = c.collider_mat.offsets
             self.contacts.columns = c.collider_mat.columns
             self.contacts.values = c.collider_mat.values
@@ -1256,9 +1266,38 @@ class _GaussSeidelSolver(_RheologySolver):
             self.contacts.boundary_velocity = c.collider_velocities
             self.contacts.impulse = c.collider_impulse
             self.contacts.delta_impulse = contact_solver.delta_impulse
-            self.contact_nodes = c.colored_velocity_nodes_per_cell
+            if c.contact_row_colors is None:
+                self.contact_nodes = c.colored_velocity_nodes_per_cell
+            else:
+                self.split_contact_launches = self._make_split_contact_launches(self.contacts)
+                self.contacts = None
         self.solve_local_launches = self._make_solve_launch(
             temporary_store, color_launch_dim, color_block_dim, color_block_count
+        )
+
+    def _make_split_contact_launches(self, contacts: ColoredContacts) -> tuple[wp.Launch, wp.Launch]:
+        # Only the compacted ranges live on the device. Loop over excess rows
+        # rather than sizing every launch for the worst possible color.
+        stride = max(1, math.ceil(contacts.impulse.shape[0] / self.color_count))
+        lanes = 32 if self.device.is_cuda else 1
+        if self.device.is_cuda:
+            stride = min(stride, self.device.sm_count * 32)
+        dim = (stride, lanes)
+        return (
+            wp.launch(
+                gather_colored_contacts,
+                dim=dim,
+                block_dim=64,
+                inputs=[0, stride, lanes, self.environment_gates.collider, contacts, self.momentum.velocity],
+                record_cmd=True,
+            ),
+            wp.launch(
+                scatter_colored_contacts,
+                dim=dim,
+                block_dim=64,
+                inputs=[0, stride, lanes, contacts, self.momentum.inv_volume, self.momentum.velocity],
+                record_cmd=True,
+            ),
         )
 
     def _make_solve_launch(self, temporary_store, launch_dim, block_dim, block_count):
@@ -1291,6 +1330,9 @@ class _GaussSeidelSolver(_RheologySolver):
         for color in range(self.color_count):
             solve_local_launch.set_param_at_index(0, color)
             solve_local_launch.launch()
+            for launch in self.split_contact_launches:
+                launch.set_param_at_index(0, color)
+                launch.launch()
         if self.contact_solver is not None:
             self.contact_solver.apply_rigidity_operator()
 
@@ -1983,7 +2025,8 @@ class _SubgridContactSolver(_ContactSolver):
 
         sp.bsr_set_transpose(dest=self.collision.transposed_collider_mat, src=self.collision.collider_mat)
 
-        if self.collision.colored_cell_offsets is not None:
+        row_colors = collision.contact_row_colors
+        if collision.contact_group_offsets is not None and row_colors is None:
             wp.launch(
                 compute_collider_unsplit_diagonal,
                 dim=self.collision.collider_impulse.shape[0],
@@ -1997,6 +2040,15 @@ class _SubgridContactSolver(_ContactSolver):
                 ],
             )
         else:
+            transposed = self.collision.transposed_collider_mat
+            groups = collision.contact_group_offsets.shape[0] - 1 if row_colors is not None else 1
+            node_multiplicity = fem.borrow_temporary(temporary_store, shape=(groups, transposed.nrow), dtype=float)
+            wp.launch(
+                compute_collider_node_multiplicity,
+                dim=transposed.nrow,
+                inputs=[transposed.offsets, transposed.columns, transposed.values, row_colors],
+                outputs=[node_multiplicity],
+            )
             wp.launch(
                 compute_collider_delassus_diagonal,
                 dim=self.collision.collider_impulse.shape[0],
@@ -2005,13 +2057,15 @@ class _SubgridContactSolver(_ContactSolver):
                     self.collision.collider_mat.columns,
                     self.collision.collider_mat.values,
                     self.collider_inv_mass,
-                    self.collision.transposed_collider_mat.offsets,
+                    row_colors,
+                    node_multiplicity,
                     self.momentum.inv_volume,
                 ],
                 outputs=[
                     self.collider_delassus_diagonal,
                 ],
             )
+            node_multiplicity.release()
 
         # define solve operation
         self.apply_collider_impulse_launch = wp.launch(
@@ -2030,7 +2084,7 @@ class _SubgridContactSolver(_ContactSolver):
 
         # Colored contacts are solved inside the strain color sweep.
         self.solve_collider_launch = None
-        if self.collision.colored_cell_offsets is None:
+        if self.collision.contact_group_offsets is None:
             self.solve_collider_launch = wp.launch(
                 kernel=solve_subgrid_friction,
                 dim=self.collision.collider_impulse.shape[0],
@@ -2419,7 +2473,7 @@ def solve_rheology(
     else:
         compliance_variants = (bool(rheology.has_compliance),)
 
-    subgrid_collisions = collision.colored_cell_offsets is not None or collision.collider_mat.nnz > 0
+    subgrid_collisions = collision.contact_group_offsets is not None or collision.collider_mat.nnz > 0
     if subgrid_collisions:
         contact_solver = _SubgridContactSolver(momentum, collision, temporary_store, gates)
     else:
@@ -2507,7 +2561,7 @@ def solve_rheology(
     if rheology_solver_class is None:
         raise ValueError(f"Invalid solver {solvers[0]!r}. Accepted values: {list(_RHEOLOGY_SOLVERS)}.")
 
-    if collision.colored_cell_offsets is not None:
+    if collision.contact_group_offsets is not None:
         if not issubclass(rheology_solver_class, _GaussSeidelSolver):
             raise ValueError("Colored cell contact requires GS or GS-SOA")
         rheology_solver = rheology_solver_class(
