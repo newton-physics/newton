@@ -1257,6 +1257,26 @@ class TestImportMjcfBasic(unittest.TestCase):
                     self.assertTrue(np.all(np.diff(speeds[:, 1]) > 0.0))
 
     @requires(*MUJOCO_MODULES)
+    @requires(*MUJOCO_MODULES)
+    def test_actuator_delay_shared_defaults_match_native(self):
+        """Inherit delay settings from a default of another actuator tag."""
+        import mujoco
+
+        mjcf = """
+<mujoco>
+    <default><general delay="0.03" nsample="3" interp="linear"/></default>
+    <worldbody><body><joint name="j" axis="0 1 0"/><geom size="0.1"/></body></worldbody>
+    <actuator><motor joint="j" nsample=""/></actuator>
+</mujoco>
+"""
+        native = mujoco.MjModel.from_xml_string(mjcf)
+        builder = newton.ModelBuilder()
+        newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+        builder.add_mjcf(mjcf, ctrl_direct=True)
+        actual = newton.solvers.SolverMuJoCo(builder.finalize()).mj_model
+        np.testing.assert_allclose(actual.actuator_delay, native.actuator_delay)
+        np.testing.assert_array_equal(actual.actuator_history, native.actuator_history)
+
     def test_actuator_delay_must_match_across_worlds(self):
         """Reject worlds with different actuator delays, which MuJoCo-Warp cannot batch."""
         builder = newton.ModelBuilder()

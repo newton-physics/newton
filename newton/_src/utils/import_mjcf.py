@@ -83,7 +83,18 @@ _ACTUATOR_SHORTCUT_DEFAULTS = {
 # All shortcut elements write the same default actuator's mechanical fields.
 # Activation and gain/bias parameters also depend on the shortcut's dynamics.
 _SHARED_ACTUATOR_NUMERIC_ATTRS = frozenset(
-    {"gear", "damping", "armature", "ctrlrange", "forcerange", "cranklength", "lengthrange"}
+    {
+        "gear",
+        "damping",
+        "armature",
+        "ctrlrange",
+        "forcerange",
+        "cranklength",
+        "lengthrange",
+        "delay",
+        "nsample",
+        "interp",
+    }
 )
 _SHARED_ACTUATOR_DEFAULTS = _SHARED_ACTUATOR_NUMERIC_ATTRS | {"ctrllimited", "forcelimited"}
 
