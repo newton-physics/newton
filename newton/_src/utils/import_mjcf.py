@@ -1212,10 +1212,11 @@ def parse_mjcf(
 
     def actuator_attrib(element: ET.Element) -> dict[str, str]:
         # Empty numeric attributes are unset, so they do not replace inherited values.
+        numeric = _SHARED_ACTUATOR_NUMERIC_ATTRS
+        if element.tag == "cylinder":
+            numeric |= {"area", "diameter", "timeconst", "bias"}
         attrib = {
-            key: value
-            for key, value in element.attrib.items()
-            if key not in _SHARED_ACTUATOR_NUMERIC_ATTRS or value.strip(_C_WHITESPACE)
+            key: value for key, value in element.attrib.items() if key not in numeric or value.strip(_C_WHITESPACE)
         }
         # These shortcuts force clamping, both when writing defaults and on the actual actuator.
         if element.tag in {"damper", "adhesion"}:
@@ -1274,7 +1275,7 @@ def parse_mjcf(
                     }
                 else:
                     cylinder = dict(specific)
-                    diameter = float(cylinder.pop("diameter", -1.0))
+                    diameter = _parse_actuator_float(cylinder.pop("diameter", "-1"))
                     if diameter >= 0.0:
                         cylinder["area"] = str(math.pi / 4.0 * diameter * diameter)
                 defaults["cylinder"] = defaults.get("cylinder", {}) | cylinder
@@ -4954,9 +4955,9 @@ def parse_mjcf(
                 biasprm = vec10(*muscle_params, 0.0)
 
             elif actuator_type == "cylinder":
-                timeconst = parse_float(merged_attrib, "timeconst", 1.0)
-                area = parse_float(merged_attrib, "area", 1.0)
-                diameter = parse_float(merged_attrib, "diameter", -1.0)
+                timeconst = _parse_actuator_float(merged_attrib.get("timeconst", "1"))
+                area = _parse_actuator_float(merged_attrib.get("area", "1"))
+                diameter = _parse_actuator_float(merged_attrib.get("diameter", "-1"))
                 if diameter >= 0.0:
                     area = math.pi / 4.0 * diameter * diameter
                 gainprm = vec10(area, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)

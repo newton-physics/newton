@@ -1215,6 +1215,8 @@ class TestImportMjcfBasic(unittest.TestCase):
             ('<cylinder area="3"/>', 'diameter="0.5"'),
             ('<cylinder area="3"/><general gainprm="5"/>', ""),
             ('<general gainprm="5"/><cylinder diameter="0.5"/>', ""),
+            ('<cylinder timeconst="0.3" area="3"/>', 'timeconst="" area=""'),
+            ("", 'area="0x1p1" timeconst="0x1p-1"'),
         )
         for default, attributes in cases:
             with self.subTest(default=default, attributes=attributes):
