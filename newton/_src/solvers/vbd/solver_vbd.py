@@ -1662,7 +1662,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             self.body_body_contact_lambda = wp.zeros(0, dtype=wp.vec3, device=self.device)
             self.body_body_contact_lambda_normal = wp.zeros(0, dtype=float, device=self.device)
             self.body_body_contact_lambda_angular = wp.zeros(0, dtype=wp.vec3, device=self.device)
-            self.body_body_contact_C0 = wp.zeros(0, dtype=wp.vec3, device=self.device)
+            self.body_body_contact_C0 = wp.zeros(0, dtype=wp.vec4, device=self.device)
 
             # Rigid contact warm-start buffers.
             self._prev_contact_lambda = None
@@ -2191,7 +2191,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         self.body_body_contact_lambda = wp.zeros(rigid_contact_max, dtype=wp.vec3, device=self.device)
         self.body_body_contact_lambda_normal = wp.zeros(rigid_contact_max, dtype=float, device=self.device)
         self.body_body_contact_lambda_angular = wp.zeros(rigid_contact_max, dtype=wp.vec3, device=self.device)
-        self.body_body_contact_C0 = wp.zeros(rigid_contact_max, dtype=wp.vec3, device=self.device)
+        self.body_body_contact_C0 = wp.zeros(rigid_contact_max, dtype=wp.vec4, device=self.device)
 
     def _validate_contact_materials(self) -> None:
         """Validate shape materials for particle contacts and compliant rigid contacts."""

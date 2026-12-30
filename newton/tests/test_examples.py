@@ -640,6 +640,8 @@ add_example_batch(
         },
         {
             "devices": test_devices,
+            # The coupled contact row changes the rebound. At two seconds the
+            # shanks can still exceed the rest-speed limit. Check it at four.
             "test_options": {"num-frames": 400, "solver": "vbd"},
             "test_options_cpu": {"world_count": 16},
             "test_options_cuda": {"world_count": 64},

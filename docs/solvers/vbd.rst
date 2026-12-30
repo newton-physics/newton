@@ -997,14 +997,25 @@ joint's rows, drives and mimic couplings stiffen the contact only along the dire
 and rotations they hold. A joint limit adds elastic stiffness along its coordinate when
 the available limit multiplier is nonzero; this is a lagged estimate of support.
 Structural joint damping is not counted.
-For a body with positive joint stiffness, another touching or penetrating contact whose normal
-pushes it the opposite way adds support, with its stiffness in series with the
-stiffness of the body behind it. That is the body's inertial stiffness; if the body has joint
-stiffness too, the stiffness of its own touching or penetrating contacts that push it back is
-added, each in series with the inertial stiffness behind it. The estimate reaches two bodies
-deep. This is a conditioning approximation, not a contact
-law: contacts that push the same way, or that hold the body only through a lever arm, are
-not counted.
+
+A touching contact can also support a body against a load in the opposite
+direction. Its stiffness acts in series with the response of the body behind it.
+The estimate follows at most one further contact beyond that body. It excludes
+contacts that push in the same direction and support due solely to leverage.
+
+For a free body, this estimate requires a joint or a prescribed support in
+the load path. For example, the floor can help a light sphere support a heavier
+sphere above it. A retained load can extend the estimate by one contact, with
+less weight when the indirect support is soft. A floating row of free bodies
+keeps its inertial weights.
+
+When a free body contacts a jointed body, its initial weight remains inertial.
+For a retained load, cap the free body's weight at the geometric mean of
+its inertial contact stiffness and its translational stiffness :math:`m/h^2`.
+This limits the estimated support when a grasped body can rotate away from a
+contact. These weights affect convergence at finite iteration counts. The
+spring and closing damper still use the authored stiffness and damping.
+
 At impact, an unjointed body can receive a higher normal weight when it
 lands on several static or kinematic contacts with nearly parallel normals.
 For contacts that approach together, closing travel must exceed the
@@ -1027,7 +1038,8 @@ the setup metric, so that estimate stands. For a row that retains a multiplier t
 setup also counts an opposing contact that closes when the body travels
 :math:`\lambda_n h^2 w` along the row's push, the distance that force would carry the
 body alone in one step (:math:`w` is the body's inverse effective mass along the normal
-at the contact). Without it the metric would fall while the retained force stays.
+at the contact). For a free body pushing against a jointed neighbor, the
+neighbor's own stop must already be touching to count as support.
 In-step collision refreshes reevaluate it using the state then available. Check convergence
 at the intended iteration budget when a light supported body is driven into a heavier
 load or loses support.
@@ -1072,6 +1084,15 @@ mean of the two shapes' values, so a zero on either shape removes that
 resistance for the pair. Each bound only acts on contacts whose
 :class:`~newton.ShapeFrictionMode` enables it.
 
+When a jointed body grips a free body, the free body contributes no
+structural stiffness to the pair's friction metric. For a fresh solve
+with multiplier retention disabled, VBD instead combines the jointed
+body's directional response at the anchor with the free body's response.
+For example, a finger on a slider can resist slip across the slider
+while moving freely along it. Solves that retain multipliers keep the
+inertial tangent metric for this pair, as do contacts with coupling
+proxies. The Coulomb limit is the same in both cases.
+
 Normal damping resists only compression gained after contact:
 with :math:`\Delta C` the step's increase of penetration along :math:`\mathbf{n}`,
 the closing increment is :math:`\Delta C_+ = \max\!\big(\min(\Delta C,\, C),\ 0\big)`
@@ -1088,12 +1109,34 @@ loading branch is selected by the eliminated auxiliary deformation, which need
 not yet match the geometric penetration; the closing-only material law holds
 at convergence.
 
+For example, consider a fresh contact that starts across a gap with zero
+normal bias and zero multiplier. For a trial penetration :math:`C > 0`, the
+first trial normal update gives
+
+.. math::
+
+   f_n = \frac{\rho_n C}{1 + \rho_n/(k + k_d/h)}, \qquad
+   \lambda_n^+ = \frac{k}{k + k_d/h}\,f_n.
+
+Thus the stored elastic force can be smaller than the force available to
+friction even on the first iteration. With positive stabilization, the
+body solve, multiplier update and force readback use the same spring
+offset as the contact opens. The offset is stored separately from the
+tangential anchor so that roundoff in the anchor cannot switch the damping
+branch.
+
 If no body solve applied a normal contact row during an iteration, the solver
 can defer an increase in its stored normal multiplier. Without contact history,
 this check runs for the first three iterations. With history, it runs in every
 iteration. The trial normal load bounds friction immediately, and the stored
-multiplier can decrease in any iteration. Check fast oblique or spinning landings
-at the intended timestep and iteration count.
+multiplier can decrease in any iteration.
+
+At low iteration counts, impacts between free bodies with contact history
+can gain energy. Fast rotation can also carry a corner of a thin body
+through a surface before collision detection updates the contact points.
+Check landing and rebound at the intended timestep and iteration count.
+If the contact points change rapidly, compare against shorter substeps
+with fresh collision detection.
 
 Fresh contacts start with zero multipliers. With ``rigid_contact_history=True``,
 matched contacts can retain the previous step's multipliers. Reusing the same
