@@ -737,12 +737,12 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                 eval_tetrahedra_forces(model, particle_state, control, particle_f)
 
                 # particle-particle interactions
-                eval_particle_contact_forces(model, particle_state, particle_f)
+                eval_particle_contact_forces(model, particle_state, particle_f, dt)
 
                 # particle shape contact for non-articulated models; articulated models run this after ID
                 # so contacts see the freshly reconstructed public COM twist.
                 if not model.joint_count:
-                    eval_particle_body_contact_forces(model, particle_state, contacts, particle_f, body_f)
+                    eval_particle_body_contact_forces(model, particle_state, contacts, particle_f, body_f, dt)
 
             # muscles
             if False:
@@ -832,6 +832,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                         contacts,
                         particle_f,
                         body_f,
+                        dt,
                         body_q=state_in.body_q,
                         body_qd=state_aug.body_qd_fk,
                     )
@@ -840,6 +841,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                     model,
                     state_in,
                     contacts,
+                    dt,
                     body_f_out=body_f,
                     body_qd=state_aug.body_qd_fk,
                     deterministic=self._gather_contact_wrenches,

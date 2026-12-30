@@ -347,7 +347,7 @@ class SolverSemiImplicit(SolverBase, CouplingInterface):
                 search_radius = model.particle_max_radius * 2.0 + model.particle_cohesion
                 with wp.ScopedDevice(model.device):
                     model.particle_grid.build(state_in.particle_q, radius=search_radius)
-            eval_particle_contact_forces(model, particle_state, particle_f)
+            eval_particle_contact_forces(model, particle_state, particle_f, dt)
 
             # triangle/triangle contacts
             if self.enable_tri_contact:
@@ -355,11 +355,11 @@ class SolverSemiImplicit(SolverBase, CouplingInterface):
 
             # body contacts
             eval_body_contact_forces(
-                model, state_in, contacts, body_f_out=body_f, deterministic=self._gather_contact_wrenches
+                model, state_in, contacts, dt, body_f_out=body_f, deterministic=self._gather_contact_wrenches
             )
 
             # particle shape contact
-            eval_particle_body_contact_forces(model, particle_state, contacts, particle_f, body_f)
+            eval_particle_body_contact_forces(model, particle_state, contacts, particle_f, body_f, dt)
 
             self.integrate_particles(model, state_in, state_out, dt, control=control, particle_f=particle_f)
             self.integrate_bodies(model, state_in, state_out, dt, self.angular_damping, body_f=body_f)
