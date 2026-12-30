@@ -12252,6 +12252,49 @@ class TestActuatorDefaultKpKv(unittest.TestCase):
                 newton.ModelBuilder().add_mjcf(mjcf.format(actuators=f'<position joint="j" kp="{text}"/>'))
 
 
+class TestMjcfPositionTimeconst(unittest.TestCase):
+    """A position actuator ``timeconst`` filters the control like native MuJoCo."""
+
+    def test_position_timeconst_adds_exact_filter(self):
+        mjcf = """
+<mujoco>
+    <default><position timeconst="0.2"/></default>
+    <worldbody>
+        <body><joint name="a" axis="0 1 0"/><geom size="0.1" pos="0.3 0 0"/></body>
+        <body pos="1 0 0"><joint name="b" axis="0 1 0"/><geom size="0.1" pos="0.3 0 0"/></body>
+    </worldbody>
+    <actuator>
+        <position joint="a" kp="5"/>
+        <position joint="b" kp="5" timeconst="0"/>
+    </actuator>
+</mujoco>
+"""
+        builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        builder.add_mjcf(mjcf, ctrl_direct=False)
+        solver = SolverMuJoCo(builder.finalize(), use_mujoco_cpu=True)
+        native = SolverMuJoCo.import_mujoco()[0].MjModel.from_xml_string(mjcf)
+
+        # The unfiltered actuator becomes a joint-target drive, which is compiled first.
+        self.assertEqual(solver.mj_model.na, native.na)
+        self.assertEqual(sorted(solver.mj_model.actuator_dyntype), sorted(native.actuator_dyntype))
+        np.testing.assert_allclose(
+            solver.mj_model.actuator_dynprm[solver.mj_model.actuator_dyntype != 0, 0],
+            native.actuator_dynprm[native.actuator_dyntype != 0, 0],
+        )
+
+    def test_negative_position_timeconst_raises(self):
+        mjcf = """
+<mujoco>
+    <worldbody><body><joint name="a"/><geom size="0.1"/></body></worldbody>
+    <actuator><position joint="a" timeconst="-1"/></actuator>
+</mujoco>
+"""
+        builder = newton.ModelBuilder()
+        with self.assertRaisesRegex(ValueError, "timeconst must be nonnegative"):
+            builder.add_mjcf(mjcf)
+
+
 class TestMjcfIncludeOptionMerge(unittest.TestCase):
     """Tests for <option> attribute merging across multiple elements after include expansion."""
 
