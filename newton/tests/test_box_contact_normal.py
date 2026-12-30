@@ -1083,6 +1083,65 @@ add_function_test(
 )
 
 
+@requires("scipy")
+def test_tilted_convex_edge_endpoints(test, device):
+    """Both penetrating endpoints must be sampled in either shape order."""
+    slab_vertices = list(product((-0.02, 0.02), (-0.02, 0.02), (-0.01, 0.0)))
+    slab = newton.Mesh(np.array(slab_vertices), [0, 1, 2], compute_inertia=False).compute_convex_hull()
+    vertices = list(product((-0.005, 0.005), (-0.005, 0.005), (0.006, 0.010)))
+    edge = [(-0.001, 0.0, 0.0), (0.001, 0.0, 65.0e-6)]
+    # Slab first, the original queries already find both ends of this gentler edge.
+    # Extra queries pick up a third vertex 25 micrometers above the slab and lose the edge.
+    beveled = [(0.004, 0.0003, 125.0e-6), (-0.001, 0.0, 0.0), (0.001, 0.0, 30.0e-6)]
+    builder = newton.ModelBuilder()
+    cfg = builder.ShapeConfig(gap=0.0, margin=0.0)
+    cases = []
+    for feature, rotated, orders in (
+        (edge, False, (False, True)),
+        (edge, True, (False, True)),
+        (beveled, False, (False,)),
+    ):
+        # Change the local frame while keeping the world-space edge fixed.
+        rotation = wp.quat(0.0, 0.0, 1.0, 0.0) if rotated else wp.quat_identity()
+        local = np.array(vertices + feature) * ([-1, -1, 1] if rotated else [1, 1, 1])
+        tip = newton.Mesh(local, [0, 1, 2], compute_inertia=False).compute_convex_hull()
+        for swap in orders:
+            builder.begin_world()
+            base = builder.add_body(is_kinematic=True)
+            body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, -100.0e-6), rotation))
+            for is_tip in (swap, not swap):
+                if is_tip:
+                    shape = builder.add_shape_convex_hull(body, mesh=tip, cfg=cfg)
+                else:
+                    builder.add_shape_convex_hull(base, mesh=slab, cfg=cfg)
+            cases.append((rotated, swap, shape, local[-2:]))
+            builder.end_world()
+
+    model = builder.finalize(device)
+    pipeline = newton.CollisionPipeline(model, broad_phase="explicit", reduce_contacts=False)
+    contacts = pipeline.contacts()
+    pipeline.collide(model.state(), contacts)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    shape0 = contacts.rigid_contact_shape0.numpy()[:count]
+    shape1 = contacts.rigid_contact_shape1.numpy()[:count]
+    point0 = contacts.rigid_contact_point0.numpy()[:count]
+    point1 = contacts.rigid_contact_point1.numpy()[:count]
+    for rotated, swap, shape, endpoints in cases:
+        with test.subTest(rotated=rotated, swap=swap, rise=endpoints[1, 2]):
+            points = np.concatenate((point0[shape0 == shape], point1[shape1 == shape]))
+            test.assertGreaterEqual(len(points), 2)
+            for endpoint in endpoints:
+                test.assertLess(np.min(np.linalg.norm(points - endpoint, axis=1)), 1.0e-6)
+
+
+add_function_test(
+    TestBoxContactNormal,
+    "test_tilted_convex_edge_endpoints",
+    test_tilted_convex_edge_endpoints,
+    devices=get_test_devices(),
+)
+
+
 def test_crossed_plank_sliver_contact(test, device, *, split=False):
     """Collapse the sliver left by crossed planks to a line contact.
 
