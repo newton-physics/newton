@@ -9738,7 +9738,7 @@ def test_collision_pipeline_soft_contact_failure_flag(test, device):
             pipeline.collide(state, contacts)
             return pipeline, int(contacts.soft_contact_count.numpy()[0])
 
-        for deterministic in (False, True):
+        for deterministic in (wp.DeterministicMode.NOT_GUARANTEED, wp.DeterministicMode.RUN_TO_RUN):
             with test.subTest(shape=shape, full_surface=full_surface, deterministic=deterministic):
                 kwargs = {
                     "enable_rigid_soft_full_surface_contact": full_surface,

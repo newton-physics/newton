@@ -39,12 +39,16 @@ def _create_heightfield_midphase(*, reject_cells):
         heightfield_elevations: wp.array[wp.float32],
         shape_pairs_mesh: wp.array[wp.vec2i],
         shape_pairs_mesh_count: wp.array[int],
+        shape_world: wp.array[int],
+        world_count: int,
+        triangle_pair_overflow_flag: wp.uint32,
         total_num_threads: int,
         deferred_pairs: wp.array[int],
         deferred_pairs_count: wp.array[int],
         triangle_pairs: wp.array[wp.vec3i],
         triangle_pairs_count: wp.array[int],
         triangle_pair_indices: wp.array[int],
+        failure_flags: wp.array[wp.uint32],
     ):
         tid, lane = wp.tid()
         if lane != 0:
