@@ -66,8 +66,8 @@ from .admm_utils import (
     contact_rr_accumulate_forces_kernel,
     contact_rr_clear_contact_snapshot_kernel,
     contact_rr_compute_Jv_kernel,
-    contact_rr_compute_u_min_kernel,
     contact_rr_fill_from_rigid_contacts_kernel,
+    contact_rr_prepare_kernel,
     contact_rr_reset_kernel,
     contact_rr_snapshot_by_contact_kernel,
     contact_u_update_kernel,
@@ -278,6 +278,7 @@ class _AdmmRigidRigidContactGroup:
     lambda_: wp.array
     Jv: wp.array
     u_min: wp.array
+    min_gain: wp.array | None
     capacity: int | None = None
     active_count: wp.array | None = None
     active_count_max: wp.array | None = None
@@ -552,7 +553,13 @@ class SolverCoupledADMM(SolverCoupled):
 
         Args:
             iterations: Positive number of ADMM iterations per solver step.
-            rho: Positive ADMM penalty parameter.
+            rho: Positive ADMM penalty parameter. With zero gamma, rigid-rigid contact
+                weights are capped using the time step, contact point inverse mass and
+                number of contacts per body to limit the combined penalty for free bodies.
+                For capped contacts without a warm start, the first trial's normal
+                velocity response estimates an initial contact force for subsequent passes.
+                When either entry substeps, the normal solve also checks the contact
+                points' relative displacement over the full step.
             gamma: Nonnegative proximal mass scaling parameter.
             baumgarte: Nonnegative position error correction fraction.
             joint_stiffness: Quadratic stiffness for translational ADMM
@@ -643,6 +650,7 @@ class SolverCoupledADMM(SolverCoupled):
         self._admm_rr_angular_friction_groups: list[_AdmmRigidRigidAngularFrictionGroup] = []
         self._admm_rp_groups: list[_AdmmRigidParticleAttachmentGroup] = []
         self._admm_dynamic_rr_contact_groups: list[_AdmmRigidRigidContactGroup] = []
+        self._admm_rr_contact_counts = None
         self._admm_dynamic_rp_contact_groups: list[_AdmmRigidParticleContactGroup] = []
         self._admm_dynamic_pp_contact_groups: list[_AdmmParticleParticleContactGroup] = []
         self._admm_rigid_particle_contact_specs: list[_AdmmRigidParticleContactSpec] = []
@@ -1087,6 +1095,8 @@ class SolverCoupledADMM(SolverCoupled):
             rigid_contact_max = self._admm_rigid_contact_capacity() if self._admm_rigid_rigid_contact_specs else None
             if self._admm_rigid_rigid_contact_specs:
                 self._admm_dynamic_rr_contact_groups = self._build_collision_rigid_rigid_contact_groups()
+                if coupling.gamma == 0.0:
+                    self._admm_rr_contact_counts = wp.zeros(self.model.body_count, dtype=int, device=self.model.device)
             from ...sim import CollisionPipeline  # noqa: PLC0415
 
             collision_kwargs = {}
@@ -3014,6 +3024,8 @@ class SolverCoupledADMM(SolverCoupled):
         if self._admm_dynamic_rr_contact_groups or self._admm_dynamic_rp_contact_groups:
             self._admm_collision_pipeline.collide(state_in, self._admm_internal_contacts)
 
+        if self._admm_rr_contact_counts is not None:
+            self._admm_rr_contact_counts.zero_()
         for group in self._admm_dynamic_rr_contact_groups:
             if group.count == 0:
                 continue
@@ -3125,6 +3137,7 @@ class SolverCoupledADMM(SolverCoupled):
                     group.W,
                     group.friction,
                     group.lambda_,
+                    self._admm_rr_contact_counts,
                 ],
                 device=self.model.device,
             )
@@ -3399,6 +3412,7 @@ class SolverCoupledADMM(SolverCoupled):
                     lambda_=wp.zeros(capacity, dtype=wp.vec3, device=device),
                     Jv=wp.zeros(capacity, dtype=wp.vec3, device=device),
                     u_min=wp.zeros(capacity, dtype=float, device=device),
+                    min_gain=wp.empty(capacity, dtype=float, device=device) if self._coupling.gamma == 0.0 else None,
                     capacity=capacity,
                     active_count=wp.zeros(1, dtype=int, device=device),
                     active_count_max=wp.zeros(1, dtype=int, device=device),
@@ -3662,7 +3676,7 @@ class SolverCoupledADMM(SolverCoupled):
             entry_a = self._entries[group.body_entry_name_a]
             entry_b = self._entries[group.body_entry_name_b]
             wp.launch(
-                contact_rr_compute_u_min_kernel,
+                contact_rr_prepare_kernel,
                 dim=group.count,
                 inputs=[
                     group.active_count,
@@ -3677,8 +3691,18 @@ class SolverCoupledADMM(SolverCoupled):
                     entry_b.state_0.body_q,
                     float(coupling.baumgarte),
                     float(dt),
+                    float(coupling.rho),
+                    entry_a.body_local_to_global,
+                    entry_b.body_local_to_global,
+                    entry_a.view.body_com,
+                    entry_a.view.body_inv_mass,
+                    entry_a.view.body_inv_inertia,
+                    entry_b.view.body_com,
+                    entry_b.view.body_inv_mass,
+                    entry_b.view.body_inv_inertia,
+                    self._admm_rr_contact_counts,
                 ],
-                outputs=[group.u_min],
+                outputs=[group.min_gain, group.W, group.lambda_, group.u_min],
                 device=self.model.device,
             )
         for group in self._admm_dynamic_rp_contact_groups:
@@ -4150,8 +4174,16 @@ class SolverCoupledADMM(SolverCoupled):
                         entry_b.state_0.body_q,
                         entry_b.view.body_com,
                         buf_b.body_qd_k,
+                        None,
+                        None,
+                        dt,
+                        None,
+                        group.normal,
+                        group.u_min,
+                        group.W,
+                        float(coupling.rho),
                     ],
-                    outputs=[group.Jv],
+                    outputs=[group.lambda_, group.Jv],
                     device=self.model.device,
                 )
             if initialize_contact_u:
@@ -4282,7 +4314,6 @@ class SolverCoupledADMM(SolverCoupled):
                 )
 
     def _update_admm_dual(self, iteration_k: int, dt: float) -> None:
-        del iteration_k, dt
         coupling = self._coupling
         for group in self._admm_rr_groups:
             if group.count == 0:
@@ -4405,6 +4436,7 @@ class SolverCoupledADMM(SolverCoupled):
                 continue
             entry_a = self._entries[group.body_entry_name_a]
             entry_b = self._entries[group.body_entry_name_b]
+            check_travel = coupling.gamma == 0.0 and (entry_a.substeps > 1 or entry_b.substeps > 1)
             wp.launch(
                 contact_rr_compute_Jv_kernel,
                 dim=group.count,
@@ -4416,14 +4448,22 @@ class SolverCoupledADMM(SolverCoupled):
                     group.body_ids_b,
                     group.point_b,
                     group.offset_b,
-                    entry_a.state_0.body_q,
+                    self._admm_buffers[group.body_entry_name_a].body_q_n,
                     entry_a.view.body_com,
                     entry_a.state_1.body_qd,
-                    entry_b.state_0.body_q,
+                    self._admm_buffers[group.body_entry_name_b].body_q_n,
                     entry_b.view.body_com,
                     entry_b.state_1.body_qd,
+                    entry_a.state_1.body_q if check_travel else None,
+                    entry_b.state_1.body_q if check_travel else None,
+                    dt,
+                    group.min_gain if iteration_k == 0 else None,
+                    group.normal,
+                    group.u_min,
+                    group.W,
+                    float(coupling.rho),
                 ],
-                outputs=[group.Jv],
+                outputs=[group.lambda_, group.Jv],
                 device=self.model.device,
             )
             self._update_admm_contact_dual(group)
