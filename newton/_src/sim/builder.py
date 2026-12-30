@@ -13867,7 +13867,8 @@ class ModelBuilder:
             jitter: Maximum random offset to apply to each particle position.
             radius_mean: Mean radius for particles. If None, uses the builder's default.
             radius_std: Standard deviation for particle radii. If > 0, radii are sampled from a normal distribution.
-            flags: Flags to assign to each particle. If None, uses the builder's default.
+            flags: Flags to assign to every particle, or a list with one value per particle.
+                If None, uses the builder's default.
             custom_attributes: Dictionary of custom attribute names to values for the particles.
             label: Optional name appended to :attr:`point_set_label` for this grid; if None,
                 a generated ``point_set_N`` label is used. See :ref:`deformable-objects`.
@@ -13904,7 +13905,7 @@ class ModelBuilder:
 
         masses = [mass] * points.shape[0]
         if flags is not None:
-            flags = [flags] * points.shape[0]
+            flags = [flags] * points.shape[0] if np.ndim(flags) == 0 else list(flags)
 
         # Broadcast scalar custom attribute values to all particles
         num_particles = points.shape[0]
