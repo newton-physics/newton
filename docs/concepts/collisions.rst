@@ -1135,6 +1135,41 @@ to itself. Before collision setup these are ``None``; zero is a valid empty
 capacity. Contact-indexed :ref:`solver_observables` are sized from the
 :class:`~newton.Contacts` passed to ``solver.observables()`` instead.
 
+Measuring peak buffer use
+"""""""""""""""""""""""""
+
+Run a representative batch with ``verify_buffers=True`` (the default), then call
+:meth:`~newton.CollisionPipeline.buffer_watermarks` outside CUDA graph capture.
+The pipeline records peaks on the device during each collision pass, including graph
+replays. Reading the dictionary synchronizes with the host. Each value is the largest
+count seen since construction. Reading it leaves the peaks intact.
+
+.. code-block:: python
+
+    pipeline = newton.CollisionPipeline(model, publish_capacity=False)
+    contacts = pipeline.contacts()
+    for state in states:
+        pipeline.collide(state, contacts)
+    peaks = pipeline.buffer_watermarks()
+    print(peaks["rigid_contacts_high_water"], peaks["soft_contacts_high_water"])
+
+The keys below all end in ``_high_water``.
+
+- ``broad_phase_pairs`` and ``triangle_pairs`` count candidate pairs.
+- ``contact_reduction`` and ``contact_reduction_hashtable`` count mesh candidates and active hash slots.
+- ``rigid_contacts`` and ``soft_contacts`` count contacts in the output buffers.
+- ``hydroelastic_broad_phase_blocks``, ``hydroelastic_iso_subblocks_0`` through
+  ``hydroelastic_iso_subblocks_2``, and ``hydroelastic_iso_voxels`` count work at each subdivision stage.
+- ``hydroelastic_face_contacts`` and ``hydroelastic_contact_reduction_hashtable`` count face contacts
+  and active hash slots.
+
+An overflow can truncate the measured peak or hide demand at later stages. Increase
+the affected capacity and repeat the run before scaling peaks to a larger batch.
+For body-pair reduction, also check ``input_overflow_frames`` in
+:meth:`~newton.CollisionPipeline.body_pair_reduction_stats`. Leave headroom for
+variation between worlds. Once the buffers are sized, ``verify_buffers=False``
+disables tracking. Unused buffers and disabled tracking give zero counts.
+
 .. _Mesh Collisions:
 
 Mesh Collision Handling

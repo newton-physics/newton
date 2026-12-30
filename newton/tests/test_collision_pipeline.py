@@ -4849,6 +4849,193 @@ def test_convex_convex_with_sdf_routes_to_sdf_contact(test, device):
     test.assertGreater(contact_count, 0)
 
 
+def _resting_mesh_worlds(device, world_count: int) -> newton.Model:
+    """Build worlds with a mesh plate and a box resting on a mesh ground, so every mesh buffer is used."""
+    ground = _flat_mesh(8)
+    plate = newton.Mesh.create_box(0.4, 0.4, 0.02, duplicate_vertices=False, compute_inertia=False)
+    builder = newton.ModelBuilder()
+    for _ in range(world_count):
+        builder.begin_world()
+        builder.add_shape_mesh(body=-1, mesh=ground)
+        body = builder.add_body(xform=wp.transform(wp.vec3(-0.5, 0.0, 0.019), wp.quat_identity()))
+        builder.add_shape_mesh(body=body, mesh=plate)
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.5, 0.0, 0.099), wp.quat_identity()))
+        builder.add_shape_box(body=body, hx=0.1, hy=0.1, hz=0.1)
+        builder.end_world()
+    return builder.finalize(device=device)
+
+
+def test_buffer_watermarks_sizes_a_larger_batch(test, device):
+    """Size a large batch from the peaks of a small one, and keep every contact."""
+    small = _resting_mesh_worlds(device, 2)
+    pipeline = newton.CollisionPipeline(small, publish_capacity=False)
+    contacts = pipeline.contacts()
+    pipeline.collide(small.state(), contacts)
+    small_count = int(contacts.rigid_contact_count.numpy()[0])
+    usage = pipeline.buffer_watermarks()
+    test.assertEqual(usage["rigid_contacts_high_water"], small_count)
+    test.assertGreater(usage["triangle_pairs_high_water"], 0)
+    test.assertGreater(usage["contact_reduction_high_water"], 0)
+    test.assertGreater(usage["contact_reduction_hashtable_high_water"], 0)
+
+    # Scale by the world ratio with a margin of two.
+    worlds = 8
+    scale = 2 * worlds // 2
+    large = _resting_mesh_worlds(device, worlds)
+    # max_triangle_pairs also sizes the reduction hashtable, by the default factor of 0.25.
+    candidates = max(
+        usage["triangle_pairs_high_water"],
+        usage["contact_reduction_high_water"],
+        usage["contact_reduction_hashtable_high_water"] * 4,
+    )
+    sized = newton.CollisionPipeline(
+        large,
+        rigid_contact_max=scale * usage["rigid_contacts_high_water"],
+        max_triangle_pairs=scale * candidates,
+        publish_capacity=False,
+    )
+    automatic = newton.CollisionPipeline(large, publish_capacity=False)
+    test.assertLess(sized.rigid_contact_max, automatic.rigid_contact_max)
+    counts = []
+    for p in (sized, automatic):
+        contacts = p.contacts()
+        p.collide(large.state(), contacts)
+        counts.append(int(contacts.rigid_contact_count.numpy()[0]))
+    test.assertEqual(counts, [worlds // 2 * small_count] * 2)
+
+
+def test_buffer_watermarks_primitive_scene(test, device):
+    """Preserve rigid and broad-phase peaks after a quieter pass."""
+    builder = newton.ModelBuilder()
+    builder.add_ground_plane()
+    for i in range(3):
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.1 + 0.2 * i), wp.quat_identity()))
+        builder.add_shape_box(body=body, hx=0.1, hy=0.1, hz=0.1)
+    model = builder.finalize(device=device)
+    pipeline = newton.CollisionPipeline(model, publish_capacity=False)
+    contacts = pipeline.contacts()
+    state = model.state()
+    pipeline.collide(state, contacts)
+    usage = pipeline.buffer_watermarks()
+    test.assertEqual(usage["rigid_contacts_high_water"], int(contacts.rigid_contact_count.numpy()[0]))
+    test.assertGreater(usage["rigid_contacts_high_water"], 0)
+
+    # A quieter pass with the boxes apart and in the air keeps the earlier peaks.
+    body_q = state.body_q.numpy()
+    body_q[:, 0] = 5.0 * np.arange(len(body_q))
+    body_q[:, 2] += 5.0
+    state.body_q.assign(body_q)
+    pipeline.collide(state, contacts)
+    test.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 0)
+    test.assertLess(int(pipeline.broad_phase_pair_count.numpy()[0]), usage["broad_phase_pairs_high_water"])
+    test.assertEqual(pipeline.buffer_watermarks(), usage)
+
+
+def test_buffer_watermarks_reports_hydroelastic_stages(test, device):
+    """Report the hydroelastic stages of two resting cubes and the reduction table."""
+    builder = newton.ModelBuilder()
+    builder.default_shape_cfg = newton.ModelBuilder.ShapeConfig(
+        sdf_max_resolution=32, is_hydroelastic=True, sdf_narrow_band_range=(-0.1, 0.1), gap=0.1
+    )
+    builder.add_ground_plane()
+    for i in range(2):
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.5 + i), wp.quat_identity()))
+        builder.add_shape_box(body=body, hx=0.5, hy=0.5, hz=0.5)
+    model = builder.finalize(device=device)
+    pipeline = newton.CollisionPipeline(
+        model, broad_phase="explicit", sdf_hydroelastic_config=newton.geometry.HydroelasticSDF.Config()
+    )
+    pipeline.collide(model.state(), pipeline.contacts())
+    usage = pipeline.buffer_watermarks()
+    stages = [name for name in usage if name.startswith("hydroelastic_")]
+    test.assertEqual(len(stages), 7)
+    for name in stages:
+        test.assertGreater(usage[name], 0, name)
+
+
+def _watermark_particle_model(device):
+    builder = newton.ModelBuilder()
+    builder.add_ground_plane()
+    builder.add_particle(pos=(0.0, 0.0, 0.025), vel=(0.0, 0.0, 0.0), mass=1.0, radius=0.05)
+    return builder.finalize(device=device)
+
+
+def test_buffer_watermarks_soft_contacts(test, device):
+    """Switch contact buffers and retain the peak when the particle leaves the plane."""
+    model = _watermark_particle_model(device)
+    pipeline = newton.CollisionPipeline(model)
+    state = model.state()
+    far = model.state()
+    far.particle_q.fill_(wp.vec3(0.0, 0.0, 2.0))
+    test.assertFalse(any(pipeline.buffer_watermarks().values()))
+    pipeline.collide(far, pipeline.contacts())
+    contacts = pipeline.contacts()
+    pipeline.collide(state, contacts)
+    marks = pipeline.buffer_watermarks()
+    test.assertTrue(all(type(value) is int for value in marks.values()))
+    test.assertEqual(marks["soft_contacts_high_water"], 1)
+    test.assertEqual(marks["rigid_contacts_high_water"], 0)
+    pipeline.collide(far, contacts)
+    test.assertEqual(int(contacts.soft_contact_count.numpy()[0]), 0)
+    test.assertEqual(pipeline.buffer_watermarks(), marks)
+
+    disabled = newton.CollisionPipeline(model, verify_buffers=False)
+    contacts = disabled.contacts()
+    disabled.collide(state, contacts)
+    test.assertEqual(int(contacts.soft_contact_count.numpy()[0]), 1)
+    test.assertFalse(any(disabled.buffer_watermarks().values()))
+    test.assertIsNone(disabled._watermark_command)
+
+
+def test_buffer_watermarks_graph_replay(test, device):
+    """Only the replay sees the particle hit the plane."""
+    model = _watermark_particle_model(device)
+    pipeline = newton.CollisionPipeline(model)
+    state, contacts = model.state(), pipeline.contacts()
+    state.particle_q.fill_(wp.vec3(0.0, 0.0, 2.0))
+    pipeline.collide(state, contacts)
+    with wp.ScopedCapture(device=device) as capture:
+        pipeline.collide(state, contacts)
+        with test.assertRaisesRegex(RuntimeError, "outside CUDA graph capture"):
+            pipeline.buffer_watermarks()
+    test.assertEqual(pipeline.buffer_watermarks()["soft_contacts_high_water"], 0)
+    state.particle_q.fill_(wp.vec3(0.0, 0.0, 0.025))
+    wp.capture_launch(capture.graph)
+    test.assertEqual(pipeline.buffer_watermarks()["soft_contacts_high_water"], 1)
+
+
+add_function_test(
+    TestContactCountEstimator,
+    "test_buffer_watermarks_sizes_a_larger_batch",
+    test_buffer_watermarks_sizes_a_larger_batch,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestContactCountEstimator,
+    "test_buffer_watermarks_primitive_scene",
+    test_buffer_watermarks_primitive_scene,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestContactCountEstimator,
+    "test_buffer_watermarks_soft_contacts",
+    test_buffer_watermarks_soft_contacts,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestContactCountEstimator,
+    "test_buffer_watermarks_reports_hydroelastic_stages",
+    test_buffer_watermarks_reports_hydroelastic_stages,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestContactCountEstimator,
+    "test_buffer_watermarks_graph_replay",
+    test_buffer_watermarks_graph_replay,
+    devices=get_cuda_test_devices(),
+)
+
+
 def test_mesh_face_contacts_fit_automatic_capacity(test, device):
     """Hold every contact of mesh pairs that keep many reduced contacts in the automatic capacity.
 

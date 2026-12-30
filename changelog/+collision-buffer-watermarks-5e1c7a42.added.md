@@ -1,0 +1,1 @@
+Add `CollisionPipeline.buffer_watermarks()` to report peak rigid and soft contact counts, candidate pairs, mesh reduction and hydroelastic buffer use across collision passes when `verify_buffers` is enabled.
