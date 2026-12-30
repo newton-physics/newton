@@ -13474,7 +13474,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if np.any(row_counts != row_counts[0]):
                 raise ValueError("SolverMuJoCo requires matching actuator layouts across worlds.")
             rows = rows[np.argsort(actuator_world[rows], kind="stable")].reshape(world_count, row_counts[0])
-            for name in ("actuator_damping", "actuator_dampingpoly", "actuator_armature", "actuator_ctrlspec"):
+            for name in (
+                "actuator_damping",
+                "actuator_dampingpoly",
+                "actuator_armature",
+                "actuator_ctrlspec",
+                "actuator_group",
+            ):
                 attribute = getattr(mujoco_attrs, name, None)
                 if attribute is not None:
                     values = attribute.numpy()[rows]
