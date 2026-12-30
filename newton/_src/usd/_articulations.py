@@ -16,6 +16,7 @@ import warp as wp
 
 from . import utils as usd
 from ._joint_plan import _ArticulationJointPlan
+from ._joints import has_initial_joint_position, unwind_world_joint_coordinate
 from .schema_resolver import PrimType
 
 if TYPE_CHECKING:
@@ -334,6 +335,8 @@ def _parse_articulations(
                     # transform). JointDesc.body0 returns "" for non-rigid
                     # targets, so we attempt to look up the prim directly.
                     root_joint_desc = joint_descriptions[joint_names[i]]
+                    # World-side local pose, set when the parent frame gets anchored at the child body
+                    reanchored_world_side = None
                     b0 = str(root_joint_desc.body0)
                     b1 = str(root_joint_desc.body1)
                     # Determine the world-facing side from this articulation's body set.
@@ -383,6 +386,7 @@ def _parse_articulations(
                         if child_prim is not None and child_prim.IsValid():
                             child_world_xform = usd.get_transform(child_prim, local=False, xform_cache=xform_cache)
                             world_body_xform = child_world_xform * child_tf * wp.transform_inverse(parent_tf)
+                            reanchored_world_side = parent_tf
                         else:
                             world_body_xform = wp.transform_identity()
                     root_frame_xform = (
@@ -399,6 +403,14 @@ def _parse_articulations(
                             joint_descriptions[joint_names[i]],
                             incoming_xform=root_incoming_xform,
                         )
+                        if joint is not None and reanchored_world_side is not None:
+                            # The anchor holds the coordinate the child is authored at: take it back out
+                            unwind_world_joint_coordinate(
+                                builder,
+                                joint,
+                                incoming_world_xform * root_frame_xform * reanchored_world_side,
+                                has_initial_position=has_initial_joint_position(R, stage.GetPrimAtPath(joint_names[i])),
+                            )
                 else:
                     group = merged_joint_groups.get(joint_names[i])
                     if group is not None and len(group) > 1:

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import warnings
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
@@ -17,7 +18,7 @@ from ..core._warnings import _external_warning_stacklevel
 from ..core.types import MAXVAL
 from ..exceptions import NewtonWarning
 from ..sim.builder import ModelBuilder
-from ..sim.enums import JointTargetMode
+from ..sim.enums import JointTargetMode, JointType
 from ..sim.model import Model
 from . import utils as usd
 from ._resolution_policy import (
@@ -88,6 +89,123 @@ def _resolve_scalar_spring(
         rest_q = float(springref or 0.0) - float(ref or 0.0)
     ref = float(ref or 0.0)
     return stiffness, rest_q, ref
+
+
+def has_initial_joint_position(R: SchemaResolverManager, joint_prim: Usd.Prim) -> bool:
+    """Whether a revolute or prismatic joint prim authors an initial position.
+
+    Only the key that matches the joint kind counts, as in :func:`parse_joint`. Unauthored
+    keys resolve to schema defaults, so this checks which resolver supplied the value.
+    """
+    from pxr import UsdPhysics
+
+    if joint_prim.IsA(UsdPhysics.RevoluteJoint):
+        key = "angular_position"
+    elif joint_prim.IsA(UsdPhysics.PrismaticJoint):
+        key = "linear_position"
+    else:
+        return False
+    with warnings.catch_warnings():
+        # parse_joint already warned about any non-schema attribute read here.
+        warnings.simplefilter("ignore", NewtonWarning)
+        return R.get_value_with_resolver(joint_prim, PrimType.JOINT, key, default=None, verbose=False)[1] is not None
+
+
+def _equivalent_angle_within_limits(angle: float, lower: float, upper: float, tolerance: float = 1.0e-5) -> float:
+    """Return ``angle`` shifted by a multiple of 2*pi into ``[lower, upper]``, or ``angle`` if none fits.
+
+    Of the equivalent angles inside the limits, the one closest to ``angle`` is returned. An
+    equivalent angle within ``tolerance`` of a limit, as left by float32 rounding of a pose
+    authored at that limit, counts as inside and is clamped to the limit.
+    """
+    two_pi = 2.0 * math.pi
+    if lower <= angle <= upper:
+        return angle
+    candidates = []
+    if math.isfinite(lower):
+        candidates.append(angle + two_pi * math.ceil((lower - tolerance - angle) / two_pi))
+    if math.isfinite(upper):
+        candidates.append(angle + two_pi * math.floor((upper + tolerance - angle) / two_pi))
+    inside = [c for c in candidates if lower - tolerance <= c <= upper + tolerance]
+    if not inside:
+        return angle
+    return min(max(min(inside, key=lambda c: abs(c - angle)), lower), upper)
+
+
+def unwind_world_joint_coordinate(
+    builder: ModelBuilder,
+    joint: int,
+    authored_anchor: wp.transform,
+    has_initial_position: bool,
+    tolerance: float = 1.0e-5,
+) -> None:
+    """Take a world joint's coordinate back out of a parent frame anchored at the child's authored pose.
+
+    For a joint to the world, the importer anchors the parent frame at the child body's
+    authored pose, because authoring tools often write the world-side local pose
+    relative to an ancestor Xform. That anchor already contains the joint coordinate
+    the body is authored at, so the coordinate would otherwise become the joint's zero,
+    or be applied a second time when an initial position is also authored.
+
+    For a revolute or prismatic joint whose authored world-side frame ``authored_anchor``
+    differs from the anchor only by a motion along the joint axis, which is the case when
+    the world-side local pose is authored in world coordinates, that motion is the
+    coordinate the body is authored at. It is removed from the parent frame, so the
+    authored frame stays the joint's zero. An authored initial position, which
+    ``builder.joint_q`` already holds, is kept as it is, even where it differs from the
+    body pose. Otherwise the coordinate is stored as the joint's initial position, so the
+    body keeps its authored pose. Other joints, and anchors that differ from the authored
+    frame in any other way, are left as they are.
+
+    Args:
+        builder: The builder holding the joint.
+        joint: Index of the joint whose parent frame was anchored at its child.
+        authored_anchor: World-side joint frame as authored, in the same frame as
+            ``builder.joint_X_p[joint]``.
+        has_initial_position: Whether the joint has an authored initial position,
+            which ``builder.joint_q`` already holds.
+        tolerance: Tolerance, in radians and meters, for treating the difference
+            between the two frames as a motion along the joint axis.
+    """
+    kind = builder.joint_type[joint]
+    if kind not in (JointType.REVOLUTE, JointType.PRISMATIC):
+        return
+    anchor = wp.transform(*builder.joint_X_p[joint])
+    q_index = builder.joint_q_start[joint]
+    axis = wp.normalize(wp.vec3(*builder.joint_axis[builder.joint_qd_start[joint]]))
+
+    # Joint coordinate that takes the authored frame to the anchor, if it is a motion along the axis
+    delta = wp.transform_inverse(wp.transform(*authored_anchor)) * anchor
+    offset = np.array(wp.transform_get_translation(delta), dtype=float)
+    rotation_axis, rotation_angle = wp.quat_to_axis_angle(wp.transform_get_rotation(delta))
+    rotation = np.array(rotation_axis, dtype=float) * float(rotation_angle)
+    axis_np = np.array(axis, dtype=float)
+    if kind == JointType.REVOLUTE:
+        off_axis = rotation - np.dot(rotation, axis_np) * axis_np
+        if np.linalg.norm(offset) > tolerance or np.linalg.norm(off_axis) > tolerance:
+            return
+        coordinate = float(np.dot(rotation, axis_np))
+        # quat_to_axis_angle can return angles above pi: start from the equivalent angle in (-pi, pi]
+        coordinate = math.atan2(math.sin(coordinate), math.cos(coordinate))
+        dof = builder.joint_qd_start[joint]
+        coordinate = _equivalent_angle_within_limits(
+            coordinate, builder.joint_limit_lower[dof], builder.joint_limit_upper[dof]
+        )
+    else:
+        off_axis = offset - np.dot(offset, axis_np) * axis_np
+        if np.linalg.norm(rotation) > tolerance or np.linalg.norm(off_axis) > tolerance:
+            return
+        coordinate = float(np.dot(offset, axis_np))
+    if not has_initial_position:
+        builder.joint_q[q_index] = coordinate
+
+    if coordinate == 0.0:
+        return
+    if kind == JointType.REVOLUTE:
+        motion = wp.transform(wp.vec3(0.0), wp.quat_from_axis_angle(axis, coordinate))
+    else:
+        motion = wp.transform(axis * coordinate, wp.quat_identity())
+    builder.joint_X_p[joint] = anchor * wp.transform_inverse(motion)
 
 
 def resolve_joint_parent_child(

@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import itertools
 import math
 import os
 import unittest
@@ -13,6 +14,7 @@ import newton
 import newton.examples
 from newton import JointType
 from newton._src.solvers.mujoco.equality import _add_equality_constraint
+from newton._src.usd._joints import unwind_world_joint_coordinate
 from newton._src.usd.utils import get_transform
 from newton._src.utils.import_usd import _is_uniform_scale
 from newton.tests._usd_import_test_utils import _expect_jointless_articulation_warning
@@ -373,6 +375,224 @@ def Xform "Root" (
         joint_z = float(state_0.joint_q.numpy()[0])
         self.assertLess(joint_z, -0.1)
         self.assertAlmostEqual(float(state_0.body_q.numpy()[0][2]), joint_z, places=4)
+
+    @staticmethod
+    def _world_joint_door_stage(joint_kind, coordinate, local_pos0, author_position, limits_deg=None):
+        """A body on a world revolute or prismatic joint, authored at ``coordinate`` from the joint's zero (issue #6187)."""
+        from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        # The joint frame at q = 0: the joint's X axis along world +z.
+        zero_rot = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), -0.5 * math.pi)
+        zero_pos = wp.vec3(1.0, 0.0, 0.0)
+        axis_world = wp.quat_rotate(zero_rot, wp.vec3(1.0, 0.0, 0.0))
+        if joint_kind == "revolute":
+            body_rot = zero_rot * wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), coordinate)
+            body_pos = zero_pos
+        else:
+            body_rot = zero_rot
+            body_pos = zero_pos + axis_world * coordinate
+        door = UsdGeom.Xform.Define(stage, "/World/Door")
+        door.AddTranslateOp().Set(Gf.Vec3d(*[float(v) for v in body_pos]))
+        door.AddOrientOp().Set(Gf.Quatf(float(body_rot[3]), float(body_rot[0]), float(body_rot[1]), float(body_rot[2])))
+        UsdPhysics.RigidBodyAPI.Apply(door.GetPrim())
+        UsdPhysics.MassAPI.Apply(door.GetPrim()).CreateMassAttr(1.0)
+        if joint_kind == "revolute":
+            joint = UsdPhysics.RevoluteJoint.Define(stage, "/World/Hinge")
+        else:
+            joint = UsdPhysics.PrismaticJoint.Define(stage, "/World/Hinge")
+        joint.CreateBody1Rel().SetTargets(["/World/Door"])
+        joint.CreateAxisAttr("X")
+        joint.CreateLocalPos0Attr(Gf.Vec3f(*local_pos0))
+        joint.CreateLocalRot0Attr(
+            Gf.Quatf(float(zero_rot[3]), float(zero_rot[0]), float(zero_rot[1]), float(zero_rot[2]))
+        )
+        joint.CreateLocalPos1Attr(Gf.Vec3f(0.0, 0.0, 0.0))
+        joint.CreateLocalRot1Attr(Gf.Quatf(1.0, 0.0, 0.0, 0.0))
+        if limits_deg is not None:
+            joint.CreateLowerLimitAttr(limits_deg[0])
+            joint.CreateUpperLimitAttr(limits_deg[1])
+        if author_position:
+            name, value = (
+                ("newton:angular:position", math.degrees(coordinate))
+                if joint_kind == "revolute"
+                else ("newton:linear:position", coordinate)
+            )
+            joint.GetPrim().CreateAttribute(name, Sdf.ValueTypeNames.Float).Set(value)
+        return stage, wp.transform(zero_pos, zero_rot), wp.transform(body_pos, body_rot)
+
+    def _add_usd(self, builder, stage, authors_position):
+        """Import ``stage``, expecting the warning for the non-schema initial-position attribute it authors."""
+        if not authors_position:
+            builder.add_usd(stage)
+            return
+        with self.assertWarnsRegex(newton.NewtonWarning, "non-schema attribute"):
+            builder.add_usd(stage)
+
+    def _assert_transform_close(self, actual, expected):
+        expected = np.array(expected)
+        np.testing.assert_allclose(actual[:3], expected[:3], atol=1.0e-5)
+        # q and -q are the same rotation
+        self.assertGreater(abs(float(np.dot(actual[3:], expected[3:]))), 1.0 - 1.0e-6)
+
+    def test_unwind_world_joint_coordinate_uses_shortest_arc(self):
+        """Infer a prismatic coordinate when the frame difference is a negated identity quaternion (issue #6187)."""
+        builder = newton.ModelBuilder()
+        body = builder.add_link()
+        joint = builder.add_joint_prismatic(
+            -1,
+            body,
+            parent_xform=wp.transform(wp.vec3(0.3, 0.0, 0.0), wp.quat(0.0, 0.0, 0.0, -1.0)),
+            axis=(1.0, 0.0, 0.0),
+        )
+        unwind_world_joint_coordinate(builder, joint, wp.transform_identity(), has_initial_position=False)
+
+        self.assertAlmostEqual(float(builder.joint_q[builder.joint_q_start[joint]]), 0.3, places=6)
+        self._assert_transform_close(np.array(builder.joint_X_p[joint]), wp.transform_identity())
+
+    @requires("pxr.Usd")
+    def test_rootless_world_joint_keeps_authored_zero(self):
+        """Keep a world joint's authored zero and take its coordinate from the body pose (issue #6187)."""
+        cases = (("revolute", math.radians(68.0)), ("revolute", math.radians(-100.0)), ("prismatic", 0.3))
+        for (joint_kind, coordinate), author_position in itertools.product(cases, (False, True)):
+            with self.subTest(joint=joint_kind, author_position=author_position):
+                stage, joint_zero, body_pose = self._world_joint_door_stage(
+                    joint_kind, coordinate, (1.0, 0.0, 0.0), author_position
+                )
+                builder = newton.ModelBuilder()
+                self._add_usd(builder, stage, author_position)
+                model = builder.finalize(device="cpu")
+
+                self._assert_transform_close(model.joint_X_p.numpy()[0], joint_zero)
+                self.assertAlmostEqual(float(model.joint_q.numpy()[0]), coordinate, places=5)
+                state = model.state()
+                newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+                self._assert_transform_close(state.body_q.numpy()[0], body_pose)
+
+    @requires("pxr.Usd")
+    def test_rootless_world_joint_inferred_angle_respects_limits(self):
+        """Take an angle read from the body pose inside the joint limits when an equivalent one fits (issue #6187)."""
+        for angle_deg, limits_deg in (
+            (270.0, (0.0, 360.0)),
+            (-90.0, (-180.0, 180.0)),
+            (68.0, (0.0, 120.0)),
+            (180.0, (0.0, 180.0)),
+            (-180.0, (-180.0, 0.0)),
+            (270.0, (270.0, 360.0)),
+        ):
+            with self.subTest(angle=angle_deg, limits=limits_deg):
+                stage, _, body_pose = self._world_joint_door_stage(
+                    "revolute", math.radians(angle_deg), (1.0, 0.0, 0.0), False, limits_deg=limits_deg
+                )
+                builder = newton.ModelBuilder()
+                builder.add_usd(stage)
+                model = builder.finalize(device="cpu")
+
+                self.assertAlmostEqual(float(model.joint_q.numpy()[0]), math.radians(angle_deg), places=5)
+                state = model.state()
+                newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+                self._assert_transform_close(state.body_q.numpy()[0], body_pose)
+
+    @requires("pxr.Usd")
+    def test_rootless_world_joint_ignores_position_of_other_kind(self):
+        """Ignore a linear initial position on a revolute joint (issue #6187)."""
+        from pxr import Sdf
+
+        stage, joint_zero, _ = self._world_joint_door_stage(
+            "revolute", math.radians(68.0), (1.0, 0.0, 0.0), author_position=False
+        )
+        stage.GetPrimAtPath("/World/Hinge").CreateAttribute("newton:linear:position", Sdf.ValueTypeNames.Float).Set(0.5)
+        builder = newton.ModelBuilder()
+        builder.add_usd(stage)
+        model = builder.finalize(device="cpu")
+
+        self._assert_transform_close(model.joint_X_p.numpy()[0], joint_zero)
+        self.assertAlmostEqual(float(model.joint_q.numpy()[0]), math.radians(68.0), places=5)
+
+    @requires("pxr.Usd")
+    def test_rootless_world_joint_initial_position_differs_from_body_pose(self):
+        """Honor an authored initial position that differs from the body pose (issue #6187)."""
+        from pxr import Sdf
+
+        for joint_kind, body_coordinate, position in (
+            ("revolute", 0.0, math.radians(68.0)),
+            ("revolute", math.radians(20.0), math.radians(68.0)),
+            ("prismatic", 0.0, 0.3),
+            ("prismatic", 0.1, 0.3),
+        ):
+            with self.subTest(joint=joint_kind, body_coordinate=body_coordinate):
+                stage, joint_zero, _ = self._world_joint_door_stage(
+                    joint_kind, body_coordinate, (1.0, 0.0, 0.0), author_position=False
+                )
+                name, value = (
+                    ("newton:angular:position", math.degrees(position))
+                    if joint_kind == "revolute"
+                    else ("newton:linear:position", position)
+                )
+                stage.GetPrimAtPath("/World/Hinge").CreateAttribute(name, Sdf.ValueTypeNames.Float).Set(value)
+                builder = newton.ModelBuilder()
+                self._add_usd(builder, stage, True)
+                model = builder.finalize(device="cpu")
+
+                self._assert_transform_close(model.joint_X_p.numpy()[0], joint_zero)
+                self.assertAlmostEqual(float(model.joint_q.numpy()[0]), position, places=5)
+                if joint_kind == "revolute":
+                    motion = wp.transform(wp.vec3(0.0), wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), position))
+                else:
+                    motion = wp.transform(wp.vec3(position, 0.0, 0.0), wp.quat_identity())
+                state = model.state()
+                newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+                self._assert_transform_close(state.body_q.numpy()[0], joint_zero * motion)
+
+    @requires("pxr.Usd")
+    def test_articulation_world_root_joint_keeps_authored_zero(self):
+        """Keep the zero of an articulation's world root joint with an identity world-side frame (issue #6187)."""
+        from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+
+        angle = math.radians(30.0)
+        body_rot = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), angle)
+        for author_position in (False, True):
+            with self.subTest(author_position=author_position):
+                stage = Usd.Stage.CreateInMemory()
+                UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+                robot = UsdGeom.Xform.Define(stage, "/World/Robot")
+                UsdPhysics.ArticulationRootAPI.Apply(robot.GetPrim())
+                door = UsdGeom.Xform.Define(stage, "/World/Robot/Door")
+                door.AddOrientOp().Set(
+                    Gf.Quatf(float(body_rot[3]), float(body_rot[0]), float(body_rot[1]), float(body_rot[2]))
+                )
+                UsdPhysics.RigidBodyAPI.Apply(door.GetPrim())
+                UsdPhysics.MassAPI.Apply(door.GetPrim()).CreateMassAttr(1.0)
+                joint = UsdPhysics.RevoluteJoint.Define(stage, "/World/Robot/Hinge")
+                joint.CreateBody1Rel().SetTargets(["/World/Robot/Door"])
+                joint.CreateAxisAttr("X")
+                if author_position:
+                    joint.GetPrim().CreateAttribute("newton:angular:position", Sdf.ValueTypeNames.Float).Set(30.0)
+
+                builder = newton.ModelBuilder()
+                self._add_usd(builder, stage, author_position)
+                model = builder.finalize(device="cpu")
+                self.assertEqual(model.articulation_count, 1)
+
+                self._assert_transform_close(model.joint_X_p.numpy()[0], wp.transform_identity())
+                self.assertAlmostEqual(float(model.joint_q.numpy()[0]), angle, places=5)
+                state = model.state()
+                newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+                self._assert_transform_close(state.body_q.numpy()[0], wp.transform(wp.vec3(0.0), body_rot))
+
+    @requires("pxr.Usd")
+    def test_rootless_world_joint_frame_off_axis_stays_at_body(self):
+        """Anchor at the body when the world-side frame does not match it by a joint motion (issue #6187)."""
+        stage, _, body_pose = self._world_joint_door_stage(
+            "revolute", math.radians(68.0), (0.0, 2.0, 0.0), author_position=False
+        )
+        builder = newton.ModelBuilder()
+        builder.add_usd(stage)
+        model = builder.finalize(device="cpu")
+
+        self._assert_transform_close(model.joint_X_p.numpy()[0], body_pose)
+        self.assertEqual(float(model.joint_q.numpy()[0]), 0.0)
 
     @requires("pxr.Usd", *MUJOCO_MODULES)
     def test_rootless_world_joint_connect_anchor(self):
