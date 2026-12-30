@@ -10,7 +10,7 @@ import numpy as np
 import warp as wp
 import warp.examples
 
-from newton import ModelBuilder, Rod
+from newton import ModelBuilder, Rod, solvers
 from newton._src.sim.graph_coloring import (
     ColoringAlgorithm,
     color_graph,
@@ -552,6 +552,81 @@ def test_coloring_tets_with_one_zero_lame_parameter(test, device):
         )
 
 
+def test_coloring_springs_separates_endpoints(test, device):
+    """Color active particle springs so spring-connected endpoints do not share a color group."""
+    for ke, kd in ((1.0e3, 0.0), (0.0, 10.0)):
+        builder = ModelBuilder()
+        ids = [builder.add_particle(pos=(float(i), 0.0, 0.0), vel=(0.0, 0.0, 0.0), mass=0.1) for i in range(6)]
+        for i in range(len(ids) - 1):
+            builder.add_spring(ids[i], ids[i + 1], ke=ke, kd=kd, control=0.0)
+        # Degenerate self-loop spring should be ignored without breaking graph coloring.
+        builder.add_spring(ids[0], ids[0], ke=ke, kd=kd, control=0.0)
+        builder.color()
+
+        active_pairs = [(ids[i], ids[i + 1]) for i in range(len(ids) - 1)]
+        unseparated = count_unseparated_elements(builder, active_pairs, 2)
+        test.assertEqual(unseparated, 0, f"ke={ke}, kd={kd}: {unseparated} springs share endpoint color")
+        test.assertEqual(len(builder.particle_color_groups), 2)
+
+    # Inactive springs (both ke=0 and kd=0) should not introduce coloring edges.
+    inactive_builder = ModelBuilder()
+    p0 = inactive_builder.add_particle(pos=(0.0, 0.0, 0.0), vel=(0.0, 0.0, 0.0), mass=0.1)
+    p1 = inactive_builder.add_particle(pos=(1.0, 0.0, 0.0), vel=(0.0, 0.0, 0.0), mass=0.1)
+    inactive_builder.add_spring(p0, p1, ke=0.0, kd=0.0, control=0.0)
+    inactive_builder.color()
+    test.assertEqual(len(inactive_builder.particle_color_groups), 1)
+
+    # Springs bridging two separate triangle meshes must separate their endpoints as well as mesh edges.
+    hybrid_builder = ModelBuilder()
+    for x_offset in (0.0, 2.0):
+        hybrid_builder.add_cloth_grid(
+            pos=wp.vec3(x_offset, 0.0, 0.0),
+            rot=wp.quat_identity(),
+            vel=wp.vec3(0.0, 0.0, 0.0),
+            dim_x=2,
+            dim_y=2,
+            cell_x=0.1,
+            cell_y=0.1,
+            mass=0.1,
+            tri_ke=1.0e3,
+            tri_ka=1.0e3,
+        )
+    bridge_pairs = [(0, 9), (4, 13), (8, 17)]
+    for i, j in bridge_pairs:
+        hybrid_builder.add_spring(i, j, ke=1.0e3, kd=0.0, control=0.0)
+    hybrid_builder.color()
+    test.assertEqual(count_unseparated_elements(hybrid_builder, hybrid_builder.tri_indices, 3), 0)
+    test.assertEqual(count_unseparated_elements(hybrid_builder, bridge_pairs, 2), 0)
+
+
+def test_coloring_springs_vbd_reduces_length_error(test, device):
+    """Verify that spring-aware coloring suppresses the alternating spring-length error observed with same-color endpoint updates."""
+    with wp.ScopedDevice(device):
+        builder = ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        p0 = builder.add_particle(pos=(0.0, 0.0, 0.0), vel=(0.0, 0.0, 0.0), mass=0.01)
+        p1 = builder.add_particle(pos=(1.0, 0.0, 0.0), vel=(0.0, 0.0, 0.0), mass=0.01)
+        builder.add_spring(p0, p1, ke=1.0e5, kd=0.0, control=0.0)
+        builder.color()
+        model = builder.finalize(device=device)
+
+        colors = model.particle_colors.numpy()
+        test.assertNotEqual(int(colors[0]), int(colors[1]))
+
+        state_0 = model.state()
+        state_1 = model.state()
+        control = model.control()
+        q = state_0.particle_q.numpy().copy()
+        q[1, 0] = 1.5
+        state_0.particle_q.assign(q)
+
+        solver = solvers.SolverVBD(model, iterations=10, particle_enable_tile_solve=False)
+        solver.step(state_0, state_1, control, None, 1.0 / 60.0)
+
+        q_after = state_1.particle_q.numpy().copy()
+        dist = float(np.linalg.norm(q_after[1] - q_after[0]))
+        test.assertAlmostEqual(dist, 1.0, delta=1.0e-2)
+
+
 devices = get_test_devices()
 
 
@@ -621,6 +696,18 @@ add_function_test(
     "test_coloring_tets_with_one_zero_lame_parameter",
     test_coloring_tets_with_one_zero_lame_parameter,
     devices=["cpu"],
+)
+add_function_test(
+    TestColoring,
+    "test_coloring_springs_separates_endpoints",
+    test_coloring_springs_separates_endpoints,
+    devices=["cpu"],
+)
+add_function_test(
+    TestColoring,
+    "test_coloring_springs_vbd_reduces_length_error",
+    test_coloring_springs_vbd_reduces_length_error,
+    devices=devices,
 )
 
 if __name__ == "__main__":
