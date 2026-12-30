@@ -1,0 +1,1 @@
+Drop stale normals and UVs when `Mesh.copy(vertices=...)` or assigning `Mesh.vertices` changes the vertex count, as remeshing and `ModelBuilder.approximate_meshes()` do, so renderers no longer receive per-vertex data that does not match the vertices.
