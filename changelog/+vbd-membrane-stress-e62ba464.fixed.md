@@ -1,0 +1,1 @@
+Fix `SolverVBD` membrane forces for triangles with very low stiffness or with `tri_ka` much larger than `tri_ke`. These triangles could develop spurious stress in their rest shape even with plasticity disabled.

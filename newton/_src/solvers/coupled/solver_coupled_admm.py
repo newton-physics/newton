@@ -3810,6 +3810,10 @@ class SolverCoupledADMM(SolverCoupled):
             wp.copy(entry.state_0.joint_qd, buf.joint_qd_n)
             flags |= StateFlags.JOINT
 
+        # In-place entries overwrite their input history. Restart from the same physical step as the positions.
+        if iteration_restart and entry.in_place and entry.mesh_state_attributes:
+            self._distribute_mesh_state(state_in, entry)
+
         self._notify_input_state_update(entry, flags, dt=dt, iteration_restart=bool(iteration_restart) and bool(flags))
 
         if apply_proximal:

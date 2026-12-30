@@ -5,7 +5,28 @@
 
 from __future__ import annotations
 
+import numpy as np
 import warp as wp
+
+
+def mesh_reset_worlds(indices: wp.array2d[int], particle_world: wp.array[int]) -> tuple[wp.array[int], np.ndarray]:
+    """Return reset worlds and indices of triangles or interior hinges spanning local worlds."""
+    corners = indices.numpy()
+    # Global anchors (-1) defer to the local world. Missing opposite vertices
+    # of boundary edges are not particle indices.
+    worlds = particle_world.numpy()[np.maximum(corners, 0)]
+    worlds[corners < 0] = -1
+    row_world = worlds.max(axis=1)
+    mixed = ((worlds >= 0) & (worlds != row_world[:, None])).any(axis=1)
+    # Preserve the original representative for rows without a unique local
+    # world. Solvers decide which of these rows require plastic history.
+    if corners.shape[1] == 4:
+        boundary = (corners[:, :2] < 0).any(axis=1)
+        row_world[boundary | mixed] = worlds[boundary | mixed, 2]
+        mixed &= ~boundary
+    else:
+        row_world[mixed] = worlds[mixed, 0]
+    return wp.array(row_world, dtype=wp.int32, device=indices.device), np.flatnonzero(mixed)
 
 
 @wp.func

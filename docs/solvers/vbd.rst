@@ -387,6 +387,96 @@ VBD runs exactly this many iterations per step, so assets authored for
 convergence-checked solvers (for example ``newton:maxSolverIterations = 100``)
 cost proportionally more. Pass ``iterations=`` to override.
 
+.. _vbd-shell-plasticity:
+
+Shell Plasticity
+~~~~~~~~~~~~~~~~
+
+:class:`~newton.solvers.SolverVBD` can retain permanent stretch through
+:ref:`vbd-membrane-plasticity` and creases through :ref:`vbd-bending-plasticity`.
+Shells are elastic by default. Call
+:meth:`~newton.solvers.SolverVBD.register_custom_attributes` on the builder
+before adding the mesh.
+
+This grid has two triangles with a membrane yield strain of 0.02 and one
+interior edge with a bending yield angle of 0.2 radians. Boundary edges
+have no dihedral angle and ignore the threshold.
+
+.. testcode:: vbd-shell-plasticity
+
+    import newton
+
+    builder = newton.ModelBuilder()
+    newton.solvers.SolverVBD.register_custom_attributes(builder)
+    builder.add_cloth_grid(
+        pos=(0.0, 0.0, 0.0),
+        rot=(0.0, 0.0, 0.0, 1.0),
+        vel=(0.0, 0.0, 0.0),
+        dim_x=1,
+        dim_y=1,
+        cell_x=0.1,
+        cell_y=0.1,
+        mass=0.01,
+        tri_ke=300.0,
+        tri_ka=300.0,
+        edge_ke=0.1,
+        custom_attributes_triangles={"vbd:tri_membrane_yield_strain": 0.02},
+        custom_attributes_edges={"vbd:edge_bending_yield_angle": 0.2},
+    )
+    builder.color(include_bending=True)
+    model = builder.finalize()
+    solver = newton.solvers.SolverVBD(model)
+
+Each finite, nonnegative threshold enables its mode independently. Omit
+``custom_attributes_edges`` for membrane plasticity alone or
+``custom_attributes_triangles`` for bending plasticity alone. Both thresholds
+default to ``+inf``. When both modes are active, they use separate reference
+geometries and update their histories from the same solved vertex positions.
+
+.. _vbd-bending-plasticity:
+
+Shell bending plasticity
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+VBD uses a rate-independent, perfectly plastic bending law. The
+:ref:`shell plasticity example <vbd-shell-plasticity>` sets
+``vbd:edge_bending_yield_angle`` on the grid's edges.
+
+.. note::
+   Bending plasticity is currently configured only in Python. The USD
+   importer does not read per-edge yield angles.
+
+An edge's yield angle limits its elastic angular deviation. Zero gives no
+elastic springback. Scale angles with the rest mesh's dual widths to model
+a fixed yield curvature.
+
+The solver reads ``model.vbd.edge_bending_yield_angle`` at construction and
+rejects negative or NaN values. Editing the model array with ``assign()`` or
+``fill_()`` leaves existing solvers unchanged, even after ``notify_model_changed()``.
+To apply edits, rebuild the solver (the outer solver for coupled simulations)
+and recapture any CUDA graph that runs its step.
+
+A finite threshold enables bending plasticity on that hinge. The solver
+wraps its elastic angle difference into the range [−π, π]. To retain the
+effect of a crease without further yielding, reuse the state with a finite
+threshold of at least π radians.
+
+The default ``+inf`` keeps the hinge elastic, even next to a plastic hinge.
+It uses the original, unwrapped difference from the model rest angle and
+ignores any stored crease. Steps and resets preserve that inactive offset.
+Bending damping continues to wrap the change in angle between steps.
+
+After each timestep, excess bending on active hinges is retained in
+``state_out.vbd.edge_plastic_angle``. Subsequent steps use the model's original
+``edge_rest_angle`` plus this state-local offset. The model is never deformed
+in place, so different states can share it without sharing creases.
+
+``solver.reset(state, world_mask=mask, flags=newton.StateFlags.PARTICLE_Q)``
+restores selected worlds' original particle positions and clears their plastic
+angles on finite-threshold hinges. Velocity-only resets preserve creases.
+CPU, CUDA, in-place steps, and CUDA graph replay are supported. Bending
+plasticity does not support hardening, fracture, or automatic differentiation.
+
 Coupling Modes
 ~~~~~~~~~~~~~~
 
@@ -403,6 +493,42 @@ external solver wrote into the output state, and applies rigid-soft contact to
 the particles only (one-way coupling). Attachments are not supported in this
 mode. For two-way coupling through proxies, including contact forces reported
 back to the source body, see :doc:`Coupled Solvers </concepts/coupling>`.
+
+.. _vbd-coupled-plasticity:
+
+**Plastic history and world masks.** Standalone and coupled VBD reset a
+triangle or interior hinge with the local world of its vertices, including
+when some vertices are global anchors. An entirely global element follows
+the last mask entry. Vertex order does not affect this choice.
+
+Construction fails if a triangle with finite yield strain or an interior
+hinge with finite yield angle spans multiple local worlds.
+
+**Plastic history in coupled solvers.** A VBD entry updates and resets a
+triangle's membrane history or a hinge's bending history when it owns at
+least one vertex and all other vertices are either its own or unassigned.
+For example, a clamped sheet can leave fixed rim vertices unassigned.
+Elements with no assigned vertices retain their parent history.
+
+Construction fails if multiple solver entries own vertices of the same
+VBD triangle with finite yield strain or interior hinge with finite yield
+angle. Assign those vertices to one entry or set the corresponding threshold
+to ``+inf``.
+
+VBD uses the incoming plastic metric and crease angle when evaluating forces
+on proxy particles. Only the owner updates or resets the corresponding
+history. The positive bulk stiffness requirement for membrane plasticity
+applies only to finite-yield triangles whose history the VBD entry owns.
+
+Ownership follows the entry particle lists. Changing masses or activity
+flags and calling ``notify_model_changed()`` does not transfer history or
+assign a previously unassigned vertex. Include vertices that may move in
+the entry from the start, even if they are initially fixed.
+
+When VBD plasticity is active, coupled steps and particle position resets
+reject ``requires_grad=True`` on the parent state's ``particle_q`` or any active
+plastic history array. Steps check both input and output states. Velocity-only
+resets and ``sync_entry_states()`` can still copy values for these states.
 
 Contact Handling
 ~~~~~~~~~~~~~~~~
@@ -483,6 +609,65 @@ made of a centre of mass :math:`\mathbf{c}_b` and a rotation
 The kernels named on this page live in ``newton/_src/solvers/vbd/``
 (``solver_vbd.py``, ``particle_vbd_kernels.py``, ``rigid_vbd_kernels.py``);
 they are internal and can change without notice.
+
+.. _vbd-membrane-plasticity:
+
+Membrane plasticity
+~~~~~~~~~~~~~~~~~~~
+
+.. experimental::
+   The membrane plasticity attributes and constitutive model may change.
+
+.. note::
+   Currently, membrane yield strains and plastic stretch bounds can only be
+   authored through :class:`~newton.ModelBuilder` in Python. The USD importer
+   does not read these parameters.
+
+VBD can retain in-plane deformation by evolving a triangle's plastic reference
+metric. The :ref:`shell plasticity example <vbd-shell-plasticity>` sets
+``vbd:tri_membrane_yield_strain`` for the whole grid. For individual triangles,
+pass it in ``custom_attributes`` to :meth:`~newton.ModelBuilder.add_triangle`.
+The dimensionless threshold is the Euclidean norm of the two principal
+elastic log strains at yield. The default of positive infinity keeps the
+triangle elastic.
+``vbd:tri_membrane_plastic_stretch_bounds`` optionally limits the cumulative
+principal plastic stretches. The dimensionless pair must contain unit stretch
+and defaults to ``(0, +inf)``.
+
+The solver reads both arrays at construction. If all yield strains are
+``+inf``, it skips membrane plasticity. A step preserves any registered
+plastic metric in the output state but uses the original triangle reference
+for the elastic response. Otherwise the solver keeps private copies
+of the yield strains and stretch bounds. Editing either model array with
+``assign()`` or ``fill_()`` leaves existing solvers unchanged. Construct a
+new solver on the same model to apply edits, including the first finite
+yield strain. If using a CUDA graph, capture the new solver's step again.
+
+Stretch bounds apply to candidate plastic updates. Rebuilding the solver
+leaves the metric in an existing state unchanged. Before reusing a state
+after tightening the bounds, check that the square roots of both eigenvalues
+of each active triangle's plastic metric lie within its new bounds.
+An out-of-range metric can persist until the next accepted update and
+change abruptly during unloading. If the history is incompatible, start
+with a fresh ``model.state()``. Alternatively, use
+``solver.reset(state, flags=newton.StateFlags.PARTICLE_Q)`` to restore
+initial particle positions and clear active membrane and bending histories.
+
+VBD freezes the effective reference at the start of each substep. After the
+position solve it projects the trial principal log strains onto the yield
+surface, limits the cumulative stretches when requested, and accepts only
+finite updates that preserve or reduce the stored membrane energy within
+numeric tolerance. Forces use the accepted history starting at the next
+substep, with the original triangle area as the integration weight. A bound can
+leave elastic strain outside the yield surface. Singular triangles retain the
+previous history. The update does not support differentiation.
+
+``state.vbd.tri_membrane_plastic_metric`` stores the symmetric metric as
+``(Cxx, Cxy, Cyy)`` per triangle in its initial material basis. With membrane
+plasticity enabled, position resets restore identity for selected worlds.
+Velocity-only resets preserve the metric.
+See :ref:`Plastic history in coupled solvers <vbd-coupled-plasticity>` for
+history ownership at fixed boundaries and across solver entries.
 
 .. _vbd-step-objective:
 
@@ -842,18 +1027,27 @@ energy per unit rest area is the stable Neo-Hookean membrane energy
 with :math:`\mu = \mathtt{tri\_ke}` and :math:`\lambda_{\text{NH}} =
 \mathtt{tri\_ka} + \mathtt{tri\_ke}`; the triangle energy is :math:`A_0\,\psi_{\text{m}}`.
 :attr:`tri_kd <newton.Model.tri_materials>` damps the rate of the metric :math:`\mathbf{F}^{\mathsf T}\mathbf{F}`,
-so rigid rotations are not damped. The bending term resists a change of the
+so rigid rotations are not damped. With :ref:`vbd-membrane-plasticity`,
+:math:`\mathbf{F}` is measured relative to the current plastic reference
+and :math:`A_0` remains the original area.
+
+The bending term resists a change of the
 dihedral angle :math:`\theta` across an interior edge of rest length
 :math:`L_0`:
 
 .. math::
 
-   E_{\text{b}} = \tfrac{1}{2}\,\mathtt{edge\_ke}\;L_0\,(\theta - \theta_0)^2,
+   E_{\text{b}} = \tfrac{1}{2}\,\mathtt{edge\_ke}\;L_0\,(\Delta\theta)^2.
 
-and :attr:`edge_kd <newton.Model.edge_bending_properties>` damps the angle rate with the force
+An elastic hinge uses :math:`\Delta\theta = \theta - \theta_0` directly.
+With :ref:`vbd-bending-plasticity`, a finite yield angle selects
+:math:`\Delta\theta = \operatorname{wrap}(\theta - \theta_0 - \theta_p)`,
+where :math:`\theta_p` is the stored plastic angle and the result lies in
+:math:`[-\pi, \pi]`. In both cases,
+:attr:`edge_kd <newton.Model.edge_bending_properties>` damps the angle rate with the force
 :math:`\mathbf{f}_d = -\mathtt{edge\_kd}\,L_0\,\dot\theta\,\partial\theta/\partial\mathbf{x}`,
-where :math:`\dot\theta` is the change of :math:`\theta` over the step divided
-by :math:`h`. The volumetric term is the stable
+where :math:`\dot\theta` is the wrapped change of :math:`\theta` over the step
+divided by :math:`h`. The volumetric term is the stable
 Neo-Hookean energy of a tetrahedron of rest volume :math:`V_0`,
 
 .. math::
