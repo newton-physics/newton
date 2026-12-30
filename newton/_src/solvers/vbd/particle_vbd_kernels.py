@@ -1323,7 +1323,10 @@ def evaluate_spring_force_and_hessian(
     force_sign = 1.0 if particle_idx == v0 else -1.0
 
     spring_force = force_sign * spring_stiffness[spring_idx] * (l0 - spring_length) / spring_length * diff
-    structural = wp.identity(3, float) - (l0 / spring_length) * (
+    # Project the transverse term onto the PSD cone when compressed (spring_length < l0)
+    # so the local 3x3 VBD Hessian stays positive semidefinite.
+    l0_over_l = wp.min(l0 / spring_length, 1.0)
+    structural = wp.identity(3, float) - l0_over_l * (
         wp.identity(3, float) - wp.outer(diff, diff) / (spring_length * spring_length)
     )
     spring_hessian = spring_stiffness[spring_idx] * structural
@@ -1368,7 +1371,10 @@ def evaluate_spring_force_and_hessian_both_vertices(
     # Base spring force for v0 (v1 gets the opposite)
     base_force = spring_stiffness[spring_idx] * (l0 - spring_length) / spring_length * diff
 
-    structural = wp.identity(3, float) - (l0 / spring_length) * (
+    # Project the transverse term onto the PSD cone when compressed (spring_length < l0)
+    # so the local 3x3 VBD Hessian stays positive semidefinite.
+    l0_over_l = wp.min(l0 / spring_length, 1.0)
+    structural = wp.identity(3, float) - l0_over_l * (
         wp.identity(3, float) - wp.outer(diff, diff) / (spring_length * spring_length)
     )
     spring_hessian = spring_stiffness[spring_idx] * structural
