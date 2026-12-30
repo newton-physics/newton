@@ -17,7 +17,7 @@ import warnings
 import weakref
 from bisect import bisect_left, bisect_right
 from collections import Counter, deque
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from os import PathLike
@@ -96,9 +96,11 @@ from ..utils.deprecation import deprecate_nonkeyword_arguments, warn_deprecation
 from ..utils.mesh import MeshAdjacency, split_mesh_components
 from .body_variants import (
     _BodyVariants,
+    _distinct_variant_sets,
     _plan_variant_rows,
     _snapshot_variants,
     _validate_variant_builder,
+    _VariantSet,
     _VariantShape,
     _VariantShapeRows,
 )
@@ -121,9 +123,19 @@ from .joint_mimic import _SUPPORTED_JOINT_TYPES
 from .model import Model, _pack_shape_pair_codes
 from .rod import Rod
 from .shape_contact_pairs import _ShapeContactPairs
+from .shape_groups import (
+    ShapeGroup,
+    ShapeGroupRule,
+    check_shape_selector,
+    query_shape_flags,
+    resolve_shape_groups,
+    validate_shape_group_names,
+)
 from .tendon import TendonGuide, TendonGuideFlags, TendonGuideType
 
 if TYPE_CHECKING:
+    import re
+
     from pxr import Usd
 
     from ..actuators.clamping.base import ClampingBase
@@ -949,6 +961,7 @@ class ModelBuilder:
             compaction_policy="start",
         ),
         "shape_collision_filter_parent": Model.AttributeSpec(Model.AttributeFrequency.SHAPE),
+        "_shape_groups": Model.AttributeSpec(Model.AttributeFrequency.SHAPE),
         "shape_sdf_narrow_band_range": Model.AttributeSpec(Model.AttributeFrequency.SHAPE),
         "shape_sdf_max_resolution": Model.AttributeSpec(Model.AttributeFrequency.SHAPE),
         "shape_force_sdf": Model.AttributeSpec(Model.AttributeFrequency.SHAPE),
@@ -1304,6 +1317,9 @@ class ModelBuilder:
         shape_flags: ShapeFlags = ShapeFlags.VISIBLE
         """Mask of :class:`~newton.ShapeFlags`; a shape is included in the model shape BVH if any of its flags are set in the mask."""
 
+        shape_groups: tuple[str, ...] = ()
+        """Shape groups that queries can be limited to, whose shapes the shape BVH also holds; see :ref:`shape-groups`."""
+
     @dataclass
     class MeshApproximationConfig:
         """Default settings for mesh approximation.
@@ -1411,6 +1427,8 @@ class ModelBuilder:
         """Indicates whether the shape is visible in the simulation. Defaults to True."""
         is_site: bool = False
         """Indicates whether the shape is a site (non-colliding reference point). Directly setting this to True will NOT enforce site invariants. Use `mark_as_site()` or set via the `flags` property to ensure invariants. Defaults to False."""
+        groups: tuple[str, ...] = ()
+        """Names of the shape groups the shape is in; see :ref:`shape-groups`."""
         sdf_narrow_band_range: tuple[float, float] | list[float] = (-0.1, 0.1)
         """The narrow band distance range (inner, outer) for primitive SDF computation."""
         sdf_target_voxel_size: float | None = None
@@ -1957,6 +1975,13 @@ class ModelBuilder:
         """Body indices accumulated for :attr:`Model.shape_body`."""
         self.shape_flags: list[int] = []
         """Shape flags accumulated for :attr:`Model.shape_flags`."""
+        self._shape_groups: list[tuple[str, ...]] = []
+        """Names of the shape groups each shape is assigned to."""
+        self._shape_group_rules: dict[str, ShapeGroupRule | None] = {}
+        """Criteria of the shape groups defined by :meth:`add_shape_group`, ``None`` for groups without criteria."""
+        self._shape_group_flags: dict[str, int] = {}
+        """Flags of the shape groups defined with ``flags``, here or in merged builders; a variant row in such a
+        group is skipped while it holds a shape with none of them."""
         self.shape_type: list[int] = []
         """Geometry type ids accumulated for :attr:`Model.shape_type`."""
         self.shape_scale: list[Vec3] = []
@@ -4482,6 +4507,10 @@ class ModelBuilder:
         for full_key, attr in builder.custom_attributes.items():
             if attr.frequency == Model.AttributeFrequency.WORLD:
                 self._check_merged_world_values(full_key, attr.values)
+        # Groups defined by criteria become assigned groups here; resolving them may raise.
+        shape_groups = builder._resolved_shape_groups()
+        variant_sets = builder._resolved_variant_sets()
+        self._merge_shape_group_flags(builder._shape_group_flags)
         attribute_specs = self._builder_merge_attribute_specs()
         bases = self._builder_merge_counts(self)
         copy_range = np.arange(copy_count, dtype=np.int64)
@@ -4638,6 +4667,10 @@ class ModelBuilder:
                     material_ids[material] if material >= 0 else -1 for material in shape_material_ids
                 ]
             self.shape_material_id.extend(shape_material_ids * copy_count)
+        attribute_specs.pop("_shape_groups")
+        self._shape_groups.extend(shape_groups * copy_count)
+        for name in builder._shape_group_rules:
+            self._shape_group_rules.setdefault(name, None)
 
         attribute_specs.pop("shape_transform")
         shape_transform_start = array_starts.get("shape_transform", int(bases["shape"]))
@@ -4696,6 +4729,7 @@ class ModelBuilder:
             # Copies share the variant sets by identity.
             for body, body_variants in builder._body_variants.items():
                 shifted = body_variants.shifted(int(shape_start))
+                shifted = replace(shifted, variant_set=variant_sets.get(id(shifted.variant_set), shifted.variant_set))
                 if material_ids:
                     shifted = replace(shifted, material_ids=tuple(material_ids[i] for i in shifted.material_ids))
                 self._body_variants[body + int(body_start)] = shifted
@@ -5926,6 +5960,9 @@ class ModelBuilder:
         MJCF textures default to a white tint. Without an MJCF color or base-color texture,
         mesh-file appearance and primitive palette colors are retained for compatibility.
         Other PBR texture layers are not imported.
+
+        Each geom is put in the shape group ``"mujoco_group_<g>"`` of its MuJoCo ``group`` ``g``;
+        sites are not. These group names are stable; see :ref:`shape-groups`.
 
         A body's hinge and slide joints are merged into one Newton joint. See the
         :ref:`limitations of merged MJCF joints <mjcf-merged-joints>` for anchor selection, warnings, and deprecations.
@@ -7265,7 +7302,8 @@ class ModelBuilder:
         opacity, materials, and model-assigned shape custom attributes. It keeps its label, world,
         collision group, friction mode, and filter pairs, so the i-th colliders of all variants must
         share a collision group and a :attr:`~ShapeConfig.friction_mode`, as must shapes that
-        collide with particles only. An
+        collide with particles only. A row is in the shape groups of all the variant shapes it can
+        hold. An
         empty row has its collision and visibility flags cleared, so it neither collides nor
         renders. Variant shapes are expressed in the variant body's frame, which maps onto
         ``body``'s frame; the variant body's pose, joints, and other entities are ignored, as are
@@ -7326,6 +7364,12 @@ class ModelBuilder:
         for variant in variants:
             _validate_variant_builder(self, variant)
         variant_set = _snapshot_variants(variants, labels, self._shape_row_attributes())
+        self._merge_shape_group_flags(*(variant._shape_group_flags for variant in variants))
+        for variant, snapshot in zip(variants, variant_set.variants, strict=True):
+            if variant._shape_group_rules:
+                groups = variant._resolved_shape_groups()
+                for shape, index in zip(snapshot.shapes, variant.body_shapes.get(0, ()), strict=True):
+                    shape.values["_shape_groups"] = groups[index]
         rows = _plan_variant_rows(variant_set, initial, self.body_label[body])
         # Merge the declarations into copies, so the variants' own declarations keep their notify flags.
         declarations: dict[str, ModelBuilder.CustomAttribute] = {}
@@ -7371,6 +7415,9 @@ class ModelBuilder:
             for candidate in row.candidates:
                 flags |= int(candidate.values["shape_flags"])
             self.shape_flags[shape] = flags
+            self._shape_groups[shape] = tuple(
+                dict.fromkeys(name for candidate in row.candidates for name in candidate.values["_shape_groups"])
+            )
             self.shape_material_friction_mode[shape] = row.friction_mode
             self.body_shapes[body].append(shape)
             if flags & ShapeFlags.COLLIDE_SHAPES:
@@ -10186,6 +10233,186 @@ class ModelBuilder:
 
     # region shapes
 
+    def add_shape_group(
+        self,
+        name: str,
+        *,
+        shapes: str | list[str] | re.Pattern[str] | list[int] | None = None,
+        flags: ShapeFlags | int | None = None,
+        groups: Sequence[str] | None = None,
+        exclude_groups: Sequence[str] | None = None,
+        exclude_shapes: str | list[str] | re.Pattern[str] | list[int] | None = None,
+    ) -> None:
+        """Define a shape group by criteria its shapes match; see :ref:`shape-groups`.
+
+        The group holds the shapes that match every criterion given, as well as the shapes assigned
+        to it with :attr:`ShapeConfig.groups`. Criteria are evaluated when the builder is finalized
+        or added to another builder, so they also select shapes added later. Without criteria, the
+        group holds only its assigned shapes.
+
+        Args:
+            name: Group name.
+            shapes: Label glob, list of globs, compiled regex, or list of shape indices selecting the
+                shapes the group may hold; see :ref:`label-matching`.
+            flags: :class:`~newton.ShapeFlags` a shape needs any of; fully transparent shapes are not
+                ``VISIBLE``.
+            groups: Groups a shape needs to be in any of.
+            exclude_groups: Groups whose shapes are left out.
+            exclude_shapes: Selector of shapes left out, like ``shapes``.
+
+        Raises:
+            ValueError: If the group is already defined, ``flags`` is zero or differs from the flags of a
+                merged group of the same name, a group name is empty or not a string, or a group in
+                ``groups`` or ``exclude_groups`` depends on this one.
+            TypeError: If ``groups`` or ``exclude_groups`` is a string rather than a sequence of names,
+                or ``shapes`` or ``exclude_shapes`` is not a valid selector.
+
+        Unknown group names and out-of-range shape indices are reported when the criteria are
+        evaluated, by :meth:`finalize` or :meth:`add_builder`.
+        """
+        (name,) = validate_shape_group_names((name,), "add_shape_group()")
+        if flags is not None and not int(flags):
+            raise ValueError("add_shape_group() flags must contain at least one ShapeFlags value.")
+        for selector in (shapes, exclude_shapes):
+            if selector is not None:
+                check_shape_selector(selector)
+        rule = ShapeGroupRule(
+            shapes=shapes,
+            flags=int(flags or 0),
+            groups=None if groups is None else validate_shape_group_names(groups, "add_shape_group() groups"),
+            exclude_groups=validate_shape_group_names(exclude_groups, "add_shape_group() exclude_groups"),
+            exclude_shapes=exclude_shapes,
+        )
+        if shapes is None and flags is None and groups is None and not exclude_groups and exclude_shapes is None:
+            self._shape_group_rules.setdefault(name, None)
+            return
+        if self._shape_group_rules.get(name) is not None:
+            raise ValueError(f"Shape group {name!r} is already defined.")
+        pending = list(rule.references)
+        visited = set()
+        while pending:
+            group = pending.pop()
+            if group == name:
+                raise ValueError(f"Shape group {name!r} cannot depend on itself.")
+            if group not in visited:
+                visited.add(group)
+                dependency = self._shape_group_rules.get(group)
+                pending.extend(dependency.references if dependency is not None else ())
+        if flags is not None:
+            self._merge_shape_group_flags({name: rule.flags})
+        self._shape_group_rules[name] = rule
+
+    def _merge_shape_group_flags(self, *group_flags: Mapping[str, int]) -> None:
+        """Add the flags of shape groups, which must match the flags the groups already have."""
+        merged = dict(self._shape_group_flags)
+        for flags in group_flags:
+            for name, value in flags.items():
+                if merged.setdefault(name, value) != value:
+                    raise ValueError(
+                        f"Shape group {name!r} is defined with different flags, {merged[name]:#x} and {value:#x}."
+                    )
+        self._shape_group_flags = merged
+
+    def _resolve_shape_groups(self) -> dict[str, np.ndarray]:
+        """Membership mask of each shape group over the shapes, then the variant shapes.
+
+        The variant shapes follow in the order of :func:`_distinct_variant_sets`. A variant row is in a
+        group if any shape it can hold is, so groups that exclude others still reach rows that hold a
+        shape outside the excluded group.
+        """
+        variant_sets = _distinct_variant_sets(self)
+        candidates = [
+            shape for variant_set in variant_sets for variant in variant_set.variants for shape in variant.shapes
+        ]
+        variant_rows = [
+            np.arange(variants.row_start, variants.row_start + variants.variant_set.row_count)
+            for variants in self._body_variants.values()
+        ]
+        flags = np.asarray(self.shape_flags, dtype=np.int64)
+        opacity = np.asarray(self.shape_opacity, dtype=np.float32)
+        if candidates:
+            flags = np.concatenate([flags, [int(c.values["shape_flags"]) for c in candidates]])
+            opacity = np.concatenate([opacity, [float(c.values.get("shape_opacity", 1.0)) for c in candidates]])
+        flags = query_shape_flags(
+            flags,
+            opacity,
+            np.concatenate(variant_rows, dtype=np.int64) if variant_rows else np.zeros(0, dtype=np.int64),
+        )
+        labels = [*self.shape_label]
+        for variant_set in variant_sets:
+            labels.extend(
+                f"{variant.label}/{shape.label}" for variant in variant_set.variants for shape in variant.shapes
+            )
+        members = resolve_shape_groups(
+            [*self._shape_groups, *(c.values["_shape_groups"] for c in candidates)],
+            self._shape_group_rules,
+            labels=labels,
+            flags=flags,
+        )
+        if not candidates:
+            return members
+        # Fold the shapes each row can hold into the row.
+        shape_count = len(self.shape_label)
+        row_starts = {}
+        for variants in self._body_variants.values():
+            row_starts.setdefault(id(variants.variant_set), []).append(variants.row_start)
+        first = shape_count
+        for variant_set in variant_sets:
+            table = np.array(variant_set.row_shapes, dtype=np.int64)
+            variant_start = first + np.concatenate(([0], np.cumsum([len(v.shapes) for v in variant_set.variants])[:-1]))
+            held = np.where(table >= 0, variant_start[:, None] + table, -1)
+            starts = np.asarray(row_starts[id(variant_set)], dtype=np.int64)
+            rows = (starts[:, None] + np.arange(held.shape[1])).ravel()
+            for mask in members.values():
+                mask[rows] = np.tile(((mask[held] & (held >= 0)).any(axis=0)), len(starts))
+            first += sum(len(v.shapes) for v in variant_set.variants)
+        return members
+
+    def _assigned_shape_groups(
+        self, members: Mapping[str, np.ndarray], groups: Sequence[tuple[str, ...]], offset: int
+    ) -> list[tuple[str, ...]]:
+        """``groups`` with the groups defined by criteria that the entries from ``offset`` of ``members`` are in."""
+        groups = list(groups)
+        for name, mask in members.items():
+            if self._shape_group_rules.get(name) is not None:
+                for entry in np.flatnonzero(mask[offset : offset + len(groups)]).tolist():
+                    if name not in groups[entry]:
+                        groups[entry] = (*groups[entry], name)
+        return groups
+
+    def _resolved_shape_groups(self) -> list[tuple[str, ...]]:
+        """Names of the groups each shape is in, including groups defined by criteria."""
+        if not self._shape_group_rules:
+            return self._shape_groups
+        return self._assigned_shape_groups(self._resolve_shape_groups(), self._shape_groups, 0)
+
+    def _resolved_variant_sets(self) -> dict[int, _VariantSet]:
+        """Copies of the variant sets, by the identity of the set they replace, whose shapes are assigned the groups defined by criteria."""
+        if not self._shape_group_rules or not self._body_variants:
+            return {}
+        members = self._resolve_shape_groups()
+        offset = len(self.shape_label)
+        resolved = {}
+        for variant_set in _distinct_variant_sets(self):
+            shapes = [shape for variant in variant_set.variants for shape in variant.shapes]
+            groups = iter(
+                self._assigned_shape_groups(members, [shape.values["_shape_groups"] for shape in shapes], offset)
+            )
+            offset += len(shapes)
+            resolved[id(variant_set)] = _VariantSet(
+                tuple(
+                    replace(
+                        variant,
+                        shapes=tuple(
+                            replace(shape, values={**shape.values, "_shape_groups": next(groups)})
+                            for shape in variant.shapes
+                        ),
+                    )
+                    for variant in variant_set.variants
+                )
+            )
+        return resolved
+
     def add_shape(
         self,
         *,
@@ -10301,6 +10528,7 @@ class ModelBuilder:
 
         if cfg.material_id is not None:
             self._validate_material_id(cfg.material_id)
+        shape_groups = validate_shape_group_names(cfg.groups, "ShapeConfig.groups")
 
         resolved_opacity = opacity
         if resolved_opacity is None and src is not None:
@@ -10334,6 +10562,7 @@ class ModelBuilder:
             resolved_color = ModelBuilder._shape_palette_color(shape)
 
         self.shape_flags.append(shape_flags)
+        self._shape_groups.append(shape_groups)
         self.shape_type.append(type)
         self.shape_scale.append((float(scale[0]), float(scale[1]), float(scale[2])))
         self.shape_source.append(src)
@@ -11459,6 +11688,7 @@ class ModelBuilder:
                     has_shape_collision=False,
                     has_particle_collision=False,
                     is_visible=True,
+                    groups=self._shape_groups[shape],
                 )
                 self.add_shape_mesh(
                     body=body,
@@ -11610,6 +11840,7 @@ class ModelBuilder:
                             force_sdf=self.shape_force_sdf[shape],
                         )
                         cfg.flags = self.shape_flags[shape]
+                        cfg.groups = self._shape_groups[shape]
                         cfg.density = 0.0  # do not add extra mass / inertia
                         cfg.gap = self.shape_gap[shape]
                         cfg.collision_group = self.shape_collision_group[shape]
@@ -16576,6 +16807,8 @@ class ModelBuilder:
         try:
             # ensure the world count is set correctly
             self.world_count = max(1, self.world_count)
+            with self._raw_array_access():
+                shape_groups = self._resolve_shape_groups()
 
             # Variant shapes are appended as detached rows for the duration of finalize(), so that they
             # are validated and get their collision data like shapes.
@@ -16607,6 +16840,7 @@ class ModelBuilder:
                         requires_grad=requires_grad,
                         validate_inertia=validate_inertia,
                         material_pairs_per_world=material_pairs_per_world,
+                        shape_groups=shape_groups,
                     )
             finally:
                 self._variant_shape_rows.remove(self)
@@ -16622,6 +16856,7 @@ class ModelBuilder:
         requires_grad: bool = False,
         validate_inertia: bool = True,
         material_pairs_per_world: bool = False,
+        shape_groups: dict[str, np.ndarray],
     ) -> Model:
         # construct world starts by ensuring they are cumulative and appending
         # tail-end global counts and sum total counts over the entire model.
@@ -16705,6 +16940,13 @@ class ModelBuilder:
 
             m.shape_label = self.shape_label
             m.shape_flags = wp.array(self.shape_flags, dtype=wp.int32)
+            m._shape_groups = {
+                name: ShapeGroup(
+                    np.flatnonzero(members[: self._variant_shape_rows.start]).astype(np.int32),
+                    np.flatnonzero(members[self._variant_shape_rows.start :]).astype(np.int32),
+                )
+                for name, members in shape_groups.items()
+            }
             m.body_shapes = self.body_shapes
 
             def _shape_requests_planar_sdf(shape_idx: int) -> bool:
@@ -18250,6 +18492,7 @@ class ModelBuilder:
                 m,
                 bvh_constructor=self.default_bvh_cfg.shape_constructor,
                 shape_flags=self.default_bvh_cfg.shape_flags,
+                shape_groups=self.default_bvh_cfg.shape_groups,
             )
             m.bvh_build_particles(m)
             return m

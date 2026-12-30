@@ -127,6 +127,15 @@ def _validate_camera_ray_output(
     return width, height, sample_count, out_rays, out_rays.device
 
 
+def _check_shape_group(model: Model, backend: str, shape_group: str | None) -> None:
+    """Raise if ``backend`` does not support shape groups or ``shape_group`` is not in the shape BVH."""
+    if shape_group is None:
+        return
+    if backend == "optix":
+        raise ValueError("The OptiX camera backend does not support shape_group")
+    model._bvh_query_row(shape_group)
+
+
 class SensorCamera:
     """Raytraced camera sensor that renders a Newton model.
 
@@ -230,6 +239,7 @@ class SensorCamera:
         load_textures: bool = True,
         backend: Literal["warp", "optix"] = "warp",
         deformable_surface_mode: DeformableSurfaceMode = DeformableSurfaceMode.BOTH,
+        shape_group: str | None = None,
     ):
         """Construct a camera sensor for a model.
 
@@ -294,6 +304,11 @@ class SensorCamera:
                 .. experimental::
                     This deformable-visual option may change without a formal
                     deprecation cycle.
+            shape_group: Shape group to render, which must be in the shape BVH (see
+                :attr:`ModelBuilder.BvhConfig.shape_groups <newton.ModelBuilder.BvhConfig.shape_groups>`), or
+                ``None`` for the shapes of the ``shape_flags`` of
+                :meth:`~newton.Model.bvh_build_shapes`. :meth:`set_shape_group` and :meth:`update` can
+                select other groups. Requires ``backend="warp"``; see :ref:`shape-groups`.
         """
         self.default_clear_data: ClearData = default_clear_data if default_clear_data is not None else ClearData()
         """Clear values used by :meth:`update` when its ``clear_data`` argument is ``None``."""
@@ -322,6 +337,7 @@ class SensorCamera:
 
         from ..render.render_context import RenderContext  # noqa: PLC0415
 
+        _check_shape_group(model, backend, shape_group)
         self._render_context = RenderContext(
             model,
             load_textures=load_textures,
@@ -331,6 +347,13 @@ class SensorCamera:
         self._bound = cameras is not None or sites is not None
         if self._bound:
             self._bind(cameras, sites, width, height, sample_count, clipping_range)
+
+        # Index of the shape group of each view, or of each world if unbound, in a list of the groups set so far.
+        self._shape_groups: list[str | None] = [shape_group]
+        self._shape_group_np = np.zeros(self.view_count if self._bound else max(model.world_count, 1), dtype=np.int32)
+        # Updated in place, so graphs captured earlier never read freed memory.
+        self._query_rows = wp.zeros(len(self._shape_group_np), dtype=wp.int32, device=model.device)
+        self._query_rows_np = np.zeros_like(self._shape_group_np)
 
     # ------------------------------------------------------------------
     # Bound sensors (model cameras and sites)
@@ -434,11 +457,43 @@ class SensorCamera:
         if not self._bound:
             raise RuntimeError("This operation requires a sensor constructed with cameras or sites")
 
-    def _views_matching(self, cameras) -> np.ndarray:
-        if cameras is None:
+    def _select_views(self, cameras, sites) -> np.ndarray:
+        """Return the views of the selected cameras or sites, or every view without a selection."""
+        self._require_bound()
+        if cameras is not None and sites is not None:
+            raise ValueError("cameras and sites are mutually exclusive")
+        if (cameras is not None and self._from_sites) or (sites is not None and not self._from_sites):
+            bound_to = "sites" if self._from_sites else "cameras"
+            raise ValueError(f"This sensor was constructed with {bound_to}; select its views with {bound_to}=")
+        selection = cameras if cameras is not None else sites
+        if selection is None:
             return np.arange(self.view_count)
-        frames = set(match_labels(self._frame_labels, cameras))
-        return np.flatnonzero(np.isin(self._view_frame_np, list(frames)))
+        frames = set(match_labels(self._frame_labels, selection))
+        views = np.flatnonzero(np.isin(self._view_frame_np, list(frames)))
+        if len(views) == 0:
+            raise ValueError("No views match the selection")
+        return views
+
+    def _sync_query_rows(self) -> None:
+        """Upload the shape group of each view or world if a group or the shape BVH changed."""
+        model = self._render_context.model
+        groups, inverse = np.unique(self._shape_group_np, return_inverse=True)
+        rows = np.array([model._bvh_query_row(self._shape_groups[group]) for group in groups], dtype=np.int32)[inverse]
+        if np.array_equal(rows, self._query_rows_np):
+            return
+        if self.device.is_capturing:
+            raise RuntimeError("The shape BVH was rebuilt; update the sensor once before capturing it in a graph.")
+        self._query_rows.assign(rows)
+        self._query_rows_np = rows
+
+    def _shape_group_kwargs(self, shape_group: str | None) -> dict[str, Any]:
+        """Return the shape selection of a render, limited to ``shape_group`` if it is given."""
+        if shape_group is not None:
+            return {"shape_group": shape_group}
+        if np.all(self._shape_group_np == self._shape_group_np[0]):
+            return {"shape_group": self._shape_groups[self._shape_group_np[0]]}
+        self._sync_query_rows()
+        return {"query_rows": self._query_rows, "query_rows_by_world": not self._bound}
 
     def _compute_pinhole_params(self, out: wp.array) -> None:
         model = self._render_context.model
@@ -518,15 +573,7 @@ class SensorCamera:
                 sensor constructed with ``sites``. With neither ``cameras`` nor
                 ``sites``, every view of the sensor is updated.
         """
-        self._require_bound()
-        if cameras is not None and sites is not None:
-            raise ValueError("cameras and sites are mutually exclusive")
-        if (cameras is not None and self._from_sites) or (sites is not None and not self._from_sites):
-            bound_to = "sites" if self._from_sites else "cameras"
-            raise ValueError(f"This sensor was constructed with {bound_to}; select its views with {bound_to}=")
-        views = self._views_matching(cameras if cameras is not None else sites)
-        if len(views) == 0:
-            raise ValueError("No views match the selection")
+        views = self._select_views(cameras, sites)
 
         expected = (self.height, self.width, self.sample_count, 2)
         self._validate_render_array("rays", rays, wp.vec3f, self.device)
@@ -546,6 +593,59 @@ class SensorCamera:
             self._sync_view_ray_tables()
         row = slot * self.height
         wp.copy(self._camera_rays[row : row + self.height], rays)
+
+    def set_shape_group(
+        self,
+        shape_group: str | None,
+        *,
+        cameras: str | list[str] | re.Pattern[str] | list[int] | None = None,
+        sites: str | list[str] | re.Pattern[str] | list[int] | None = None,
+        worlds: Sequence[int] | None = None,
+    ) -> None:
+        """Assign the shape group rendered by the selected cameras or sites in the selected worlds.
+
+        Without a selection, the whole sensor renders the group; see :ref:`shape-groups`. Call this before
+        capturing :meth:`update` in a CUDA graph, and capture the graph again after a later call. A call
+        during graph capture raises.
+
+        .. experimental::
+
+            This method may change without a formal deprecation cycle.
+
+        Args:
+            shape_group: Shape group to render, which must be in the shape BVH, or ``None`` for the
+                shapes of the ``shape_flags`` of :meth:`~newton.Model.bvh_build_shapes`. Requires the
+                Warp backend.
+            cameras: Model cameras to update, by label pattern or index, on a sensor constructed with
+                ``cameras``.
+            sites: Sites to update, by label pattern or index, on a sensor constructed with ``sites``.
+            worlds: Indices of the worlds to update, or ``None`` for every world.
+        """
+        if self.device.is_capturing:
+            raise RuntimeError("set_shape_group() cannot be called during graph capture")
+        model = self._render_context.model
+        _check_shape_group(model, self.backend, shape_group)
+
+        if self._bound or cameras is not None or sites is not None:
+            selected = np.zeros(self.view_count or 0, dtype=bool)
+            selected[self._select_views(cameras, sites)] = True
+            world = self.view_world.numpy()
+        else:
+            selected = np.ones(len(self._shape_group_np), dtype=bool)
+            world = np.arange(len(self._shape_group_np))
+        if worlds is not None:
+            worlds = np.asarray(worlds, dtype=np.int64).reshape(-1)
+            if np.any((worlds < 0) | (worlds >= model.world_count)):
+                raise ValueError(f"worlds must be in [0, {model.world_count}), got {worlds.tolist()}")
+            selected &= np.isin(world, worlds)
+            if not selected.any():
+                raise ValueError("No views match the selection")
+
+        if shape_group not in self._shape_groups:
+            self._shape_groups.append(shape_group)
+        self._shape_group_np[selected] = self._shape_groups.index(shape_group)
+        # Upload now, since a graph capture of the next update cannot.
+        self._sync_query_rows()
 
     def compute_view_transforms(self, state: State, *, out: wp.array[wp.transformf] | None = None) -> wp.array:
         """Compute the world-space pose of every view of a bound sensor.
@@ -1449,6 +1549,7 @@ class SensorCamera:
         render_config: RenderConfig | None = None,
         sync_deformables: bool = True,
         deformable_visuals: DeformableVisuals | None = None,
+        shape_group: str | None = None,
     ) -> None:
         """Render this camera sensor.
 
@@ -1518,6 +1619,9 @@ class SensorCamera:
                 Requires ``sync_deformables=True``; otherwise pass the buffers
                 to :meth:`sync_deformable_meshes` explicitly. Update or replay
                 supplied buffers before rendering; their freshness is not checked.
+            shape_group: Shape group in the shape BVH that every view renders in this call, so that cameras sharing a
+                sensor can render different groups. ``None`` renders the groups of :meth:`set_shape_group`
+                and the constructor, not the default shapes. Requires the Warp backend; see :ref:`shape-groups`.
 
         Raises:
             ValueError: If ``deformable_visuals`` is given with
@@ -1534,6 +1638,7 @@ class SensorCamera:
         render_context = self._render_context
         model = render_context.model
 
+        _check_shape_group(self._render_context.model, self.backend, shape_group)
         if not sync_deformables and deformable_visuals is not None:
             raise ValueError("deformable_visuals requires sync_deformables=True")
         if sync_deformables:
@@ -1554,6 +1659,7 @@ class SensorCamera:
                 world_indices=world_indices,
                 clear_data=clear_data,
                 render_config=render_config,
+                shape_group=shape_group,
             )
             return
         if camera_transforms is None or camera_rays is None:
@@ -1595,6 +1701,7 @@ class SensorCamera:
                 albedo_image=albedo_image,
                 clear_data=clear_data if clear_data is not None else self.default_clear_data,
                 config=render_config if render_config is not None else self.default_render_config,
+                **self._shape_group_kwargs(shape_group),
             )
 
     def _update_bound(
@@ -1606,6 +1713,7 @@ class SensorCamera:
         world_indices,
         clear_data,
         render_config,
+        shape_group,
         **outputs,
     ) -> None:
         render_context = self._render_context
@@ -1664,6 +1772,7 @@ class SensorCamera:
                 camera_rays=camera_rays,
                 world_indices=world_indices,
                 view_clip=view_clip,
+                **self._shape_group_kwargs(shape_group),
                 clear_data=clear_data if clear_data is not None else self.default_clear_data,
                 config=render_config if render_config is not None else self.default_render_config,
                 **ray_kwargs,

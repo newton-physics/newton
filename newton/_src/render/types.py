@@ -214,6 +214,8 @@ class RenderState:
     render_albedo: bool = False
     render_hdr_color: bool = False
     has_view_clip: bool = False
+    has_query_rows: bool = False
+    query_rows_by_world: bool = False
 
 
 @dataclass(unsafe_hash=True)

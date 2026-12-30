@@ -459,6 +459,9 @@ class RenderContext:
         view_ray_bundle: wp.array[wp.int32] | None = None,
         view_pinhole: wp.array[wp.vec4f] | None = None,
         view_clip: wp.array[wp.vec3f] | None = None,
+        shape_group: str | None = None,
+        query_rows: wp.array[wp.int32] | None = None,
+        query_rows_by_world: bool = False,
     ):
         """Raytrace the scene into the provided output images.
 
@@ -502,6 +505,11 @@ class RenderContext:
             hdr_color_image: Output linear HDR color buffer.
             config: Render settings for this render call. If ``None``, uses
                 default :class:`RenderConfig` settings.
+            shape_group: Shape group to render, or ``None`` for the shapes of the ``shape_flags`` of
+                :meth:`~newton.Model.bvh_build_shapes`. Requires ``backend="warp"``.
+            query_rows: Row of ``Model._bvh_query_shapes`` that each view renders, shape ``(view_count,)``,
+                instead of ``shape_group``.
+            query_rows_by_world: Whether ``query_rows`` is indexed by world instead, shape ``(world_count,)``.
         """
         model = self.model
         optix = None
@@ -534,6 +542,7 @@ class RenderContext:
         if sample_count > 1 and anti_aliasing == AntiAliasing.NONE:
             raise ValueError("anti_aliasing must be SSAA or MSAA for camera_rays with more than one sample")
 
+        query_shapes = None
         if optix is not None:
             has_shapes = optix.has_instances or bool(optix.planes)
         else:
@@ -542,6 +551,13 @@ class RenderContext:
                     "Shape BVH is missing. ModelBuilder.finalize() builds it for finalized models; "
                     "call model.bvh_build_shapes(state) for manually populated models."
                 )
+            if model.shape_count > 0:
+                query_shapes = model._bvh_query_shapes
+                if query_rows is None:
+                    row = model._bvh_query_row(shape_group)
+                    # Warp cannot slice the rows of an empty BVH, which the kernel never reads.
+                    if model.bvh_shape_count_enabled > 0:
+                        query_shapes = query_shapes[row : row + 1]
             has_shapes = model.bvh_shape_count_enabled > 0
             if has_shapes and (model.bvh_shapes is None or model.bvh_shapes_group_roots is None):
                 raise RuntimeError("Shape BVH is incomplete; rebuild it with model.bvh_build_shapes(state).")
@@ -578,6 +594,8 @@ class RenderContext:
             self._render_state.render_albedo = albedo_image is not None
             self._render_state.render_hdr_color = hdr_color_image is not None
             self._render_state.has_view_clip = view_clip is not None
+            self._render_state.has_query_rows = query_rows is not None
+            self._render_state.query_rows_by_world = query_rows_by_world
 
             # One view per camera transform; independent of the model world count.
             view_count = camera_transforms.shape[0]
@@ -711,7 +729,8 @@ class RenderContext:
                     optix.id if optix is not None else (model.bvh_shapes.id if model.bvh_shapes is not None else 0),
                     model.bvh_shapes_group_roots if optix is None else optix.world_planes.flatten(),
                     # Shapes
-                    model._bvh_shape_active_leaves if optix is None else None,
+                    query_shapes,
+                    query_rows,
                     self._get_shape_render_type(),  # HFIELD and CONVEX_MESH remapped to MESH
                     model.shape_scale,
                     model.shape_color,
