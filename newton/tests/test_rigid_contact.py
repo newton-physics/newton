@@ -786,6 +786,36 @@ def _make_penalty_friction_model(device, *, requires_grad=False):
     return builder.finalize(device=device, requires_grad=requires_grad)
 
 
+def test_penalty_static_shape_margin(test, device):
+    """Push a ball off a static shape's effective surface, which includes its radius and margin."""
+    ke = 1.0e5
+    radius = 0.1
+    penetration = 1.0e-3
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    builder.default_shape_cfg.ke = ke
+    margin_cfg = builder.default_shape_cfg.copy()
+    margin_cfg.margin = 0.05
+    builder.add_shape_sphere(-1, xform=wp.transform((0.0, 0.0, 0.0)), radius=0.5)
+    builder.add_shape_capsule(-1, xform=wp.transform((3.0, 0.0, 0.0)), radius=0.3, half_height=0.2)
+    builder.add_shape_box(-1, xform=wp.transform((6.0, 0.0, 0.0)), hx=0.5, hy=0.5, hz=0.45, cfg=margin_cfg)
+    for x in (0.0, 3.0, 6.0):
+        body = builder.add_body(xform=wp.transform((x, 0.0, 0.5 + radius - penetration)))
+        builder.add_shape_sphere(body, radius=radius)
+    model = builder.finalize(device=device)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state_in, state_out = model.state(), model.state()
+    pipeline.collide(state_in, contacts)
+    test.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 3)
+    dt = 1.0e-4
+    for solver_type in (newton.solvers.SolverSemiImplicit, newton.solvers.SolverFeatherstone):
+        with test.subTest(solver=solver_type.__name__):
+            solver_type(model).step(state_in, state_out, None, contacts, dt)
+            force = model.body_mass.numpy()[:, None] * state_out.body_qd.numpy()[:, :3] / dt
+            expected = np.tile([0.0, 0.0, ke * penetration], (3, 1))
+            np.testing.assert_allclose(force, expected, atol=1.0e-2, rtol=1.0e-3)
+
+
 def test_penalty_friction_force_and_gradient(test, device, deterministic):
     """Bound rigid friction by Coulomb and differentiate the viscous response at rest.
 
@@ -1145,6 +1175,9 @@ class TestRigidContact(unittest.TestCase):
                 np.testing.assert_allclose(local, np.broadcast_to(local[:1], local.shape), rtol=0, atol=1e-7)
 
 
+add_function_test(
+    TestRigidContact, "test_penalty_static_shape_margin", test_penalty_static_shape_margin, devices=devices
+)
 for deterministic in (False, True):
     add_function_test(
         TestRigidContact,

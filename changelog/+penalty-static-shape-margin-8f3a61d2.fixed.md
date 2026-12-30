@@ -1,0 +1,1 @@
+Fix `SolverSemiImplicit` and `SolverFeatherstone` ignoring the radius and `margin` of static shapes in rigid contacts. Bodies no longer sink into static spheres and capsules, and they rest on the margin of every static shape.
