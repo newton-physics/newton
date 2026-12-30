@@ -1607,6 +1607,14 @@ def _solve_sparse_with_bilateral_schur_complement(
         response_block_dim = 1
         response_tasks_per_world = 0
         response_dim = path.size.num_worlds
+        # The tiled solve uses the symbolic tile mask directly. Only fallback worlds need row starts.
+        use_tiled_response = (
+            joint_blocks is None
+            and enable_compact_schur
+            and use_permutation
+            and path.bilateral_solver.block_size == 32
+            and path.size.num_worlds < 2048
+        )
         if path.device.is_cuda and joint_blocks is None:
             response_kernel = _solve_bilateral_unilateral_response_cooperative
             # Pack independent warp workers to avoid limiting occupancy to one warp per block.
@@ -1627,6 +1635,9 @@ def _solve_sparse_with_bilateral_schur_complement(
                             path.bilateral_solver.tile_pattern_offsets,
                             path.bilateral_solver.tile_pattern,
                             path.bilateral_solver.block_size,
+                            problem.data.dim,
+                            state.bilateral_response_stride,
+                            use_tiled_response,
                         ]
                         if use_permutation
                         else []
@@ -1661,13 +1672,6 @@ def _solve_sparse_with_bilateral_schur_complement(
             )
         # Small batches need more independent column groups; wider tiles amortize
         # factor loads in larger batches. Very large batches use scalar columns.
-        use_tiled_response = (
-            joint_blocks is None
-            and enable_compact_schur
-            and use_permutation
-            and path.bilateral_solver.block_size == 32
-            and path.size.num_worlds < 2048
-        )
         if use_tiled_response:
             response_width = 4 if path.size.num_worlds <= 16 else _RESPONSE_WIDTH
             wp.launch(

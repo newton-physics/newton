@@ -71,8 +71,11 @@ def _set_joint_follower_body_state(
     X_Fj = model_joint_X_Fj[jid]
 
     # Retrieve the current state of the Base body
-    p_B = state_body_q_i[bid_B]
-    u_B = state_body_u_i[bid_B]
+    p_B = wp.transform_identity()
+    u_B = wp.spatial_vectorf(0.0)
+    if bid_B >= 0:
+        p_B = state_body_q_i[bid_B]
+        u_B = state_body_u_i[bid_B]
 
     # Extract the position and orientation of the Base body
     r_B = wp.transform_get_translation(p_B)
@@ -84,10 +87,7 @@ def _set_joint_follower_body_state(
     omega_B = wp.spatial_bottom(u_B)
 
     # Define the joint rotation offset
-    q_x_j = Q_X_J
-    theta_y_j = 0.0
-    theta_z_j = 0.0
-    j_dR_j = wp.vec3f(q_x_j, theta_y_j, theta_z_j)  # Joint offset as rotation vector
+    j_dR_j = wp.vec3f(Q_X_J, 0.0, 0.0)
     q_jq = quat_exp(j_dR_j)  # Joint offset as rotation quaternion
     R_jq = wp.quat_to_matrix(q_jq)  # Joint offset as rotation matrix
 

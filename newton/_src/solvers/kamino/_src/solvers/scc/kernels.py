@@ -582,13 +582,18 @@ def _find_bilateral_factor_row_start_rcm(
     tpo: wp.array[int32],
     pattern: wp.array[int32],
     block_size: int32,
+    problem_dim: wp.array[int32],
+    response_stride: wp.array[int32],
+    skip_compact: wp.bool,
 ):
     """Use the filled RCM tile mask to accelerate the exact leading-zero scan."""
     wid, row = wp.tid()
-    factor = factor_storage[wid]
     n = njc[wid]
     if row >= n:
         return
+    if skip_compact and _compact_schur_fits(n, problem_dim[wid] - n, response_stride[wid]):
+        return
+    factor = factor_storage[wid]
     tiles = (n + block_size - 1) // block_size
     tile_offset = tpo[wid] + (row // block_size) * tiles
     first = int32(0)

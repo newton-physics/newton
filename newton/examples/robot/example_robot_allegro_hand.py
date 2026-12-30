@@ -207,6 +207,8 @@ class Example:
 
     def capture(self):
         self.graph = None
+        if not self.solver.is_notify_model_changed_graphable(ModelFlags.JOINT_PROPERTIES):
+            return
         with wp.ScopedCapture() as capture:
             self.simulate()
         self.graph = capture.graph
