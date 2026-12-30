@@ -930,6 +930,7 @@ def intersect_ray(
     enable_global_world: bool = True,
     out_dist: wp.array[float] | None = None,
     out_shape_id: wp.array[wp.int32] | None = None,
+    out_face_id: wp.array[wp.int32] | None = None,
     out_normal: wp.array[wp.vec3] | None = None,
     fast_math: bool = True,
     backend: Literal["warp", "optix"] = "warp",
@@ -950,7 +951,7 @@ def intersect_ray(
     which are accessible from every world. A ray whose world is ``-1`` is cast
     against the global world only.
 
-    ``out_dist``, ``out_shape_id`` and ``out_normal`` are optional outputs.
+    ``out_dist``, ``out_shape_id``, ``out_face_id`` and ``out_normal`` are optional outputs.
     Pass ``None`` to skip writing a channel.
 
     Args:
@@ -968,6 +969,8 @@ def intersect_ray(
         enable_global_world: Whether to enable global world raycasting.
         out_dist: Optional output hit distances [m], shape [num_rays]. ``-1`` on miss.
         out_shape_id: Optional output hit shape indices, shape [num_rays]. ``-1`` on miss.
+        out_face_id: Optional output triangle indices within the winning mesh or convex mesh,
+            shape [num_rays]. ``-1`` on miss or for other shapes, including heightfields.
         out_normal: Optional output hit normals, shape [num_rays, 3].
         fast_math: Whether to compile the intersection kernel with fast math enabled.
         backend: ``"warp"`` traverses :attr:`~newton.Model.bvh_shapes`; ``"optix"``
@@ -999,6 +1002,7 @@ def intersect_ray(
             enable_global_world=enable_global_world,
             out_dist=out_dist,
             out_shape_id=out_shape_id,
+            out_face_id=out_face_id,
             out_normal=out_normal,
             fast_math=fast_math,
         )
@@ -1011,11 +1015,14 @@ def intersect_ray(
                 out_dist.fill_(-1.0)
             if out_shape_id is not None:
                 out_shape_id.fill_(-1)
+            if out_face_id is not None:
+                out_face_id.fill_(-1)
             if out_normal is not None:
                 out_normal.zero_()
-        elif out_dist is not None or out_shape_id is not None or out_normal is not None:
+        elif out_dist is not None or out_shape_id is not None or out_face_id is not None or out_normal is not None:
             write_dist = out_dist is not None
             write_shape_id = out_shape_id is not None
+            write_face_id = out_face_id is not None
             write_normal = out_normal is not None
 
             @wp.kernel(enable_backward=False, module="unique")
@@ -1023,6 +1030,7 @@ def intersect_ray(
                 ray_count: wp.array[wp.int32],
                 out_dist: wp.array[float],
                 out_shape_id: wp.array[wp.int32],
+                out_face_id: wp.array[wp.int32],
                 out_normal: wp.array[wp.vec3],
             ):
                 rayid = wp.tid()
@@ -1032,6 +1040,8 @@ def intersect_ray(
                     out_dist[rayid] = -1.0
                 if wp.static(write_shape_id):
                     out_shape_id[rayid] = -1
+                if wp.static(write_face_id):
+                    out_face_id[rayid] = -1
                 if wp.static(write_normal):
                     out_normal[rayid] = wp.vec3(0.0)
 
@@ -1039,7 +1049,7 @@ def intersect_ray(
                 kernel=_empty_intersect_ray_kernel,
                 dim=ray_origins.shape[0],
                 inputs=[ray_count],
-                outputs=[out_dist, out_shape_id, out_normal],
+                outputs=[out_dist, out_shape_id, out_face_id, out_normal],
                 device=model.device,
             )
         return
@@ -1054,6 +1064,7 @@ def intersect_ray(
 
     write_dist = out_dist is not None
     write_shape_id = out_shape_id is not None
+    write_face_id = out_face_id is not None
     write_normal = out_normal is not None
     has_ray_count = ray_count is not None
 
@@ -1072,6 +1083,7 @@ def intersect_ray(
         ray_count: wp.array[wp.int32],
         out_dist: wp.array[float],
         out_shape_id: wp.array[wp.int32],
+        out_face_id: wp.array[wp.int32],
         out_normal: wp.array[wp.vec3],
     ):
         rayid = wp.tid()
@@ -1084,6 +1096,8 @@ def intersect_ray(
 
         min_dist = float(MAXVAL)
         min_shape_id = wp.int32(-1)
+        if wp.static(write_face_id):
+            min_face_id = wp.int32(-1)
         min_normal = wp.vec3(0.0)
 
         # Pass 0 queries the ray's own world; pass 1 the global world shared by all.
@@ -1101,13 +1115,14 @@ def intersect_ray(
                 if bvh_shape_enabled[bvh_shape_id] != BVH_SHAPE_INACTIVE:
                     shape_id = wp.int32(bvh_shape_enabled[bvh_shape_id])
                     geom_type = shape_type[shape_id]
+                    hit_face_id = wp.int32(-1)
 
                     if geom_type == GeoType.MESH or geom_type == GeoType.CONVEX_MESH or geom_type == GeoType.HFIELD:
                         geom_to_world = shape_transform_world[shape_id]
                         ray_origin_local, ray_direction_local = map_ray_to_local(
                             geom_to_world, origin, direction, shape_scale[shape_id]
                         )
-                        hit_dist, hit_normal_local, _u, _v, _face = ray_intersect_mesh(
+                        hit_dist, hit_normal_local, _u, _v, hit_face_id = ray_intersect_mesh(
                             ray_origin_local,
                             ray_direction_local,
                             shape_scale[shape_id],
@@ -1130,12 +1145,19 @@ def intersect_ray(
                     if hit_dist >= 0.0 and hit_dist < min_dist:
                         min_dist = hit_dist
                         min_shape_id = shape_id
+                        if wp.static(write_face_id):
+                            if geom_type == GeoType.MESH or geom_type == GeoType.CONVEX_MESH:
+                                min_face_id = hit_face_id
+                            else:
+                                min_face_id = -1
                         min_normal = hit_normal
 
         if wp.static(write_dist):
             out_dist[rayid] = wp.where(min_shape_id < 0, -1.0, min_dist)
         if wp.static(write_shape_id):
             out_shape_id[rayid] = min_shape_id
+        if wp.static(write_face_id):
+            out_face_id[rayid] = min_face_id
         if wp.static(write_normal):
             out_normal[rayid] = min_normal
 
@@ -1158,6 +1180,7 @@ def intersect_ray(
         outputs=[
             out_dist,
             out_shape_id,
+            out_face_id,
             out_normal,
         ],
         device=model.device,
