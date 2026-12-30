@@ -12099,6 +12099,56 @@ class TestActuatorDefaultKpKv(unittest.TestCase):
     class defaults) omitted the kp/kv attribute.
     """
 
+    def test_explicit_range_overrides_inherited_inheritrange(self):
+        """Keep a range set after an inherited inheritrange, as MuJoCo does."""
+        import mujoco
+
+        mjcf = """<mujoco>
+            <default>
+                <default class="pos">
+                    <position inheritrange="1"/>
+                    <default class="pos_range">
+                        <position ctrlrange="-0.3 0.3"/>
+                    </default>
+                </default>
+                <default class="intv">
+                    <intvelocity actrange="-0.1 0.1"/>
+                    <default class="intv_inherit">
+                        <intvelocity inheritrange="1"/>
+                        <default class="intv_range">
+                            <intvelocity actrange="-0.4 0.4"/>
+                        </default>
+                    </default>
+                </default>
+            </default>
+            <worldbody>
+                <body>
+                    <joint name="j" range="-1 1"/>
+                    <geom type="sphere" size="0.1"/>
+                </body>
+            </worldbody>
+            <actuator>
+                <position joint="j" class="pos" ctrlrange="-0.2 0.2"/>
+                <position joint="j" class="pos_range"/>
+                <position joint="j" class="pos"/>
+                <position joint="j" class="pos" ctrlrange="0 0"/>
+                <intvelocity joint="j" class="intv_inherit" actrange="-0.2 0.2"/>
+                <intvelocity joint="j" class="intv_range"/>
+                <intvelocity joint="j" class="intv_inherit"/>
+                <intvelocity joint="j" class="intv" inheritrange="1"/>
+            </actuator>
+        </mujoco>"""
+        expected = mujoco.MjModel.from_xml_string(mjcf)
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf, ctrl_direct=True)
+        actual = SolverMuJoCo(builder.finalize(device="cpu"), use_mujoco_cpu=True).mj_model
+
+        for field in ("ctrlrange", "actrange"):
+            with self.subTest(field=field):
+                np.testing.assert_allclose(
+                    getattr(actual, f"actuator_{field}"), getattr(expected, f"actuator_{field}"), atol=1e-7
+                )
+
     def test_position_actuator_default_kp(self):
         """Position actuator without explicit kp must use kp=1."""
         mjcf = """<?xml version="1.0" ?>
