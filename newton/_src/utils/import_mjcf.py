@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import warnings
@@ -73,6 +74,10 @@ _ACTUATOR_SHORTCUT_DEFAULTS = {
         "mujoco:actuator_biastype": 2,  # muscle
     },
     "intvelocity": {"mujoco:actuator_biastype": 1, "mujoco:actuator_dyntype": 1},
+    "cylinder": {
+        "mujoco:actuator_dyntype": 2,  # filter
+        "mujoco:actuator_biastype": 1,  # affine
+    },
     "damper": {
         "mujoco:actuator_gaintype": 1,  # affine
         "mujoco:actuator_biastype": 0,  # none
@@ -4929,6 +4934,15 @@ def parse_mjcf(
                 gainprm = vec10(*muscle_params, 0.0)
                 biasprm = vec10(*muscle_params, 0.0)
 
+            elif actuator_type == "cylinder":
+                timeconst = parse_float(merged_attrib, "timeconst", 1.0)
+                area = parse_float(merged_attrib, "area", 1.0)
+                diameter = parse_float(merged_attrib, "diameter", -1.0)
+                if diameter >= 0.0:
+                    area = math.pi / 4.0 * diameter * diameter
+                gainprm = vec10(area, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+                biasprm = _parse_actuator_parameters(merged_attrib.get("bias", "0"))
+
             elif actuator_type == "damper":
                 kv = parse_float(merged_attrib, "kv", 1.0)
                 gainprm = vec10(0.0, 0.0, -kv, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
@@ -4962,6 +4976,8 @@ def parse_mjcf(
                 parsing_mode="mjcf",
                 context={"actuator_name": act_name},
             )
+            if actuator_type == "cylinder":
+                parsed_attrs["mujoco:actuator_dynprm"] = vec10(timeconst, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
             if actuator_type == "muscle":
                 parsed_attrs["mujoco:actuator_dynprm"] = vec10(
                     float(timeconst[0]), float(timeconst[1]), tausmooth, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0

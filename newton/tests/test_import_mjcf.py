@@ -1204,6 +1204,30 @@ class TestImportMjcfBasic(unittest.TestCase):
         self.assertTrue(collision_flags & ShapeFlags.COLLIDE_SHAPES)
         self.assertTrue(collision_flags & ShapeFlags.VISIBLE)
 
+    def test_cylinder_actuator_is_imported(self):
+        """<cylinder> becomes a filtered actuator with MuJoCo's area, time constant and bias."""
+        builder = newton.ModelBuilder()
+        newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+        builder.add_mjcf("""
+<mujoco>
+    <default><cylinder timeconst="0.3"/></default>
+    <worldbody>
+        <body><joint name="j" axis="0 1 0"/><geom size="0.1"/></body>
+    </worldbody>
+    <actuator>
+        <cylinder joint="j" area="2" bias="1 2 3"/>
+        <cylinder joint="j" area="7" diameter="0.5"/>
+    </actuator>
+</mujoco>
+""")
+        mujoco_attrs = builder.finalize().mujoco
+        self.assertEqual(len(mujoco_attrs.actuator_gainprm), 2)
+        np.testing.assert_allclose(mujoco_attrs.actuator_gainprm.numpy()[:, 0], [2.0, np.pi / 16.0], rtol=1e-6)
+        np.testing.assert_allclose(mujoco_attrs.actuator_biasprm.numpy()[0, :3], [1.0, 2.0, 3.0])
+        np.testing.assert_allclose(mujoco_attrs.actuator_dynprm.numpy()[:, 0], [0.3, 0.3])
+        np.testing.assert_array_equal(mujoco_attrs.actuator_dyntype.numpy(), [2, 2])
+        np.testing.assert_array_equal(mujoco_attrs.actuator_biastype.numpy(), [1, 1])
+
     def test_massless_fixed_root_default_preserves_topology(self):
         builder = newton.ModelBuilder()
         builder.add_mjcf(MASSLESS_FIXED_ROOT_WITH_INTERNAL_FIXED_MJCF)
