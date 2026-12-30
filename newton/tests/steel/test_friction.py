@@ -2070,6 +2070,23 @@ class TestFrictionPatchHistory(unittest.TestCase):
         np.testing.assert_allclose(patches.view.phi.numpy()[:2], 0.8 * before, atol=1.0e-7)
         self.assertTrue((patches.current.source.numpy()[:2] >= 0).all())
 
+    def test_short_anchor_span_does_not_extrapolate_twist_to_a_far_contact(self):
+        """Carry translation only to a contact far beyond a short anchor span instead of amplifying its noise."""
+        # Two anchors 0.1 mm apart whose histories differ by 1 um. A new contact 0.2 m away would take
+        # 2000 times that difference as twist; a card-house apex collapsed under the 1 mm such an anchor pulled.
+        model, state, contacts, patches = _patch_fixture([[0.0999, 0, 0], [0.1, 0, 0]])
+        self.assertEqual(int(np.count_nonzero(patches.current.valid.numpy()[:2])), 2)
+        patches.store(state)
+        displacement = patches.previous.displacement.numpy()
+        displacement[:2] = [[0, 1.0e-6, 0], [0, 0, 0]]
+        patches.previous.displacement.assign(displacement)
+        points = np.array([[-0.1, 0, 0], [0.1, 0, 0]], dtype=np.float32)
+        contacts.rigid_contact_point0.assign(points)
+        contacts.rigid_contact_point1.assign(points)
+        patches.build(model, state, contacts, shape_material_mu=model.shape_material_mu)
+        np.testing.assert_array_equal(patches.current.source.numpy()[:2], [0, 1])
+        self.assertLessEqual(float(np.abs(patches.current.displacement.numpy()[:2]).max()), 1.0e-6)
+
     def test_coincident_contacts_use_one_anchor(self):
         """Reject duplicate witnesses that would create two coincident friction constraints."""
         _, _, _, patches = _patch_fixture([[0, 0, 0]] * 4)
