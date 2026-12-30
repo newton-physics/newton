@@ -471,7 +471,7 @@ def test_featherstone_mimic_determinism(test, device):
     _run_isolated(test, "_check_featherstone_mimic_determinism", str(device))
 
 
-def _build_rigid_pile(device, requires_grad=False):
+def _build_rigid_pile(device, requires_grad=False, *, color=False):
     builder = newton.ModelBuilder()
     builder.add_ground_plane()
     rng = np.random.default_rng(42)
@@ -489,10 +489,14 @@ def _build_rigid_pile(device, requires_grad=False):
                     builder.add_shape_box(body, hx=half, hy=half, hz=half)
                 else:
                     builder.add_shape_sphere(body, radius=half)
+    if color:
+        builder.color()
     return builder.finalize(device=device, requires_grad=requires_grad)
 
 
 def _make_rigid_solver(model, solver_name):
+    if solver_name == "vbd":
+        return newton.solvers.SolverVBD(model, iterations=4, deterministic=DETERMINISTIC_MODE)
     if solver_name == "xpbd":
         return newton.solvers.SolverXPBD(model, iterations=4, deterministic=DETERMINISTIC_MODE)
     if solver_name == "semi_implicit":
@@ -503,7 +507,7 @@ def _make_rigid_solver(model, solver_name):
 
 
 def _run_rigid_pile_rollout(device, solver_name, use_graph):
-    model = _build_rigid_pile(device)
+    model = _build_rigid_pile(device, color=solver_name == "vbd")
     solver = _make_rigid_solver(model, solver_name)
     pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
@@ -1150,8 +1154,8 @@ for solver_name in ("xpbd", "semi_implicit", "vbd"):
         check_output=False,
     )
 
-for solver_name in ("xpbd", "semi_implicit", "featherstone"):
-    for use_graph in (False, True):
+for solver_name in ("xpbd", "semi_implicit", "featherstone", "vbd"):
+    for use_graph in (True,) if solver_name == "vbd" else (False, True):
         add_function_test(
             TestSolverDeterminism,
             f"test_rigid_pile_determinism_{solver_name}{'_graph' if use_graph else ''}",
