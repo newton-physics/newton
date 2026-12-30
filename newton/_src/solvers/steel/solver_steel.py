@@ -10680,6 +10680,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 inputs=[
                     model.articulation_start,
                     self._articulation_joint_end,
+                    model._fk_joint_order,
                     model.joint_type,
                     model.joint_parent,
                     model.joint_child,
@@ -10763,6 +10764,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         common_inputs = [
             model.articulation_start,
             self._articulation_joint_end,
+            model._fk_joint_order,
         ]
         tau_inputs = [
             model.joint_type,
@@ -10879,7 +10881,7 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     def _launch_tree_tau(self, tau_inputs: list, state_aug: State) -> None:
         """Run the inverse-dynamics backward pass over independent branches."""
-        # tau_inputs follows the eval_rigid_tau signature after the joint range arrays:
+        # tau_inputs follows the eval_rigid_tau signature after the joint range and order arrays:
         # joint_type, joint_parent, joint_child, joint_articulation, ...
         joint_type, _joint_parent, *rest = tau_inputs
         plan = self._tree_plan
@@ -13145,6 +13147,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 inputs=[
                     model.articulation_start,
                     self._articulation_joint_end,
+                    model._fk_joint_order,
                     model.joint_type,
                     model.joint_parent,
                     model.joint_child,

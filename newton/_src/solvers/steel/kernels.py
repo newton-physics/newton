@@ -1107,6 +1107,7 @@ def compute_link_velocity(
 def eval_rigid_fk_id(
     articulation_start: wp.array[int],
     articulation_joint_end: wp.array[int],
+    joint_order: wp.array[int],
     joint_type: wp.array[int],
     joint_parent: wp.array[int],
     joint_child: wp.array[int],
@@ -1152,7 +1153,8 @@ def eval_rigid_fk_id(
     start = articulation_start[index]
     end = articulation_joint_end[index]
 
-    for i in range(start, end):
+    for slot in range(start, end):
+        i = joint_order[slot] if joint_order else slot
         compute_link_transform(
             i,
             joint_type,
@@ -1183,7 +1185,8 @@ def eval_rigid_fk_id(
     cached_child = int(-1)
     cached_v_s = wp.spatial_vector()
     cached_a_s = wp.spatial_vector()
-    for i in range(start, end):
+    for slot in range(start, end):
+        i = joint_order[slot] if joint_order else slot
         parent = joint_parent[i]
         child = joint_child[i]
         gravity_s = body_gravity_scale[child] * gravity[body_world[child]]
@@ -1233,6 +1236,7 @@ def eval_rigid_fk_id(
 def eval_rigid_fk_kinematics(
     articulation_start: wp.array[int],
     articulation_joint_end: wp.array[int],
+    joint_order: wp.array[int],
     joint_type: wp.array[int],
     joint_parent: wp.array[int],
     joint_child: wp.array[int],
@@ -1272,7 +1276,8 @@ def eval_rigid_fk_kinematics(
     start = articulation_start[index]
     end = articulation_joint_end[index]
 
-    for i in range(start, end):
+    for slot in range(start, end):
+        i = joint_order[slot] if joint_order else slot
         compute_link_transform(
             i,
             joint_type,
@@ -1300,7 +1305,8 @@ def eval_rigid_fk_kinematics(
     cached_child = int(-1)
     cached_v_s = wp.spatial_vector()
     cached_a_s = wp.spatial_vector()
-    for i in range(start, end):
+    for slot in range(start, end):
+        i = joint_order[slot] if joint_order else slot
         parent = joint_parent[i]
         child = joint_child[i]
         parent_v_s = wp.spatial_vector()
@@ -1967,6 +1973,7 @@ def accumulate_articulation_tau(
     index: int,
     articulation_start: wp.array[int],
     articulation_joint_end: wp.array[int],
+    joint_order: wp.array[int],
     joint_type: wp.array[int],
     joint_parent: wp.array[int],
     joint_child: wp.array[int],
@@ -1999,8 +2006,8 @@ def accumulate_articulation_tau(
 
     # compute joint forces
     for offset in range(count):
-        # for backwards traversal
-        i = end - offset - 1
+        slot = end - offset - 1
+        i = joint_order[slot] if joint_order else slot
 
         type = joint_type[i]
         parent = joint_parent[i]
@@ -2051,6 +2058,7 @@ def accumulate_articulation_tau(
 def eval_rigid_tau(
     articulation_start: wp.array[int],
     articulation_joint_end: wp.array[int],
+    joint_order: wp.array[int],
     joint_type: wp.array[int],
     joint_parent: wp.array[int],
     joint_child: wp.array[int],
@@ -2082,6 +2090,7 @@ def eval_rigid_tau(
         wp.tid(),
         articulation_start,
         articulation_joint_end,
+        joint_order,
         joint_type,
         joint_parent,
         joint_child,
@@ -3432,6 +3441,7 @@ def eval_post_solve_parent_wrenches(
 def eval_rigid_tau_and_augmented_drives(
     articulation_start: wp.array[int],
     articulation_joint_end: wp.array[int],
+    joint_order: wp.array[int],
     articulation_H_rows: wp.array[int],
     joint_type: wp.array[int],
     joint_parent: wp.array[int],
@@ -3477,6 +3487,7 @@ def eval_rigid_tau_and_augmented_drives(
         articulation,
         articulation_start,
         articulation_joint_end,
+        joint_order,
         joint_type,
         joint_parent,
         joint_child,
