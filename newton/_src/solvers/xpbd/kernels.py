@@ -1769,6 +1769,48 @@ def compute_contact_constraint_delta(
 
 
 @wp.func
+def solve_anchor_regularized(A: wp.mat33, b: wp.vec3) -> wp.vec3:
+    """Solve a normalized 3x3 anchor system with Gaussian elimination and partial pivoting."""
+    a = A
+    y = b
+    for k in range(3):
+        pivot = k
+        largest = wp.abs(a[k, k])
+        for i in range(k + 1, 3):
+            if wp.abs(a[i, k]) > largest:
+                largest = wp.abs(a[i, k])
+                pivot = i
+
+        # Normalized regularized systems should have pivots at least near the regularization.
+        # Negating the comparison also rejects NaN.
+        if not (largest > 1.0e-12 and largest < 3.0e38):
+            return wp.vec3(0.0)
+
+        if pivot != k:
+            for j in range(3):
+                tmp = a[k, j]
+                a[k, j] = a[pivot, j]
+                a[pivot, j] = tmp
+            tmp_y = y[k]
+            y[k] = y[pivot]
+            y[pivot] = tmp_y
+
+        for i in range(k + 1, 3):
+            factor = a[i, k] / a[k, k]
+            for j in range(k + 1, 3):
+                a[i, j] = a[i, j] - factor * a[k, j]
+            y[i] = y[i] - factor * y[k]
+
+    x = wp.vec3(0.0)
+    for k in range(2, -1, -1):
+        value = y[k]
+        for j in range(k + 1, 3):
+            value -= a[k, j] * x[j]
+        x[k] = value / a[k, k]
+    return x
+
+
+@wp.func
 def compute_anchor_block_correction(
     err: wp.vec3,
     tf_a: wp.transform,
@@ -1824,7 +1866,7 @@ def compute_anchor_block_correction(
     # per-axis diagonal updates, which can amplify the anchor error for strongly anisotropic K.
     reg = 1.0e-6
     K_reg = K_norm + wp.mat33(reg, 0.0, 0.0, 0.0, reg, 0.0, 0.0, 0.0, reg)
-    return -(wp.inverse(K_reg) * err) * (inv_trace / dt)
+    return -solve_anchor_regularized(K_reg, err) * (inv_trace / dt)
 
 
 @wp.func

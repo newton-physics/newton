@@ -3410,6 +3410,54 @@ def test_xpbd_anchor_block_solve_with_linear_compliance(test: TestSolverXPBD, de
     test.assertLessEqual(_total_mechanical_energy(model, state_0) - e0, 0.1)
 
 
+@wp.kernel
+def _regularized_anchor_correction(inverse_inertia: wp.mat33, out: wp.array[wp.vec3]):
+    out[0] = xpbd_kernels.compute_anchor_block_correction(
+        wp.vec3(1.0, 1.0, 1.0),
+        wp.transform_identity(),
+        wp.transform_identity(),
+        1.0,
+        0.0,
+        inverse_inertia,
+        wp.mat33(0.0),
+        wp.vec3(1.0, -1.0, 0.0),
+        wp.vec3(0.0),
+        0.0,
+        0.01,
+    )
+
+
+def test_xpbd_regularized_anchor_residual(test: TestSolverXPBD, device):
+    a = np.array([1.0, 1.0, -2.0])
+    lever = np.array([1.0, -1.0, 0.0])
+    inverse_inertia = (np.eye(3) + 1.0e7 * np.outer(a, a)).astype(np.float32)
+    dt = 0.01
+    error = np.ones(3)
+    out = wp.zeros(1, dtype=wp.vec3, device=device)
+    wp.launch(
+        _regularized_anchor_correction,
+        dim=1,
+        inputs=[wp.mat33(*inverse_inertia.flatten())],
+        outputs=[out],
+        device=device,
+    )
+    impulse = out.numpy()[0].astype(np.float64)
+    test.assertTrue(np.all(np.isfinite(impulse)))
+
+    skew = np.array([[0.0, -lever[2], lever[1]], [lever[2], 0.0, -lever[0]], [-lever[1], lever[0], 0.0]])
+    K = np.eye(3) - skew @ inverse_inertia.astype(np.float64) @ skew
+    test.assertLessEqual(np.linalg.det(K / np.trace(K)), 1.0e-12)
+
+    regularization = 1.0e-6 * np.trace(K) * np.eye(3)
+    expected = -np.linalg.solve(K + regularization, error) / dt
+    np.testing.assert_allclose(impulse, expected, rtol=0.02, atol=1.0e-10)
+
+    residual = error + dt * K @ impulse
+    regularized_residual = residual + dt * regularization @ impulse
+    test.assertLess(np.linalg.norm(regularized_residual), 1.0e-3)
+    test.assertLess(np.linalg.norm(residual), 0.01)
+
+
 add_function_test(
     TestSolverXPBD,
     "test_xpbd_anisotropic_revolute_chain_energy_stability",
@@ -3430,6 +3478,15 @@ add_function_test(
     TestSolverXPBD,
     "test_xpbd_anchor_block_solve_with_linear_compliance",
     test_xpbd_anchor_block_solve_with_linear_compliance,
+    devices=devices,
+    check_output=False,
+)
+
+
+add_function_test(
+    TestSolverXPBD,
+    "test_xpbd_regularized_anchor_residual",
+    test_xpbd_regularized_anchor_residual,
     devices=devices,
     check_output=False,
 )
