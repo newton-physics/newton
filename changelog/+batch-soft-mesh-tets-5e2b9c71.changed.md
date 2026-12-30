@@ -1,0 +1,1 @@
+Speed up `ModelBuilder.add_soft_mesh()` for large tetrahedral meshes. Tetrahedra with a NaN volume are now skipped like inverted ones, which shifts the indices of the tetrahedra after them, and one warning gives the number of skipped elements instead of one warning per element. Fix NaN vertices in the input mesh if you rely on every tetrahedron being added.
