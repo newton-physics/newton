@@ -2545,6 +2545,59 @@ class TestMimicConstraints(unittest.TestCase):
         self.assertAlmostEqual(coeffs[0], 0.0, places=5)
         self.assertAlmostEqual(coeffs[1], 1.0, places=5)
 
+    def test_mimic_on_uncoupled_joint_types_is_skipped(self):
+        """Import robots that keep ``<mimic>`` on fixed joints, as MuJoCo does, and keep the valid mimics."""
+        urdf = """
+        <robot name="gripper">
+            <link name="base"/><link name="l1"/><link name="l2"/><link name="l3"/><link name="l4"/>
+            <joint name="leader" type="{leader_type}">
+                <parent link="base"/><child link="l1"/><limit lower="-1" upper="1"/>
+            </joint>
+            <joint name="j2" type="{j2_type}">
+                <parent link="base"/><child link="l2"/><limit lower="-1" upper="1"/>
+                <mimic joint="{j2_reference}" multiplier="2" offset="0.1"/>
+            </joint>
+            <joint name="j3" type="revolute">
+                <parent link="base"/><child link="l3"/><limit lower="-1" upper="1"/>
+                <mimic joint="j2" multiplier="3" offset="0.2"/>
+            </joint>
+            <joint name="j4" type="revolute">
+                <parent link="base"/><child link="l4"/><limit lower="-1" upper="1"/>
+                <mimic joint="leader" multiplier="-1"/>
+            </joint>
+        </robot>
+        """
+        j4_mimic = ("leader", 0.0, -1.0)
+        # If the mimic of j2 is skipped because of its reference, j2 is independent and j3 still follows it.
+        j3_follows_j2 = ("j2", 0.2, 3.0)
+        # (leader type, j2 type, j2 reference): expected (reference, offset, multiplier) of each remaining mimic
+        cases = {
+            ("revolute", "revolute", "leader"): {
+                "j2": ("leader", 0.1, 2.0),
+                "j3": ("leader", 0.5, 6.0),
+                "j4": j4_mimic,
+            },
+            ("revolute", "fixed", "leader"): {"j4": j4_mimic},
+            ("revolute", "floating", "leader"): {"j4": j4_mimic},
+            ("fixed", "revolute", "leader"): {"j3": j3_follows_j2},
+            ("floating", "revolute", "leader"): {"j3": j3_follows_j2},
+            ("revolute", "revolute", "missing"): {"j3": j3_follows_j2, "j4": j4_mimic},
+        }
+        for (leader_type, j2_type, j2_reference), expected in cases.items():
+            with self.subTest(leader_type=leader_type, j2_type=j2_type, j2_reference=j2_reference):
+                builder = newton.ModelBuilder()
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    builder.add_urdf(urdf.format(leader_type=leader_type, j2_type=j2_type, j2_reference=j2_reference))
+                messages = [str(w.message) for w in caught if "skipping mimic constraint" in str(w.message)]
+                self.assertEqual(len(messages), 3 - len(expected), messages)
+                for name in ("leader", "j2", "j3", "j4"):
+                    joint = builder.joint_label.index(f"gripper/{name}")
+                    reference, offset, multiplier = expected.get(name, (None, 0.0, 1.0))
+                    reference_joint = -1 if reference is None else builder.joint_label.index(f"gripper/{reference}")
+                    self.assertEqual(builder.joint_mimic_joint[joint], reference_joint, name)
+                    np.testing.assert_allclose(builder.joint_mimic_coeffs[joint], (offset, multiplier), err_msg=name)
+
     def test_mimic_joint_skipped_child_does_not_mismatch(self):
         """Regression test: skipped joints must not be included in name->index mapping."""
 

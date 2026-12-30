@@ -939,6 +939,8 @@ def parse_urdf(
 
     # Flatten imported chains because joint-owned mimic metadata requires an independent reference.
     joints_by_name = {joint["name"]: joint for joint in sorted_joints}
+    # Robots can keep <mimic> on joints that were changed to fixed, which have no coordinate to couple.
+    unsupported_mimic_types = ("fixed", "floating")
     for joint in sorted_joints:
         if "mimic_joint" in joint:
             mimic_target_name = joint["mimic_joint"]
@@ -946,6 +948,14 @@ def parse_urdf(
             if follower_idx is None:
                 warnings.warn(
                     f"Mimic joint '{joint['name']}' was not created, skipping mimic constraint",
+                    NewtonWarning,
+                    stacklevel=2,
+                )
+                continue
+
+            if joint["type"] in unsupported_mimic_types:
+                warnings.warn(
+                    f"Mimic joint '{joint['name']}' is {joint['type']}, skipping mimic constraint",
                     NewtonWarning,
                     stacklevel=2,
                 )
@@ -960,14 +970,30 @@ def parse_urdf(
                     raise ValueError(f"Cyclic URDF mimic joints: {cycle}")
                 visited.append(mimic_target_name)
                 target = joints_by_name[mimic_target_name]
-                if "mimic_joint" not in target:
+                next_target_name = target.get("mimic_joint")
+                # The chain ends at a joint that has no mimic, or whose own mimic is skipped.
+                if (
+                    target["type"] in unsupported_mimic_types
+                    or next_target_name not in joint_name_to_idx
+                    or joints_by_name[next_target_name]["type"] in unsupported_mimic_types
+                ):
                     break
                 offset += multiplier * target.get("mimic_coef0", 0.0)
                 multiplier *= target.get("mimic_coef1", 1.0)
-                mimic_target_name = target["mimic_joint"]
+                mimic_target_name = next_target_name
             else:
                 warnings.warn(
                     f"Mimic joint '{joint['name']}' references unknown joint '{mimic_target_name}', skipping mimic constraint",
+                    NewtonWarning,
+                    stacklevel=2,
+                )
+                continue
+
+            mimic_target_type = joints_by_name[mimic_target_name]["type"]
+            if mimic_target_type in unsupported_mimic_types:
+                warnings.warn(
+                    f"Mimic joint '{joint['name']}' references {mimic_target_type} joint '{mimic_target_name}', "
+                    "skipping mimic constraint",
                     NewtonWarning,
                     stacklevel=2,
                 )
