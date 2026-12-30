@@ -6156,8 +6156,8 @@ class ModelBuilder:
         Args:
             label: Optional unique identifier for this world. If None,
                 a default label "world_{index}" will be generated.
-            attributes: Optional custom attributes to associate
-                with this world for later use.
+            attributes: Optional values for this world's custom attributes, keyed by
+                attribute name. The attributes must be declared with ``WORLD`` frequency.
             gravity: Optional gravity vector [m/s^2] for this world. If None,
                 the world uses the builder's default :attr:`gravity`.
 
@@ -6189,6 +6189,9 @@ class ModelBuilder:
                 f"Cannot begin a new world: already in world context (current_world={self.current_world}). "
                 "Call end_world() first to close the current world context."
             )
+
+        if attributes:
+            self._process_custom_attributes(self.world_count, attributes, Model.AttributeFrequency.WORLD)
 
         # Set the current world to the next available world index
         self._current_world = self.world_count
