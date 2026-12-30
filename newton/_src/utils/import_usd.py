@@ -2824,6 +2824,8 @@ def parse_usd(
 
     _parse_mjc_equality_constraints()
 
+    _joints.log_ignored_physx_joint_friction(builder, stage, R, path_joint_map)
+
     # collapsing fixed joints to reduce the number of simulated bodies connected by fixed joints.
     collapse_results = None
     path_body_relative_transform = {}
