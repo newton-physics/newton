@@ -1212,7 +1212,7 @@ def parse_mjcf(
         attrib = {
             key: value
             for key, value in element.attrib.items()
-            if key not in _SHARED_ACTUATOR_NUMERIC_ATTRS or value.strip(_C_WHITESPACE)
+            if (key not in _SHARED_ACTUATOR_NUMERIC_ATTRS and key != "timeconst") or value.strip(_C_WHITESPACE)
         }
         # These shortcuts force clamping, both when writing defaults and on the actual actuator.
         if element.tag in {"damper", "adhesion"}:

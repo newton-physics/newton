@@ -12285,6 +12285,19 @@ class TestMjcfPositionTimeconst(unittest.TestCase):
             native.actuator_dynprm[native.actuator_dyntype != 0, 0],
         )
 
+    def test_empty_position_timeconst_keeps_default(self):
+        """Treat an empty timeconst as unset, so the inherited value applies."""
+        builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        builder.add_mjcf("""
+<mujoco>
+    <default><position timeconst="0x1p-2"/></default>
+    <worldbody><body><joint name="a"/><geom size="0.1"/></body></worldbody>
+    <actuator><position joint="a" timeconst=""/></actuator>
+</mujoco>
+""")
+        self.assertEqual(builder.finalize().mujoco.actuator_dynprm.numpy()[0, 0], 0.25)
+
     def test_negative_position_timeconst_raises(self):
         mjcf = """
 <mujoco>
