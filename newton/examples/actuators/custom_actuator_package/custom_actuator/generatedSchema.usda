@@ -1,0 +1,45 @@
+#usda 1.0
+(
+    "Codeless USD schemas of the vendor's actuators, registered with USD by plugInfo.json."
+)
+
+class "CustomCascadeControlAPI" (
+    apiSchemas = ["NewtonActuatorControlBaseAPI"]
+    doc = """Cascaded position and velocity loop of the vendor's servo controllers.
+
+    Control law:
+    `v_cmd = target_vel + kp_pos * (target_pos - q)`
+    `output = feedforward + kp_vel * (v_cmd - v) + ki_vel * integral(v_cmd - v)`
+
+    The integral is clamped to `[-custom:integralMax, custom:integralMax]` (anti-windup)."""
+)
+{
+    float custom:kiVel = 0 (
+        doc = """Integral gain of the velocity loop.
+
+        Range: [0, inf)
+        Units: torque / radians"""
+    )
+    float custom:integralMax = inf (
+        doc = """Bound of the velocity loop integral (anti-windup).
+
+        Range: [0, inf)
+        Units: radians"""
+    )
+    float custom:kpPos = 0 (
+        doc = """Proportional gain of the position loop.
+
+        Range: [0, inf)
+        Units: 1 / seconds"""
+    )
+    float custom:kpVel = 0 (
+        doc = """Proportional gain of the velocity loop.
+
+        Range: [0, inf)
+        Units: torque * seconds / radians"""
+    )
+    uniform token newton:outputSpace = "effort" (
+        allowedTokens = ["effort"]
+        doc = "The cascaded control outputs an effort only."
+    )
+}

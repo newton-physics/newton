@@ -1,0 +1,17 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "custom-actuator"
+version = "0.1.0"
+description = "Actuator models of a fictional actuator vendor for Newton"
+requires-python = ">=3.10"
+dependencies = ["newton[importers]>=1.10.0.dev0"]
+
+# Newton calls custom_actuator.register() before it imports its first actuator from USD.
+[project.entry-points."newton.actuators"]
+custom_actuator = "custom_actuator:register"
+
+[tool.hatch.build.targets.wheel]
+packages = ["custom_actuator"]
