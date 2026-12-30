@@ -894,6 +894,12 @@ def parse_urdf(
             created_joint_idx = builder.add_joint_fixed(**joint_params)
         elif joint["type"] == "floating":
             created_joint_idx = builder.add_joint_free(**joint_params)
+            # add_joint_free() derives the coordinates from the body poses, but the links are all
+            # still at the origin, so they would cancel the joint origin. Zero coordinates leave
+            # the child at the joint origin, as for the other joint types.
+            q_start = builder.joint_q_start[created_joint_idx]
+            builder.joint_q[q_start : q_start + 7] = list(wp.transform_identity())
+            builder.joint_target_q[q_start : q_start + 7] = builder.joint_q[q_start : q_start + 7]
         elif joint["type"] == "planar":
             # find plane vectors perpendicular to axis
             axis = np.array(joint["axis"])
