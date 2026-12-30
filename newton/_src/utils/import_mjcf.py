@@ -2999,6 +2999,7 @@ def parse_mjcf(
             child_geoms = frame.findall("geom")
             if child_geoms:
                 body_name = "world" if parent_body == -1 else builder.body_label[parent_body]
+                first_shape = len(builder.shape_body)
                 frame_visual_shapes = _process_body_geoms(
                     child_geoms,
                     _defaults,
@@ -3009,6 +3010,9 @@ def parse_mjcf(
                     infer_inertia_from_geoms=infer_inertia_from_geoms,
                 )
                 visual_shapes.extend(frame_visual_shapes)
+                # Worldbody frames keep world ownership when composed onto a parent body.
+                if track_root_boundaries and parent_body != -1:
+                    worldbody_shapes.extend(range(first_shape, len(builder.shape_body)))
 
             # Process child sites (need body-relative transform)
             if parse_sites:

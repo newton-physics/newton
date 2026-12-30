@@ -1219,13 +1219,33 @@ class TestImportMjcfBasic(unittest.TestCase):
     <contact><exclude body1="world" body2="b"/></contact>
 </mujoco>
 """)
-        model = builder.finalize()
+        model = builder.finalize(device="cpu")
         labels = [label.split("/")[-1] for label in model.shape_label]
         pairs = {frozenset((labels[a], labels[b])) for a, b in model.shape_contact_pairs.numpy()}
         # The heightfield belongs to body "c", so excluding "world" leaves its pair with "b".
         self.assertIn(frozenset(("floor", "ga")), pairs)
         self.assertIn(frozenset(("terrain", "gb")), pairs)
         self.assertNotIn(frozenset(("floor", "gb")), pairs)
+
+    def test_exclude_world_body_filters_composed_frame_geoms(self):
+        """Keep world ownership of a worldbody frame geom composed onto a parent body."""
+        builder = newton.ModelBuilder()
+        base = builder.add_body()
+        builder.add_mjcf(
+            """
+<mujoco>
+    <worldbody>
+        <frame><geom name="floor" size="0.1"/></frame>
+        <body name="b"><freejoint/><geom name="gb" size="0.1"/></body>
+    </worldbody>
+    <contact><exclude body1="world" body2="b"/></contact>
+</mujoco>
+""",
+            parent_body=base,
+        )
+        labels = [label.split("/")[-1] for label in builder.shape_label]
+        pair = tuple(sorted((labels.index("floor"), labels.index("gb"))))
+        self.assertIn(pair, builder.shape_collision_filter_pairs)
 
     def test_massless_fixed_root_default_preserves_topology(self):
         builder = newton.ModelBuilder()
