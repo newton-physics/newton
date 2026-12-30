@@ -5,6 +5,11 @@ try:
     # register the newton schema plugin before any other USD code is executed
     import newton_usd_schemas  # noqa: F401
 except ImportError as exc:
+    # Keep the error for the USD diagnostic. Its traceback and chained
+    # exceptions can otherwise keep the entire importing stack alive.
+    exc.__traceback__ = None
+    exc.__context__ = None
+    exc.__cause__ = None
     _newton_usd_schemas_import_error = exc
 else:
     _newton_usd_schemas_import_error = None

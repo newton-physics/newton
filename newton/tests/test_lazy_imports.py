@@ -146,6 +146,35 @@ class TestLazySolverImports(unittest.TestCase):
         result = _run_in_fresh_interpreter(code)
         self.assertEqual(result.stdout.strip(), "ok")
 
+    def test_missing_usd_schema_plugin_does_not_pin_caller(self):
+        """Release the importing frame while preserving the missing USD schema diagnostic."""
+        code = (
+            "import gc, sys, weakref\n"
+            "sys.modules['newton_usd_schemas'] = None\n"
+            "class Local: pass\n"
+            "def caller():\n"
+            "    local = Local()\n"
+            "    try:\n"
+            "        raise ValueError\n"
+            "    except ValueError as handled:  # becomes the schema import error's context\n"
+            "        import newton.usd\n"
+            "        assert handled.__traceback__ is not None\n"
+            "    return weakref.ref(local)\n"
+            "ref = caller()\n"
+            "gc.collect()\n"
+            "print('released' if ref() is None else 'pinned')\n"
+            "from newton._src.usd import require_newton_usd_schemas\n"
+            "try:\n"
+            "    require_newton_usd_schemas(object())\n"
+            "except ImportError as exc:\n"
+            "    print(type(exc.__cause__).__name__, exc.__cause__.name)\n"
+            "    print(exc)\n"
+        )
+        result = _run_in_fresh_interpreter(code)
+        self.assertIn("newton[importers]", result.stdout)
+        self.assertIn("ModuleNotFoundError newton_usd_schemas", result.stdout)
+        self.assertIn("released", result.stdout.splitlines())
+
     @newton.tests.unittest_utils.requires(*newton.tests.unittest_utils.MUJOCO_MODULES)
     def test_first_mujoco_import_does_not_pin_caller(self):
         """Verify that the first MuJoCo import releases the stack that triggered it."""
