@@ -732,6 +732,170 @@ def test_refinement_triangle_board_across_strand_side(test, device):
     test.assertGreater(min(depths), -0.002, (normals, depths))
 
 
+def test_refinement_triangle_hull_finite_edge(test, device):
+    """Resolve a shallow edge overlap while retaining genuine side contacts."""
+    for closed in (False, True):
+        builder = newton.ModelBuilder()
+        cfg = builder.ShapeConfig(gap=0.0, margin=0.0, density=0.0)
+        # The edge runs along Y through the origin. An isolated triangle
+        # prevents contacts on the adjacent top face from masking a lost hit.
+        if closed:
+            frame = wp.transform_identity()
+            scale = (1.0, 1.0, 1.0)
+            mesh = newton.Mesh.create_box(0.5, 0.5, 0.25, duplicate_vertices=False, compute_inertia=False)
+            mesh_pose = wp.transform((-0.5, 0.0, -0.25), wp.quat_identity())
+        else:
+            mesh = newton.Mesh([(0, 0.5, 0), (0, 0.5, -2), (0, -0.5, 0)], [0, 2, 1], compute_inertia=False)
+            frame = wp.transform((0.23, -0.4, 0.12), wp.quat_rpy(0.2, -0.5, 0.3))
+            mesh_pose = frame
+            scale = (1.0, -2.0, 0.5)
+        builder.add_shape_mesh(-1, mesh=mesh, xform=mesh_pose, scale=scale, cfg=cfg)
+        body = builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        if closed:
+            # A thin disk has enough vertices to exercise accelerated hull support.
+            hull = newton.Mesh.create_cylinder(0.05, 0.005, up_axis=newton.Axis.Z, segments=128, compute_inertia=False)
+            builder.add_shape_convex_hull(body, mesh=hull, cfg=cfg)
+        else:
+            # Store the box in an oblique frame. Its bottom normal is no
+            # longer an axis of the shape, even though the world box is unchanged.
+            box = newton.Mesh.create_box(0.05, 0.02, 0.005, duplicate_vertices=False, compute_inertia=False)
+            basis = wp.quat_rpy(0.4, -0.6, 0.8)
+            scale = (2.0, 1.0, 0.5)
+            vertices = np.array([wp.quat_rotate_inv(basis, wp.vec3(v)) for v in box.vertices]) / scale
+            hull = newton.Mesh(vertices, box.indices, compute_inertia=False)
+            builder.add_shape_convex_hull(
+                body, mesh=hull, xform=wp.transform(wp.vec3(0.0), basis), scale=scale, cfg=cfg
+            )
+        model = builder.finalize(device)
+        state = model.state()
+        up, side = wp.vec3(0.0, 0.0, 1.0), wp.vec3(1.0, 0.0, 0.0)
+        level = wp.quat_identity()
+        cases = [
+            ((0.031, 0.1, 0.003), level, up, 0.002),  # 2 mm up vs. 19 mm sideways.
+            ((0.031, 0.1, 0.006), level, up, 0.0),  # 1 mm clear.
+        ]
+        if not closed:
+            cases.append(((0.048, 0.1, -0.2), level, side, 0.002))  # Side impact far from the edge.
+            cases.append(((0.049, 0.1, 0.003), level, side, 0.001))  # Shortest exit is sideways.
+            # Rotate about the edge to preserve its depth below the hull's bottom
+            # face. At 30 degrees neither triangle axis finds this short exit.
+            # At -1 degree the bottom normal leans just behind the triangle.
+            for angle, x, depth in ((30.0, 0.047, 0.002), (-1.0, 0.03, 0.003)):
+                tilt = wp.quat_rpy(0.0, angle * np.pi / 180.0, 0.0)
+                cases.append((wp.quat_rotate(tilt, wp.vec3(x, 0.0, 0.005 - depth)), tilt, up, depth))
+
+        frame_up = np.asarray(wp.transform_vector(frame, up))
+        frame_side = np.asarray(wp.transform_vector(frame, side))
+        for reduce in (False, True):
+            pipeline = newton.CollisionPipeline(model, broad_phase="explicit", reduce_contacts=reduce)
+            if closed:
+                test.assertTrue(pipeline.narrow_phase.convex_support_acceleration)
+            contacts = pipeline.contacts()
+            for position, rotation, direction, depth in cases:
+                with test.subTest(closed=closed, reduce=reduce, position=position):
+                    pose = wp.transform_multiply(frame, wp.transform(position, rotation))
+                    state.body_q.assign(wp.array([pose], dtype=wp.transform, device=device))
+                    pipeline.collide(state, contacts)
+                    count = int(contacts.rigid_contact_count.numpy()[0])
+                    if depth == 0.0:
+                        test.assertEqual(count, 0)
+                        continue
+                    test.assertGreater(count, 0)
+                    normals = contacts.rigid_contact_normal.numpy()[:count]
+                    surface_points = contacts.rigid_contact_point0.numpy()[:count]
+                    local_hull_points = contacts.rigid_contact_point1.numpy()[:count]
+                    hull_points = np.array([wp.transform_point(pose, wp.vec3(p)) for p in local_hull_points])
+                    expected = np.asarray(wp.transform_vector(pose, direction))
+                    np.testing.assert_allclose(normals, np.broadcast_to(expected, normals.shape), atol=2.0e-3)
+                    np.testing.assert_allclose(
+                        np.sum((surface_points - hull_points) * normals, axis=1), depth, atol=2.0e-5
+                    )
+                    relative = surface_points - np.asarray(frame.p)
+                    if direction[2] == 1.0:
+                        np.testing.assert_allclose(relative @ frame_up, 0.0, atol=2.0e-5)
+                        np.testing.assert_allclose(local_hull_points[:, 2], -0.005, atol=2.0e-5)
+                    if not closed or direction[0] == 1.0:
+                        np.testing.assert_allclose(relative @ frame_side, 0.0, atol=2.0e-5)
+
+    # Extend the isolated wall past the rim. The two half-edges above z=0
+    # cover the long edge below it, so neither side offers a vertical exit.
+    vertices = [(0, -1, -1), (0, 1, 0), (0, -1, 0), (0, 0, 0), (0, 0, 1)]
+    for split, double_sided in ((True, False), (True, True), (False, True)):
+        with test.subTest(split=split, double_sided=double_sided):
+            faces = [(0, 1, 2)] + ([(2, 3, 4), (3, 1, 4)] if split else [(2, 1, 4)])
+            hull, wall, normals = _contacts(
+                test,
+                device,
+                (0.05, 0.02, 0.005),
+                vertices,
+                faces + [face[::-1] for face in faces] if double_sided else faces,
+                wp.transform((-0.031, -0.1, -0.003), wp.quat_identity()),
+                (1.0, 1.0, 1.0),
+                triangle=True,
+                hull_box=True,
+                gap=0.0,
+            )
+            np.testing.assert_allclose(normals[:, 0], -1.0, atol=1.0e-5)
+            np.testing.assert_allclose(wall[:, 0] - hull[:, 0], 0.019, atol=2.0e-5)
+
+
+def test_refinement_triangle_hull_boundary_vertex(test, device):
+    """A triangle with three internal edges can still touch the rim at a vertex."""
+    vertices = [(0, y, z) for z in (-0.3, -0.2, -0.1, 0.0) for y in (-0.2, -0.1, 0.0, 0.1, 0.2)]
+    faces = []
+    for row, col in product(range(3), range(4)):
+        i = 5 * row + col
+        faces.extend([(i, i + 1, i + 6), (i, i + 6, i + 5)])
+    # The hull overlaps the wall by 4 mm and the upper rim by only 1 mm.
+    for double_sided in (False, True):
+        with test.subTest(double_sided=double_sided):
+            indices = faces + [face[::-1] for face in faces] if double_sided else faces
+            hull, wall, normals = _contacts(
+                test,
+                device,
+                (0.05, 0.02, 0.005),
+                vertices,
+                indices,
+                wp.transform((-0.046, 0.0, -0.004), wp.quat_identity()),
+                (1.0, 1.0, 1.0),
+                triangle=True,
+                hull_box=True,
+                gap=0.0,
+            )
+            np.testing.assert_allclose(normals[:, 2], -1.0, atol=1.0e-5)
+            np.testing.assert_allclose(wall[:, 2] - hull[:, 2], 0.001, atol=2.0e-5)
+
+
+def test_refinement_triangle_hull_concave_edge(test, device):
+    """Keep a wall contact when moving down past its lower edge would enter the floor."""
+    # The hull overlaps the wall by 19 mm but clears the floor by 0.5 mm.
+    # Mirror Y to exercise edge remapping. Reverse copies must not change
+    # which side of the wall the floor blocks, even when listed first.
+    faces = [(0, 1, 2), (1, 0, 3)]
+    doubled = faces + [face[::-1] for face in faces]
+    for floor_x, indices in ((1, faces), (1, doubled), (1, [faces[0][::-1], *faces]), (-1, doubled)):
+        with test.subTest(floor_x=floor_x, indices=indices):
+            hull, wall, normals = _contacts(
+                test,
+                device,
+                (0.05, 0.02, 0.005),
+                [(0, -1, 0), (0, 1, 0), (0, -1, 1), (floor_x, -1, 0)],
+                indices,
+                wp.transform((-0.031, 0.0, -0.0055), wp.quat_identity()),
+                (1.0, -1.0, 1.0),
+                triangle=True,
+                hull_box=True,
+                gap=0.0,
+            )
+            if floor_x > 0:
+                np.testing.assert_allclose(normals[:, 0], -1.0, atol=1.0e-5)
+                np.testing.assert_allclose(wall[:, 0] - hull[:, 0], 0.019, atol=2.0e-5)
+            else:
+                # The convex rim still permits the shorter downward exit.
+                np.testing.assert_allclose(normals[:, 2], 1.0, atol=1.0e-5)
+                np.testing.assert_allclose(hull[:, 2] - wall[:, 2], 0.0105, atol=2.0e-5)
+
+
 def test_refinement_triangle_box_tilted_rest(test, device):
     """Keep a slightly tilted mesh resting on a wide box at its true depth.
 
@@ -1169,6 +1333,9 @@ for function in (
     test_refinement_triangle_sliver_seam_normal,
     test_refinement_triangle_capsule_sunk_across_seam,
     test_refinement_triangle_board_across_strand_side,
+    test_refinement_triangle_hull_finite_edge,
+    test_refinement_triangle_hull_boundary_vertex,
+    test_refinement_triangle_hull_concave_edge,
     test_refinement_triangle_box_tilted_rest,
     test_refinement_triangle_thin_box_face,
     test_refinement_triangle_box_tilted_face,

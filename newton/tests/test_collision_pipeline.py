@@ -1934,6 +1934,13 @@ def test_explicit_pairs_reach_shapes_without_shape_collision(test, device):
             vertices = [(-0.2, -0.2, 0), (0.2, -0.2, 0), (0.2, 0.2, 0), (-0.2, 0.2, 0)]
             mesh = newton.Mesh(vertices, [0, 1, 2, 0, 2, 3], compute_inertia=False)
             first = builder.add_shape_mesh(-1, mesh=mesh, cfg=cfg)
+        elif scene == "mesh_hull":
+            # Only the second copy is listed. Both share the first copy's
+            # finalized BVH, needed to recognize the T-junction at z=0.
+            vertices = [(0, -1, -1), (0, 1, 0), (0, -1, 0), (0, 0, 0), (0, 0, 1)]
+            indices = [0, 1, 2, 2, 3, 4, 3, 1, 4]
+            builder.add_shape_mesh(-1, mesh=newton.Mesh(vertices, indices, compute_inertia=False), cfg=cfg)
+            first = builder.add_shape_mesh(-1, mesh=newton.Mesh(vertices, indices, compute_inertia=False), cfg=cfg)
         elif scene == "plane_mesh":
             first = builder.add_ground_plane()
         else:
@@ -1941,18 +1948,22 @@ def test_explicit_pairs_reach_shapes_without_shape_collision(test, device):
         pose = wp.transform(wp.vec3(0.0, 0.0, 0.09))
         if scene == "mesh_box":
             pose = wp.transform((0.0, 0.0, 0.002), wp.quat_rpy(0.0, 0.1, 0.0))
+        elif scene == "mesh_hull":
+            pose = wp.transform((0.031, 0.1, 0.003), wp.quat_identity())
         body = builder.add_body(xform=pose)
         if scene == "plane_mesh":
             second = builder.add_shape_mesh(body, mesh=newton.Mesh.create_box(0.1, 0.1, 0.1), cfg=cfg)
         elif scene == "mesh_box":
             second = builder.add_shape_box(body, hx=0.085, hy=0.03, hz=0.005)
+        elif scene == "mesh_hull":
+            second = builder.add_shape_convex_hull(body, mesh=newton.Mesh.create_box(0.05, 0.02, 0.005))
         else:
             second = builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
         model = builder.finalize(device=device)
         pairs = wp.array([[first, second]], dtype=wp.vec2i, device=device)
         return model, newton.CollisionPipeline(model, broad_phase="explicit", shape_pairs_filtered=pairs)
 
-    for scene in ("heightfield_box", "mesh_box", "plane_mesh", "capsule_box"):
+    for scene in ("heightfield_box", "mesh_box", "mesh_hull", "plane_mesh", "capsule_box"):
         with test.subTest(scene=scene):
             control_stages = None
             contact_counts = []
@@ -1974,6 +1985,9 @@ def test_explicit_pairs_reach_shapes_without_shape_collision(test, device):
                 if scene == "mesh_box":
                     normals = contacts.rigid_contact_normal.numpy()[: contact_counts[-1]]
                     np.testing.assert_allclose(normals[:, :2], 0.0, atol=1e-5)
+                elif scene == "mesh_hull":
+                    normals = contacts.rigid_contact_normal.numpy()[: contact_counts[-1]]
+                    np.testing.assert_allclose(normals[:, 0], 1.0, atol=1e-5)
             test.assertGreater(contact_counts[0], 0)
             test.assertEqual(contact_counts[1], contact_counts[0])
 

@@ -221,7 +221,11 @@ def _no_depth_certificate():
 
 
 def create_solve_mpr(
-    support_func: Any, _support_funcs: Any = None, depth_certificate: Any = None, _roll_sides: bool = False
+    support_func: Any,
+    _support_funcs: Any = None,
+    depth_certificate: Any = None,
+    _roll_sides: bool = False,
+    share_raycast: bool = False,
 ):
     """
     Factory function to create MPR solver with specific support and center functions.
@@ -242,6 +246,7 @@ def create_solve_mpr(
             kernel. MPR itself stays shape-agnostic.
         _roll_sides: ``roll_sides`` of the solver's own center-tie support, see
             :func:`create_support_map_function`.
+        share_raycast: Keep one out-of-line raycast when a caller also uses ``solve_mpr.raycast_core``.
 
     Returns:
         ``solve_mpr`` wrapper function.  The core function is available as
@@ -250,7 +255,9 @@ def create_solve_mpr(
         ``solve_mpr.portal_core`` for the bare portal pass, which also reports
         whether its witnesses are valid, and ``solve_mpr.refine_core`` to
         refine overlaps whose witnesses are not or for which the depth
-        certificate applies.
+        certificate applies. ``solve_mpr.raycast_core`` recovers the two
+        witnesses, normal, penetration, and resolution status along a supplied
+        initial direction in A's frame.
     """
 
     if _support_funcs is not None:
@@ -560,7 +567,7 @@ def create_solve_mpr(
                 else:
                     v1 = v4
 
-    @wp.func
+    @wp.func(inline=False if share_raycast else None)
     def solve_mpr_raycast(
         geom_a: Any,
         geom_b: Any,
@@ -1025,6 +1032,7 @@ def create_solve_mpr(
     # the common MPR pass does not carry the raycast's register/local storage.
     solve_mpr.portal_core = solve_mpr_portal
     solve_mpr.refine_core = solve_mpr_refine
+    solve_mpr.raycast_core = solve_mpr_raycast
     solve_mpr.separated_core = solve_mpr_separated
     solve_mpr.needs_refine = solve_mpr_needs_refine
     solve_mpr.cooperative_certificate = certificate.cooperative

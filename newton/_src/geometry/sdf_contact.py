@@ -29,7 +29,7 @@ from .contact_reduction_global import (
 from .flags import MeshSignMethod
 from .kernels import mesh_query_point_sign, resolve_mesh_sign_method, triangle_closest_point
 from .sdf_planar_recovery import MeshRecoveryData, pair_was_recovered
-from .support_function import _MESH_COPLANAR_EDGES
+from .support_function import _MESH_COPLANAR_EDGES, _TRIANGLE_SKIP_EDGE_REFINEMENT
 from .utils import WARP_DETERMINISM_OFF, scan_with_total
 
 # Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
@@ -212,31 +212,32 @@ def scale_sdf_result_to_world(
 
 
 @wp.func
-def _mesh_edge_is_boundary(mesh_id: wp.handle, a: wp.vec3, b: wp.vec3) -> bool:
-    """Identify uncovered edge intervals, including split seams and duplicate indices."""
+def _mesh_edge_coverage(mesh_id: wp.handle, a: wp.vec3, b: wp.vec3, detect_splits: bool) -> tuple[bool, bool]:
+    """Return whether any interval is open and whether an overlapping edge has different endpoints."""
     padding = 1.0e-6 * wp.max(wp.max(wp.length(a), wp.length(b)), wp.length(b - a))
     mesh = wp.mesh_get(mesh_id)
-    # Keep ordinary shared edges and isolated boundaries on the local-query
-    # path. A fully covered split seam must also have neighbors at its midpoint.
-    midpoint = 0.5 * (a + b)
-    query = wp.mesh_query_aabb(mesh_id, midpoint - wp.vec3(padding), midpoint + wp.vec3(padding))
-    candidates = int(0)
-    matching = int(0)
-    face = int(0)
-    while wp.mesh_query_aabb_next(query, face):
-        candidates += 1
-        has_a = False
-        has_b = False
-        for corner in range(3):
-            vertex = mesh.points[mesh.indices[3 * face + corner]]
-            has_a = has_a or wp.length_sq(vertex - a) == 0.0
-            has_b = has_b or wp.length_sq(vertex - b) == 0.0
-        if has_a and has_b:
-            matching += 1
-            if matching > 1:
-                return False
-    if candidates <= 1:
-        return True
+    # The midpoint suffices to rule out full coverage for SDF signs. A split
+    # can cover only part of the edge, so check the whole interval for seams.
+    if not detect_splits or wp.length_sq(b - a) == 0.0:
+        midpoint = 0.5 * (a + b)
+        query = wp.mesh_query_aabb(mesh_id, midpoint - wp.vec3(padding), midpoint + wp.vec3(padding))
+        candidates = int(0)
+        matching = int(0)
+        face = int(0)
+        while wp.mesh_query_aabb_next(query, face):
+            candidates += 1
+            has_a = False
+            has_b = False
+            for corner in range(3):
+                vertex = mesh.points[mesh.indices[3 * face + corner]]
+                has_a = has_a or wp.length_sq(vertex - a) == 0.0
+                has_b = has_b or wp.length_sq(vertex - b) == 0.0
+            if has_a and has_b:
+                matching += 1
+                if matching > 1:
+                    return False, False
+        if candidates <= 1:
+            return True, False
 
     lower = wp.min(a, b) - wp.vec3(padding)
     upper = wp.max(a, b) + wp.vec3(padding)
@@ -244,12 +245,13 @@ def _mesh_edge_is_boundary(mesh_id: wp.handle, a: wp.vec3, b: wp.vec3) -> bool:
     direction = wp.vec3d(b) - origin
     length_sq = wp.length_sq(direction)
     if length_sq == wp.float64(0.0):
-        return True
+        return True, False
 
     # Sweep interval endpoints without allocating a variable-sized edge list.
     # Require two incident faces everywhere, so overlapping partial edges
     # cannot conceal an uncovered gap. Padding only broadens the BVH query.
     position = wp.float64(0.0)
+    split = bool(False)
     while position < wp.float64(1.0):
         next_position = wp.float64(1.0)
         count = int(0)
@@ -267,9 +269,11 @@ def _mesh_edge_is_boundary(mesh_id: wp.handle, a: wp.vec3, b: wp.vec3) -> bool:
                 ) == wp.float64(0.0):
                     t_p = wp.dot(p, direction) / length_sq
                     t_q = wp.dot(q, direction) / length_sq
-                    start = wp.max(wp.float64(0.0), wp.min(t_p, t_q))
-                    end = wp.min(wp.float64(1.0), wp.max(t_p, t_q))
+                    lo, hi = wp.min(t_p, t_q), wp.max(t_p, t_q)
+                    start = wp.max(wp.float64(0.0), lo)
+                    end = wp.min(wp.float64(1.0), hi)
                     if end > start:
+                        split = split or lo != wp.float64(0.0) or hi != wp.float64(1.0)
                         covers_position = covers_position or (start <= position and end > position)
                         if start > position:
                             next_position = wp.min(next_position, start)
@@ -278,17 +282,20 @@ def _mesh_edge_is_boundary(mesh_id: wp.handle, a: wp.vec3, b: wp.vec3) -> bool:
             if covers_position:
                 count += 1
         if count < 2:
-            return True
+            return True, split
         position = next_position
-    return False
+    return False, split
 
 
 @wp.kernel(enable_backward=False)
-def _mesh_edge_boundary_kernel(mesh_id: wp.handle, edges: wp.array[wp.vec2i], boundary: wp.array[wp.int32]):
+def _mesh_edge_boundary_kernel(
+    mesh_id: wp.handle, edges: wp.array[wp.vec2i], detect_splits: bool, boundary: wp.array[wp.int32]
+):
     i = wp.tid()
     mesh = wp.mesh_get(mesh_id)
     edge = edges[i]
-    boundary[i] = wp.where(_mesh_edge_is_boundary(mesh_id, mesh.points[edge[0]], mesh.points[edge[1]]), 1, 0)
+    is_open, split = _mesh_edge_coverage(mesh_id, mesh.points[edge[0]], mesh.points[edge[1]], detect_splits)
+    boundary[i] = int(is_open) | (int(split) << 1)
 
 
 def compute_mesh_boundary_flags(mesh: wp.Mesh) -> np.ndarray:
@@ -310,8 +317,8 @@ def compute_mesh_boundary_flags(mesh: wp.Mesh) -> np.ndarray:
     return flags
 
 
-def _pack_mesh_seams(sources, mesh_indices, metadata, chunks, offset):
-    """Append one coplanar edge mask per triangle of each distinct mesh to the support topology."""
+def _pack_mesh_seams(sources, mesh_indices, metadata, chunks, offset, *, mesh_ids, finalized_meshes):
+    """Append one edge mask per triangle of each distinct mesh to the support topology."""
     packed = {}
     for index in mesh_indices:
         source = sources[index]
@@ -319,11 +326,12 @@ def _pack_mesh_seams(sources, mesh_indices, metadata, chunks, offset):
             continue
         key = hash(source)
         if key not in packed:
-            # Collision meshes normally share the boundary sweep. An explicit
-            # pair can also route a mesh that needed no boundary data.
+            # Explicit pairs may route an otherwise disabled mesh. Identical
+            # sources share one finalized BVH, which may belong to another row.
             if source._coplanar_edge_masks is None:
+                mesh = finalized_meshes[int(mesh_ids[index])]
                 _, source._coplanar_edge_masks = _compute_mesh_edge_flags(
-                    source.vertices, source.indices, None, compute_seams=True
+                    source.vertices, source.indices, mesh, compute_seams=True
                 )
             masks = source._coplanar_edge_masks
             packed[key] = (-1, -1, -1, 0)
@@ -337,9 +345,10 @@ def _pack_mesh_seams(sources, mesh_indices, metadata, chunks, offset):
 def _compute_mesh_edge_flags(
     vertices: np.ndarray, indices: np.ndarray, mesh: wp.Mesh | None, *, compute_seams: bool
 ) -> tuple[np.ndarray | None, np.ndarray | None]:
-    """Share the exact edge grouping between boundary and coplanar seam detection.
+    """Share the exact edge grouping between boundary, seam, and concave crease detection.
 
-    Closed meshes omit the boundary sweep by passing no Warp mesh.
+    A doubled sheet may look closed even at a split seam. Inspect unmatched
+    edges of both windings when computing the triangle masks.
     """
     faces = indices.reshape(-1, 3)
     masks = np.zeros(len(faces), dtype=np.int32) if compute_seams else None
@@ -360,10 +369,14 @@ def _compute_mesh_edge_flags(
     starts = np.r_[0, np.flatnonzero(sorted_keys[1:] != sorted_keys[:-1]) + 1]
     counts = np.diff(np.r_[starts, len(order)])
     first_slot = order[starts]
+    slot_edge = np.empty_like(order)
+    slot_edge[order] = np.repeat(np.arange(len(starts)), counts)
 
     if compute_seams:
-        pairs = starts[counts == 2]
-        first, second = order[pairs], order[pairs + 1]
+        # Compare every other face on an edge to its first face.
+        second = np.delete(order, starts)
+        group = slot_edge[second]
+        first = first_slot[group]
         a, b = first // 3, second // 3
         v = points.astype(np.float64)
         origin = v[faces[:, 0]]
@@ -377,19 +390,67 @@ def _compute_mesh_edge_flags(
         volume = np.einsum("ij,ij->i", normals[a], offset)
         extent = np.maximum(np.abs(ab), np.abs(ac))
         bound = np.einsum("ij,ij->i", np.abs(normals[a]), np.maximum(extent[a], np.abs(offset)))
-        flat = (
-            (start[first] == end[second])
-            & (np.einsum("ij,ij->i", normals[a], normals[b]) > 0.0)
-            & (np.abs(volume) <= 8.0 * np.finfo(np.float32).eps * bound)
-        )
-        for slots in (first[flat], second[flat]):
-            # Seam bits index the edge starting at each vertex.
-            np.bitwise_or.at(masks, slots // 3, 1 << ((slots + 1) % 3))
+        reversed_edge = start[first] == end[second]
+        tolerance = 8.0 * np.finfo(np.float32).eps * bound
+        alignment = np.einsum("ij,ij->i", normals[a], normals[b])
+        coplanar = np.abs(volume) <= tolerance
+        # Only manifold pairs participate in the seam solver.
+        paired = reversed_edge & (counts[group] == 2)
+        flat = paired & (alignment > 0.0) & coplanar
+        if np.any(counts > 2):
+            # Group by edge direction and normal relative to the first face.
+            # Each winding present must continue on both sides of the edge.
+            covered = np.zeros((len(counts), 2, 2), dtype=bool)
+            covered[:, 0, 0] = True
+            covered[group, reversed_edge.astype(np.int8), (alignment < 0.0).astype(np.int8)] = True
+            continuous = (covered[:, 0] == covered[:, 1]).all(axis=1)
+            continuous[group[~coplanar | (alignment == 0.0)]] = False
+
+            # A doubled crease still has just two distinct opposite vertices.
+            # Exclude edges with more than two geometric triangles.
+            folded = (counts[group] > 2) & ~coplanar
+            if np.any(folded):
+                opposite_id = corners.ravel()
+                other = np.full_like(first_slot, -1)
+                other[group[folded]] = opposite_id[second[folded]]
+                slots = np.flatnonzero(other[slot_edge] >= 0)
+                edge_ids = slot_edge[slots]
+                same_face = opposite_id[slots] == opposite_id[first_slot[edge_ids]]
+                extra = ~same_face & (opposite_id[slots] != other[edge_ids])
+                other[edge_ids[extra]] = -1
+
+                # Positive volume means the first winding faces into the
+                # crease. The inward winding on the other triangle traverses
+                # the shared edge in the opposite direction.
+                inward_start = start[first_slot]
+                back = group[folded & (volume < 0.0)]
+                inward_start[back] = end[first_slot[back]]
+                directed_start = np.where(same_face, start[slots], end[slots])
+                blocked = slots[(other[edge_ids] >= 0) & (directed_start == inward_start[edge_ids])]
+                np.bitwise_or.at(masks, blocked // 3, 1 << ((blocked + 1) % 3 + 3))
+        else:
+            continuous = np.zeros(len(counts), dtype=bool)
+            continuous[group[flat]] = True
+        # Even a triangle with three seams can touch a real boundary at a vertex.
+        boundary_slots = first_slot[~continuous]
+        interior_vertex = np.ones(position_count, dtype=bool)
+        interior_vertex[start[boundary_slots]] = False
+        interior_vertex[end[boundary_slots]] = False
+        interior = interior_vertex[corners].all(axis=1)
+        masks[interior] |= _TRIANGLE_SKIP_EDGE_REFINEMENT
+        # Refinement must also ignore seams on doubled surfaces. Keep the
+        # manifold mask for the existing seam solver. Slots A/B/C face BC/CA/AB.
+        masks |= (continuous[slot_edge].reshape(-1, 3) @ np.array([2, 4, 1], dtype=np.int32)) << 6
+        # A neighbor protruding in front of the face blocks a slide past the
+        # shared edge. Keep this separate from the three coplanar seam bits.
+        concave = paired & (volume > tolerance)
+        for selection, shift in ((flat, 0), (concave, 3)):
+            for slots in (first[selection], second[selection]):
+                # Bits index the edge starting at each vertex.
+                np.bitwise_or.at(masks, slots // 3, 1 << ((slots + 1) % 3 + shift))
     if mesh is None:
         return None, masks
 
-    slot_edge = np.empty_like(order)
-    slot_edge[order] = np.repeat(np.arange(len(starts)), counts)
     edges = np.column_stack((start[first_slot], end[first_slot]))
     # Slots of the same degenerate triangle are consecutive in a stable sort.
     # Count each face once even when two of its edges coincide.
@@ -399,7 +460,12 @@ def _compute_mesh_edge_flags(
         unique_face = np.r_[True, sorted_faces[1:] != sorted_faces[:-1]]
         unique_face[starts] = True
         face_count = np.add.reduceat(unique_face, starts)
-    candidates = np.flatnonzero((face_count < 2) | (edges[:, 0] == edges[:, 1]))
+    inspect = (face_count < 2) | (edges[:, 0] == edges[:, 1])
+    if compute_seams:
+        # A reversed copy of the same face covers an edge for SDF signs
+        # but does not establish whether the surface continues beyond it.
+        inspect[group[coplanar & ~continuous[group]]] = True
+    candidates = np.flatnonzero(inspect)
     open_edge = np.zeros(len(edges), dtype=bool)
     if len(candidates) > 0:
         slot = first_slot[candidates]
@@ -408,11 +474,20 @@ def _compute_mesh_edge_flags(
         wp.launch(
             _mesh_edge_boundary_kernel,
             dim=len(candidates),
-            inputs=[mesh.id, wp.array(candidate_edges, dtype=wp.vec2i, device=mesh.device)],
+            inputs=[mesh.id, wp.array(candidate_edges, dtype=wp.vec2i, device=mesh.device), compute_seams],
             outputs=[boundary],
             device=mesh.device,
         )
-        open_edge[candidates] = boundary.numpy() != 0
+        coverage = boundary.numpy()
+        open_edge[candidates] = (coverage & 1) != 0
+        if compute_seams and np.any(coverage & 2):
+            # A split edge can be flat, folded or only partially covered.
+            # Without a unique neighbor keep the original contact on both sides.
+            split = np.zeros(len(edges), dtype=bool)
+            split[candidates] = (coverage & 2) != 0
+            masks[split[slot_edge].reshape(-1, 3).any(axis=1)] |= _TRIANGLE_SKIP_EDGE_REFINEMENT
+    if not np.any(open_edge):
+        return np.zeros(len(faces), dtype=np.uint8), masks
     open_vertex = np.zeros(position_count, dtype=bool)
     open_vertex[edges[open_edge].reshape(-1)] = True
     flags = open_edge[slot_edge].reshape(-1, 3) @ np.array([1, 2, 4]) + open_vertex[corners] @ np.array([8, 16, 32])

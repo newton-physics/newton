@@ -43,6 +43,7 @@ _CENTERED_BOX_SUPPORT_TIE_EPSILON = 1.0e-6
 _CONVEX_HULL_VALID = wp.constant(1 << 16)
 _MESH_COPLANAR_EDGES = wp.constant(1 << 17)
 _CONVEX_SUPPORT_RESOLUTION_MASK = wp.constant((1 << 16) - 1)
+_TRIANGLE_SKIP_EDGE_REFINEMENT = wp.constant(1 << 9)
 
 TRIANGLE_PRISM_EXTRUSION = 1.0
 """Depth [m] a triangle is extruded along -Z to give a heightfield cell volume."""
@@ -235,14 +236,14 @@ class GenericShapeData:
     center: wp.vec3  # Precomputed local AABB center for convex seed initialization.
     bounds_half: wp.vec3  # Optional enclosing local AABB half-extents for penetration bounds.
     shape_index: int  # Index for optional model-owned support-map acceleration data.
-    smooth_edges: int  # Mesh triangle AB/BC/CA edges with coplanar manifold neighbors.
+    smooth_edges: int  # AB/BC/CA masks: manifold seams in bits 0-2, concave in 3-5, continuous surface in 6-8.
 
 
 @wp.func
 def triangle_smooth_edges(
     shape_metadata: wp.array[wp.vec4i], topology: wp.array[int], shape: int, triangle: int, scale: wp.vec3
 ) -> int:
-    """Read the triangle's coplanar edge mask when support metadata is available."""
+    """Read the triangle's edge masks and boundary flags from support metadata."""
     if shape >= shape_metadata.shape[0]:
         return 0
     metadata = shape_metadata[shape]
@@ -253,7 +254,8 @@ def triangle_smooth_edges(
         return 0
     mask = topology[index]
     if scale[0] * scale[1] * scale[2] < 0.0:
-        mask = ((mask & 1) << 2) | (mask & 2) | ((mask & 4) >> 2)
+        # Swap AB and CA in each mask, preserving the triangle-wide flags.
+        mask = ((mask & 0b001_001_001) << 2) | (mask & ~0b101_101_101) | ((mask & 0b100_100_100) >> 2)
     return mask
 
 
@@ -308,7 +310,7 @@ def triangle_seam_normal(
     Returns:
         Whether the witness lies on a coplanar seam, and the face normal if so.
     """
-    mask = geom.smooth_edges
+    mask = geom.smooth_edges & 7
     if mask == 0:
         return False, normal
     ab, ac = geom.scale, geom.auxiliary
