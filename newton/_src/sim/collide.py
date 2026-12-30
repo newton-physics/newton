@@ -3274,7 +3274,7 @@ class CollisionPipeline:
             and variant_options is not None
             and model.particle_count > 0
         ):
-            # Differentiable and full-surface soft contacts do not cull shapes by their AABBs.
+            # Not every soft contact pass culls shapes by their AABBs.
             raise NotImplementedError(
                 "Soft contacts with requires_grad=True or enable_rigid_soft_full_surface_contact=True "
                 "do not support body variants."
@@ -3522,14 +3522,16 @@ class CollisionPipeline:
             allocate_soft_mesh_contact_buffers(contacts)
             contacts._soft_contact_mesh_data = self._soft_mesh_contact_data
         # Keep scan scratch with the output buffers. The extra count is a zero scan sentinel.
-        # Differentiable contacts retain the serial feature loop's existing replay behavior.
+        # Conditional CUDA graph bodies cannot allocate the scan's temporary storage.
         contacts._soft_heightfield_work = None
-        if self._soft_heightfield_large_scan and not self.requires_grad:
+        if self._soft_heightfield_large_scan:
             count = len(self._soft_heightfield_face_pairs)
+            scan_bytes = wp.utils.array_scan_temp_storage_size(count + 1, wp.int64, self.model.device)
             contacts._soft_heightfield_work = (
                 wp.zeros(count + 1, dtype=wp.int64, device=self.model.device),
                 wp.empty(count + 1, dtype=wp.int64, device=self.model.device),
                 wp.empty(count, dtype=wp.uint64, device=self.model.device),
+                wp.empty(scan_bytes, dtype=wp.uint8, device=self.model.device),
             )
         # Flag the buffer so solvers that only consume particle contacts can refuse it (see
         # Contacts._enable_rigid_soft_full_surface_contact); edge/face records appear only when this is set.
@@ -3784,6 +3786,8 @@ class CollisionPipeline:
         the contact gap, evaluate it on the tape using those fixed values
         and the live particle positions. Each vertex then contributes its
         barycentric weight times the contact normal to the gap gradient.
+        Contacts from the ``"bvh"`` mesh back-end stay on the tape, so their
+        contact points, barycentric weights and normals keep their gradients.
 
         The rigid broad and narrow phases run off the tape.
         Call :func:`newton.eval_rigid_contact_kinematics` after collision
@@ -4354,6 +4358,7 @@ class CollisionPipeline:
                 + len(self.soft_edge_rigid_pairs)
                 + len(self.soft_face_rigid_pairs)
                 + len(self._soft_heightfield_face_pairs),
+                # Recorded like the particle pass: a later collide() may overwrite the bounds.
                 shape_aabb_lower=None if self.requires_grad else self.narrow_phase.shape_aabb_lower,
                 shape_aabb_upper=None if self.requires_grad else self.narrow_phase.shape_aabb_upper,
             )
@@ -4370,12 +4375,9 @@ class CollisionPipeline:
                 n_particle_pairs=self.soft_contact_pair_count,
                 edge_sdf_geo_types=self._soft_edge_sdf_geo_types,
                 face_sdf_geo_types=self._soft_face_sdf_geo_types,
-                # The AABB cull reads a persistent buffer rewritten every collide(); a tape
-                # backward replay would see the LAST step's bounds, changing which contact
-                # kernels early-return versus the forward pass. The cull is a pure optimization,
-                # so differentiable pipelines skip it (empty arrays disable the test in-kernel).
-                shape_aabb_lower=None if self.requires_grad else self.narrow_phase.shape_aabb_lower,
-                shape_aabb_upper=None if self.requires_grad else self.narrow_phase.shape_aabb_upper,
+                # Never recorded, so no backward replay reads these persistent bounds.
+                shape_aabb_lower=self.narrow_phase.shape_aabb_lower,
+                shape_aabb_upper=self.narrow_phase.shape_aabb_upper,
                 has_volume_sdf_shapes=len(self._soft_sdf_mesh_shapes) > 0,
             )
             launch_soft_heightfield_contacts(

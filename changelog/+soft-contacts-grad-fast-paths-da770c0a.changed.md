@@ -1,0 +1,1 @@
+Speed up edge and face detection for full-surface soft contacts with `requires_grad=True` by culling shapes by their bounding boxes, as with `requires_grad=False`. The cull also removes some false contacts with ellipsoids, whose signed distance is approximate. Scan large heightfields in parallel tasks in this mode too. No migration is required.

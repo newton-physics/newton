@@ -237,7 +237,7 @@ def create_soft_heightfield_face_contacts(
         )
 
 
-# Only launched when the non-differentiable large-scan workspace is allocated (requires_grad=False).
+# Only launched when the large-scan workspace is allocated.
 @wp.kernel(enable_backward=False)
 def find_heightfield_task_contacts(
     face_pairs: wp.array[wp.vec2i],
@@ -310,7 +310,7 @@ def launch_soft_heightfield_contacts(*, model, state, contacts, margin: float, d
     if len(face_pairs) == 0:
         return
     workspace = getattr(contacts, "_soft_heightfield_work", None)
-    task_counts, offsets, winners = (None, None, None) if workspace is None else workspace
+    task_counts, offsets, winners, scan_storage = (None, None, None, None) if workspace is None else workspace
     cells_per_task = _HEIGHTFIELD_CELLS_PER_TASK
     inputs = [
         face_pairs,
@@ -349,7 +349,7 @@ def launch_soft_heightfield_contacts(*, model, state, contacts, margin: float, d
     )
     if workspace is None:
         return
-    wp.utils.array_scan(task_counts, offsets, inclusive=False)
+    wp.utils.array_scan(task_counts, offsets, inclusive=False, temp_storage=scan_storage)
     # A persistent grid consumes every task without a host readback, including in CUDA graphs.
     grid_size = 4096
     wp.launch(
