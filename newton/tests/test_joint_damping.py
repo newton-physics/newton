@@ -814,6 +814,51 @@ def test_xpbd_damping_ignores_motion_the_joint_removes(test: TestJointDamping, d
                     test.assertLessEqual(max(energy[1:]), 1.001 * energy[0])
 
 
+def test_xpbd_offset_joint_damping_balances_joint_f(test: TestJointDamping, device):
+    """Damped joints with anchors away from the COM settle at ``joint_f / damping``, alone and in a chain.
+
+    A joint predicts its reaction to ``joint_f``; leaving that reaction to the solver's relaxed iterations made the
+    balance depend on the relaxation factors.
+    """
+    inertia, dt, joint_f = 0.01 / 6.0, 1.0 / 60.0, 0.01
+
+    def simulate(count, damping, relaxation, steps):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0), up_axis=newton.Axis.Y)
+        parent, joints = -1, []
+        child_xform = wp.transform((0.0, 0.1, 0.0), wp.quat_identity())
+        for _ in range(count):
+            body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * inertia), lock_inertia=True)
+            parent_xform = child_xform if parent < 0 else wp.transform((0.0, -0.1, 0.0), wp.quat_identity())
+            joints.append(
+                builder.add_joint_revolute(
+                    parent=parent,
+                    child=body,
+                    axis=newton.Axis.Z,
+                    parent_xform=parent_xform,
+                    child_xform=child_xform,
+                    damping=damping,
+                )
+            )
+            parent = body
+        builder.add_articulation(joints)
+        model = builder.finalize(device=device)
+        solver = newton.solvers.SolverXPBD(model, angular_damping=0.0, joint_angular_relaxation=relaxation)
+        state_0, state_1 = model.state(), model.state()
+        control = model.control()
+        control.joint_f.fill_(joint_f)
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+        state_0, _ = _step(model, solver, state_0, state_1, control, steps, dt)
+        newton.eval_ik(model, state_0, state_0.joint_q, state_0.joint_qd)
+        return state_0.joint_qd.numpy()
+
+    # The reactions of neighboring joints reach each other over many steps.
+    for count, damping, steps, rtol in ((1, 1.0, 30, 0.01), (1, 10.0, 30, 0.01), (2, 10.0, 200, 0.03)):
+        for relaxation in (0.4, 0.7, 1.0):
+            with test.subTest(count=count, damping=damping, relaxation=relaxation):
+                qd = simulate(count, damping, relaxation, steps)
+                np.testing.assert_allclose(qd, joint_f / damping, rtol=rtol)
+
+
 def test_xpbd_replayed_reset_keeps_damping(test: TestJointDamping, device):
     """A captured reset that sets the damping keeps it on when replayed after an eager notification without damping."""
     flag = newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES
@@ -1048,6 +1093,14 @@ for device in devices:
         TestJointDamping,
         "test_xpbd_damping_ignores_motion_the_joint_removes",
         test_xpbd_damping_ignores_motion_the_joint_removes,
+        devices=[device],
+    )
+
+for device in devices:
+    add_function_test(
+        TestJointDamping,
+        "test_xpbd_offset_joint_damping_balances_joint_f",
+        test_xpbd_offset_joint_damping_balances_joint_f,
         devices=[device],
     )
 

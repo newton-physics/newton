@@ -118,8 +118,9 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
           Gravity, contacts and :attr:`~newton.State.body_f` are not included, so under those loads a stiffly damped
           joint creeps faster than ``force / damping``.
           All damped joints are solved at once, each with a share of its bodies' mass, so on bodies with several
-          stiffly damped joints the damping is weaker than requested, also against :attr:`~newton.Control.joint_f`.
-          So is stiff damping on a light body welded to a heavier one by a FIXED joint.
+          stiffly damped joints the damping acts more slowly than requested: under :attr:`~newton.Control.joint_f`,
+          a chain settles at ``joint_f / joint_damping`` over many steps. Stiff damping on a light body welded to a
+          heavier one by a FIXED joint is also weaker than requested.
           A model without damping skips this work: after giving one its first nonzero coefficient, call
           :meth:`notify_model_changed`, and capture graphs that contain :meth:`step` again.
         - :attr:`~newton.Model.joint_armature`, :attr:`~newton.Model.joint_friction`,
