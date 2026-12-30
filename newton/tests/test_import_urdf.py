@@ -893,6 +893,45 @@ class TestImportUrdfBasic(unittest.TestCase):
         self.assertEqual(builder.joint_limit_upper[-1], builder.default_joint_cfg.limit_upper)
         self.assertAlmostEqual(builder.joint_effort_limit[-1], 6.78)
 
+    def test_floating_joint_urdf(self):
+        """A floating joint places its child link at the joint origin."""
+        urdf = """
+<robot name="floating_joint_test">
+    <link name="world"/>
+    <link name="base">
+        <inertial>
+            <mass value="1.0"/>
+            <inertia ixx="0.1" ixy="0.0" ixz="0.0" iyy="0.1" iyz="0.0" izz="0.1"/>
+        </inertial>
+    </link>
+    <joint name="floating_base" type="floating">
+        <parent link="world"/>
+        <child link="base"/>
+        <origin xyz="0.5 -0.25 1.0" rpy="0.0 0.0 1.5707963267948966"/>
+    </joint>
+</robot>
+"""
+        xform = wp.transform(wp.vec3(1.0, 2.0, 3.0), wp.quat_rpy(0.2, -0.3, 0.4))
+        origin = wp.transform(wp.vec3(0.5, -0.25, 1.0), wp.quat_rpy(0.0, 0.0, 0.5 * wp.pi))
+        builder = newton.ModelBuilder()
+        parse_urdf(urdf, builder, xform=xform, up_axis="Z")
+        model = builder.finalize()
+
+        joint = model.joint_label.index("floating_joint_test/floating_base")
+        self.assertEqual(model.joint_type.numpy()[joint], newton.JointType.FREE)
+
+        state = model.state()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+        base = model.body_label.index("floating_joint_test/base")
+        assert_np_equal(state.body_q.numpy()[base], np.array(xform * origin), tol=1.0e-6)
+
+        # The default control targets the same pose.
+        q_start = model.joint_q_start.numpy()[joint]
+        assert_np_equal(
+            model.control().joint_target_q.numpy()[q_start : q_start + 7],
+            model.joint_q.numpy()[q_start : q_start + 7],
+        )
+
     def test_floating_massless_fixed_root_default_preserves_topology(self):
         builder = newton.ModelBuilder()
         builder.add_urdf(MASSLESS_FIXED_ROOT_WITH_INTERNAL_FIXED_URDF, floating=True, up_axis="Z")
