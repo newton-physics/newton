@@ -78,6 +78,29 @@ def _is_analytic(geo: wp.int32):
 
 
 @wp.func
+def _feature_sphere_center(geo: wp.int32, scale: wp.vec3, z_min: float, z_max: float):
+    """Return whether the SDF is spherical over the entire feature and its local sphere center."""
+    # Beyond either end of the capsule axis, every point projects onto the same endpoint.
+    # A feature that crosses the cap boundary still needs the general capsule query.
+    if geo == GeoType.CAPSULE:
+        if z_min >= scale[1]:
+            return True, wp.vec3(0.0, 0.0, scale[1])
+        if z_max <= -scale[1]:
+            return True, wp.vec3(0.0, 0.0, -scale[1])
+    return geo == GeoType.SPHERE, wp.vec3(0.0)
+
+
+@wp.func
+def _eval_feature_sphere(x: wp.vec3, center: wp.vec3, radius: float):
+    offset = x - center
+    normal = sdf_sphere_grad(offset, radius)
+    # The sphere's +Z fallback at the center points into the shaft on the lower cap.
+    if center[2] < 0.0:
+        normal[2] = -wp.abs(normal[2])
+    return sdf_sphere(offset, radius), normal
+
+
+@wp.func
 def _eval_plane_sdf(scale: wp.vec3, point: wp.vec3, depth: float):
     """Return sheet distance and normal; finite footprints are signed only down to ``depth``.
 
@@ -612,7 +635,7 @@ def _create_soft_face_contact_kernel(compact_sdf: bool):
         soft_contact_body_vel: wp.array[wp.vec3],
         soft_contact_normal: wp.array[wp.vec3],
     ):
-        """Cull face pairs, emit exact sphere contacts, and compact SDF optimization work."""
+        """Cull face pairs, emit exact sphere and capsule cap contacts, and compact SDF optimization work."""
         tid = wp.tid()
         pair = face_pairs[tid]
         t = pair[0]
@@ -685,10 +708,12 @@ def _create_soft_face_contact_kernel(compact_sdf: bool):
         x = wp.vec3(0.0)
         phi = float(0.0)
         grad = wp.vec3(0.0)
-        if geo == GeoType.SPHERE:
-            x, bary, _feature = triangle_closest_point(a_s, b_s, c_s, wp.vec3(0.0))
-            phi = sdf_sphere(x, scale[0])
-            grad = sdf_sphere_grad(x, scale[0])
+        spherical, center = _feature_sphere_center(
+            geo, scale, wp.min(a_s[2], wp.min(b_s[2], c_s[2])), wp.max(a_s[2], wp.max(b_s[2], c_s[2]))
+        )
+        if spherical:
+            x, bary, _feature = triangle_closest_point(a_s, b_s, c_s, center)
+            phi, grad = _eval_feature_sphere(x, center, scale[0])
         elif geo == GeoType.PLANE and (scale[0] <= 0.0 or scale[1] <= 0.0):
             # The infinite-plane SDF is linear, so its minimum over a triangle is a vertex.
             bary = wp.vec3(1.0, 0.0, 0.0)
@@ -964,20 +989,20 @@ def _create_soft_edge_contact_kernel(compact_sdf: bool):
         if phi_m > threshold + 0.5 * wp.length(q_s - p_s) + _plane_slab_slack(geo, scale, threshold):
             return
 
-        if wp.static(compact_sdf) and geo != GeoType.SPHERE and geo != GeoType.PLANE:
+        spherical, center = _feature_sphere_center(geo, scale, wp.min(p_s[2], q_s[2]), wp.max(p_s[2], q_s[2]))
+        if wp.static(compact_sdf) and not spherical and geo != GeoType.PLANE:
             fallback_slot = wp.atomic_add(fallback_count, 0, 1)
             fallback_tids[fallback_slot] = tid
             return
 
-        if geo == GeoType.SPHERE:
+        if spherical:
             edge = q_s - p_s
             edge_len_sq = wp.length_sq(edge)
             u = float(0.0)
             if edge_len_sq > 0.0:
-                u = wp.clamp(-wp.dot(p_s, edge) / edge_len_sq, 0.0, 1.0)
+                u = wp.clamp(wp.dot(center - p_s, edge) / edge_len_sq, 0.0, 1.0)
             x = p_s + u * edge
-            phi = sdf_sphere(x, scale[0])
-            grad = sdf_sphere_grad(x, scale[0])
+            phi, grad = _eval_feature_sphere(x, center, scale[0])
         elif geo == GeoType.PLANE:
             u, x, phi, grad = _closest_edge_plane(scale, p_s, q_s, threshold)
         else:

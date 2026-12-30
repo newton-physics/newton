@@ -6891,6 +6891,34 @@ def test_sphere_face_contact_is_exact(test, device):
     np.testing.assert_allclose(contacts.soft_contact_normal.numpy()[row], np.array((0.0, 0.0, 1.0)), atol=1.0e-6)
 
 
+def test_capsule_cap_soft_contacts(test, device):
+    """Detect a shallow face contact and resolve an edge through the opposite cap center."""
+    builder = newton.ModelBuilder()
+    builder.add_shape_capsule(body=-1, radius=0.006, half_height=0.01)
+    # The upper pole penetrates by 0.1 mm just inside the triangle, clear of all its edges.
+    z = 0.0159
+    _add_soft_triangle_with_edges(builder, [(-0.019, -0.019, z), (0.021, -0.019, z), (-0.019, 0.021, z)])
+    # At the lower cap center the normal is ambiguous, but +Z points into the shaft.
+    p = builder.add_particle(wp.vec3(-0.019, 0.0, -0.01), wp.vec3(0.0), 0.1, radius=0.0)
+    q = builder.add_particle(wp.vec3(0.021, 0.0, -0.01), wp.vec3(0.0), 0.1, radius=0.0)
+    builder.add_edge(-1, -1, p, q)
+    model = builder.finalize(device=device)
+    pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.0, enable_rigid_soft_full_surface_contact=True)
+    state = model.state()
+    contacts = pipeline.contacts()
+    pipeline.collide(state, contacts)
+
+    kinds, points, rigid_points, normals, _, _ = _soft_contact_rows(contacts, state)
+    for kind, sign, height in (("F", 1, z), ("E", -1, -0.01)):
+        with test.subTest(kind=kind):
+            rows = np.flatnonzero(kinds == kind)
+            test.assertEqual(len(rows), 1)
+            row = rows[0]
+            np.testing.assert_allclose(points[row], (0.0, 0.0, height), atol=1.0e-7)
+            np.testing.assert_allclose(rigid_points[row], (0.0, 0.0, sign * 0.016), atol=1.0e-7)
+            np.testing.assert_allclose(normals[row], (0.0, 0.0, sign), atol=1.0e-6)
+
+
 for _name, _fn in (
     ("test_soft_feature_aabb_cull_boundary", test_soft_feature_aabb_cull_boundary),
     ("test_optimize_edge_sdf_box", test_optimize_edge_sdf_box),
@@ -6902,6 +6930,7 @@ for _name, _fn in (
     ("test_backward_compat_bit_for_bit", test_backward_compat_bit_for_bit),
     ("test_full_surface_catches_what_particles_miss", test_full_surface_catches_what_particles_miss),
     ("test_sphere_face_contact_is_exact", test_sphere_face_contact_is_exact),
+    ("test_capsule_cap_soft_contacts", test_capsule_cap_soft_contacts),
 ):
     add_function_test(TestFullSurfaceSoftContact, _name, _fn, devices=soft_devices)
 
