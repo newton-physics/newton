@@ -1203,6 +1203,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         )
 
     @staticmethod
+    def _parse_interp(value: str | int, context: dict[str, Any] | None = None) -> int:
+        """Parse actuator history interpolation: zoh=0, linear=1, cubic=2."""
+        return SolverMuJoCo._parse_named_int(value, {"zoh": 0, "linear": 1, "cubic": 2})
+
+    @staticmethod
     def _parse_solver(value: str | int, context: dict[str, Any] | None = None) -> int:
         """Parse solver option: CG=1, Newton=2. PGS (0) is not supported."""
         return SolverMuJoCo._parse_named_int(value, {"cg": 1, "newton": 2})
@@ -3399,6 +3404,43 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
+                name="actuator_delay",
+                frequency="mujoco:actuator",
+                assignment=AttributeAssignment.MODEL,
+                dtype=wp.float32,
+                default=0.0,
+                namespace="mujoco",
+                mjcf_attribute_name="delay",
+            )
+        )
+
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="actuator_nsample",
+                frequency="mujoco:actuator",
+                assignment=AttributeAssignment.MODEL,
+                dtype=wp.int32,
+                default=0,
+                namespace="mujoco",
+                mjcf_attribute_name="nsample",
+            )
+        )
+
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="actuator_interp",
+                frequency="mujoco:actuator",
+                assignment=AttributeAssignment.MODEL,
+                dtype=wp.int32,
+                default=0,
+                namespace="mujoco",
+                mjcf_attribute_name="interp",
+                mjcf_value_transformer=cls._parse_interp,
+            )
+        )
+
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
                 name="actuator_actearly",
                 frequency="mujoco:actuator",
                 assignment=AttributeAssignment.MODEL,
@@ -4925,6 +4967,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if lengthrange_arr is not None:
                 # MuJoCo keeps a valid authored range and only computes (0, 0) ranges for muscles.
                 general_args["lengthrange"] = tuple(lengthrange_arr[mujoco_act_idx])
+            if hasattr(mujoco_attrs, "actuator_nsample"):
+                general_args["delay"] = float(mujoco_attrs.actuator_delay.numpy()[mujoco_act_idx])
+                general_args["nsample"] = int(mujoco_attrs.actuator_nsample.numpy()[mujoco_act_idx])
+                general_args["interp"] = int(mujoco_attrs.actuator_interp.numpy()[mujoco_act_idx])
             if hasattr(mujoco_attrs, "actuator_actearly"):
                 actearly = mujoco_attrs.actuator_actearly.numpy()[mujoco_act_idx]
                 general_args["actearly"] = bool(actearly)
@@ -6187,6 +6233,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             d.ctrl[:] = 0.0
             d.act[:] = 0.0
             d.xfrc_applied[:] = 0.0
+            if self.mj_model.nhistory:
+                # Commands still waiting in actuator delay buffers belong to the old episode.
+                # Their timestamps start at zero, so the clock restarts too, as in mj_resetData.
+                d.time = 0.0
+                d.history[:] = self._mujoco.MjData(self.mj_model).history
             self._update_xfrc_gravity_correction(replace=True)
             return
 
@@ -6202,6 +6253,15 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             inputs=[world_mask, *buffers, self._held_target_q, self._held_target_qd],
             device=self.model.device,
         )
+        if self.mjw_model.nhistory:
+            # Commands still waiting in actuator delay buffers belong to the old episode.
+            # Their timestamps start at zero, so the clock restarts too, as in mjwarp.reset_data.
+            selected = np.ones(d.nworld, dtype=bool) if world_mask is None else world_mask.numpy()[: d.nworld]
+            times = d.time.numpy().copy()
+            times[selected] = 0.0
+            d.time.assign(times)
+            history_mask = wp.array(selected, dtype=wp.bool, device=self.model.device)
+            self._mujoco_warp.reset_history(self.mjw_model, d, reset=history_mask)
         self._update_xfrc_gravity_correction(world_mask, replace=True)
         if self.enable_sleeping:
             self._update_mjc_data(d, self.model, state, world_mask=world_mask)
@@ -9501,6 +9561,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             jt_damping = get_custom_attribute("actuator_damping")
             jt_dampingpoly = get_custom_attribute("actuator_dampingpoly")
             jt_armature = get_custom_attribute("actuator_armature")
+            jt_delay = get_custom_attribute("actuator_delay")
+            jt_nsample = get_custom_attribute("actuator_nsample")
+            jt_interp = get_custom_attribute("actuator_interp")
             jt_label = getattr(mujoco_attrs, "actuator_label", None)
 
             # Which sub-actuator a row feeds (as is_position): position->position only,
@@ -9549,6 +9612,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                         *(jt_dampingpoly[row] if jt_dampingpoly is not None else (0.0, 0.0)),
                     ],
                     "armature": float(jt_armature[row]) if jt_armature is not None else 0.0,
+                    "delay": float(jt_delay[row]) if jt_delay is not None else 0.0,
+                    "nsample": int(jt_nsample[row]) if jt_nsample is not None else 0,
+                    "interp": int(jt_interp[row]) if jt_interp is not None else 0,
                 }
                 for is_position in kinds:
                     joint_target_ranges[(dof, is_position)] = info
@@ -9565,6 +9631,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 kwargs["name"] = _unique_name(info["label"], used_jt_actuator_names)
             kwargs["damping"] = info["damping"]
             kwargs["armature"] = info["armature"]
+            for key in ("delay", "nsample", "interp"):
+                kwargs[key] = info[key]
             if info["ctrllimited"] is not None:
                 kwargs["ctrllimited"] = info["ctrllimited"]
             if info["has_ctrlrange"] and info["ctrlrange"] is not None:

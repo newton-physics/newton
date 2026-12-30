@@ -1204,6 +1204,57 @@ class TestImportMjcfBasic(unittest.TestCase):
         self.assertTrue(collision_flags & ShapeFlags.COLLIDE_SHAPES)
         self.assertTrue(collision_flags & ShapeFlags.VISIBLE)
 
+    def test_actuator_delay_and_reset(self):
+        """A delayed MJCF actuator applies its command late, and reset drops pending commands."""
+        mjcf = """
+<mujoco>
+    <option timestep="0.01" gravity="0 0 0"/>
+    <worldbody>
+        <body><joint name="j" axis="0 1 0"/><geom size="0.1"/></body>
+    </worldbody>
+    <actuator>
+        <motor joint="j" delay="0.03" nsample="3" interp="linear"/>
+    </actuator>
+</mujoco>
+"""
+        for use_mujoco_cpu in (True, False):
+            with self.subTest(use_mujoco_cpu=use_mujoco_cpu):
+                template = newton.ModelBuilder()
+                newton.solvers.SolverMuJoCo.register_custom_attributes(template)
+                template.add_mjcf(mjcf, ctrl_direct=True)
+                builder = template
+                if not use_mujoco_cpu:
+                    builder = newton.ModelBuilder()
+                    newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+                    builder.replicate(template, 2)
+                model = builder.finalize()
+                solver = newton.solvers.SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu)
+                state_0, state_1, control = model.state(), model.state(), model.control()
+                control.mujoco.ctrl.fill_(1.0)
+
+                def step(count, solver=solver, control=control):
+                    nonlocal state_0, state_1
+                    speeds = []
+                    for _ in range(count):
+                        solver.step(state_0, state_1, control, None, 0.01)
+                        state_0, state_1 = state_1, state_0
+                        speeds.append(state_0.joint_qd.numpy().copy())
+                    return np.array(speeds)
+
+                speeds = step(5)
+                np.testing.assert_allclose(speeds[:3], 0.0, atol=1e-6)
+                self.assertTrue(np.all(speeds[3] > 0.0))
+
+                mask = None
+                if not use_mujoco_cpu:
+                    mask = wp.array([True, False, False], dtype=wp.bool, device=model.device)
+                solver.reset(state_0, world_mask=mask)
+                speeds = step(3)
+                np.testing.assert_allclose(speeds[:, 0], 0.0, atol=1e-6)
+                if not use_mujoco_cpu:
+                    # The world that was not reset keeps receiving its command.
+                    self.assertTrue(np.all(np.diff(speeds[:, 1]) > 0.0))
+
     def test_massless_fixed_root_default_preserves_topology(self):
         builder = newton.ModelBuilder()
         builder.add_mjcf(MASSLESS_FIXED_ROOT_WITH_INTERNAL_FIXED_MJCF)
