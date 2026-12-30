@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from enum import IntFlag
 from typing import Any
 
+import numpy as np
 import warp as wp
 
 from ...core.types import override
@@ -529,7 +530,9 @@ class SolverStyle3D(SolverBase):
                 :attr:`~newton.ParticleFlags.KINEMATIC`, even with :attr:`Dynamics.AFFINE_BODY`.
             ValueError: If ``dynamics`` contains unsupported flags, or affine body dynamics
                 are selected for a model with ROD joints or D6 joints with more than
-                three linear or three angular axes.
+                three linear or three angular axes, or if deformable dynamics are
+                selected and a cloth edge has no positive Style3D rest area, as in
+                cloth from :meth:`~newton.ModelBuilder.add_cloth_grid`.
         """
 
         legacy_options = {
@@ -1145,7 +1148,16 @@ class SolverStyle3D(SolverBase):
             edge_indices = model.edge_indices.numpy()
             edge_bending_properties = model.edge_bending_properties.numpy().tolist()
             tri_aniso_ke = model.style3d.tri_aniso_ke.numpy().tolist()
-            edge_rest_area = model.style3d.edge_rest_area.numpy().tolist()
+            edge_rest_area = model.style3d.edge_rest_area.numpy()
+            invalid_edge_count = np.count_nonzero(~(edge_rest_area > 0.0))
+            if invalid_edge_count:
+                raise ValueError(
+                    f"{invalid_edge_count} of {len(edge_rest_area)} cloth edges have no positive Style3D rest area. "
+                    "Build the cloth with newton.solvers.style3d.add_cloth_grid() or "
+                    "newton.solvers.style3d.add_cloth_mesh(); the ModelBuilder methods of the same names "
+                    "do not set the Style3D attributes."
+                )
+            edge_rest_area = edge_rest_area.tolist()
             edge_bending_cot = model.style3d.edge_bending_cot.numpy().tolist()
 
             def assemble(max_neighbors):
