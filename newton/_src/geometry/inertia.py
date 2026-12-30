@@ -876,6 +876,152 @@ def compute_inertia_shape(
     raise ValueError(f"Unsupported shape type: {type}")
 
 
+def _compute_zero_thickness_shell_inertia(
+    type: int,
+    scale: Vec3,
+    src: Mesh | Heightfield | None,
+) -> tuple[float, np.ndarray, np.ndarray]:
+    """Compute the zero-thickness thin-shell limit of unit-density mass properties.
+
+    Returns ``(weight, com, inertia)`` such that ``inertia / weight`` and ``com`` match
+    ``lim_{t -> 0+} compute_inertia_shape(type, scale, src, 1.0, False, t)`` (inertia per
+    unit mass and center of mass), and ``weight`` is the first-order shell volume rate
+    ``lim_{t -> 0+} V(t) / t`` (surface area [m²] for spheres, boxes, capsules, straight
+    cylinders, and meshes). Returns zero weight and zero tensors for degenerate or
+    non-contributing shapes.
+    """
+    zero_com = np.zeros(3, dtype=np.float64)
+    zero_inertia = np.zeros((3, 3), dtype=np.float64)
+
+    if type in (GeoType.PLANE, GeoType.HFIELD, GeoType.GAUSSIAN):
+        return 0.0, zero_com, zero_inertia
+
+    if type == GeoType.SPHERE:
+        r = float(scale[0])
+        if not (math.isfinite(r) and r > 0.0):
+            return 0.0, zero_com, zero_inertia
+        area = 4.0 * math.pi * r * r
+        return area, zero_com, np.eye(3, dtype=np.float64) * (area * (2.0 / 3.0) * r * r)
+
+    if type == GeoType.BOX:
+        hx, hy, hz = float(scale[0]), float(scale[1]), float(scale[2])
+        if not (math.isfinite(hx) and math.isfinite(hy) and math.isfinite(hz) and hx > 0.0 and hy > 0.0 and hz > 0.0):
+            return 0.0, zero_com, zero_inertia
+        pair_sum = hy * hz + hx * hz + hx * hy
+        prod = hx * hy * hz
+        area = 8.0 * pair_sum
+        ixx = (8.0 / 3.0) * (pair_sum * (hy * hy + hz * hz) + 2.0 * prod * (hy + hz))
+        iyy = (8.0 / 3.0) * (pair_sum * (hx * hx + hz * hz) + 2.0 * prod * (hx + hz))
+        izz = (8.0 / 3.0) * (pair_sum * (hx * hx + hy * hy) + 2.0 * prod * (hx + hy))
+        return area, zero_com, np.diag([ixx, iyy, izz])
+
+    if type == GeoType.CAPSULE:
+        r, h = float(scale[0]), float(scale[1])
+        if not (math.isfinite(r) and math.isfinite(h) and r > 0.0 and h >= 0.0):
+            return 0.0, zero_com, zero_inertia
+        cap_area = 4.0 * math.pi * r * r
+        side_area = 4.0 * math.pi * r * h
+        area = cap_area + side_area
+        axial = side_area * (r * r) + cap_area * ((2.0 / 3.0) * r * r)
+        transverse = side_area * (0.5 * r * r + (1.0 / 3.0) * h * h) + cap_area * ((2.0 / 3.0) * r * r + r * h + h * h)
+        return area, zero_com, np.diag([transverse, transverse, axial])
+
+    if type == GeoType.CYLINDER:
+        r, h, barrel_radius = float(scale[0]), float(scale[1]), float(scale[2])
+        if not (math.isfinite(r) and math.isfinite(h) and math.isfinite(barrel_radius) and r > 0.0 and h > 0.0):
+            return 0.0, zero_com, zero_inertia
+        if barrel_radius == 0.0:
+            cap_area = 2.0 * math.pi * r * r
+            side_area = 4.0 * math.pi * r * h
+            area = cap_area + side_area
+            axial = side_area * (r * r) + cap_area * (0.5 * r * r)
+            transverse = side_area * (0.5 * r * r + (1.0 / 3.0) * h * h) + cap_area * (0.25 * r * r + h * h)
+            return area, zero_com, np.diag([transverse, transverse, axial])
+        if barrel_radius < h:
+            raise ValueError("barrel_radius must be zero or at least half_height")
+        u = _BARREL_INERTIA_NODES
+        w = _BARREL_INERTIA_WEIGHTS
+        u_sq = u * u
+        one_minus_u_sq = 1.0 - u_sq
+        barrel_sq = barrel_radius * barrel_radius
+        h_sq = h * h
+        end_offset = math.sqrt(max(barrel_sq - h_sq, 0.0))
+        profile_offset = np.sqrt(np.maximum(barrel_sq - h_sq * u_sq, 0.0))
+        rho = r + (h_sq * one_minus_u_sq) / (profile_offset + end_offset)
+        # Cancellation-free directional derivative d(rho)/d(-t) for (r - t, h - t, barrel_radius - t).
+        d_rho = 1.0 + (h * one_minus_u_sq / profile_offset) * (
+            1.0 - (h * end_offset) / ((barrel_radius + h) * (profile_offset + end_offset))
+        )
+        rho2 = rho * rho
+        rho3 = rho2 * rho
+        rho4 = rho2 * rho2
+        weight = float(math.pi * np.dot(w, rho2 + 2.0 * h * rho * d_rho))
+        axial = float(0.5 * math.pi * np.dot(w, rho4 + 4.0 * h * rho3 * d_rho))
+        radial = float(
+            math.pi
+            * np.dot(
+                w,
+                0.25 * rho4 + h * rho3 * d_rho + 3.0 * h_sq * u_sq * rho2 + 2.0 * h_sq * h * u_sq * rho * d_rho,
+            )
+        )
+        return weight, zero_com, np.diag([radial, radial, axial])
+
+    if type == GeoType.CONE:
+        r, h = float(scale[0]), float(scale[1])
+        if not (math.isfinite(r) and math.isfinite(h) and r > 0.0 and h > 0.0):
+            return 0.0, zero_com, zero_inertia
+        denom = 2.0 * h + r
+        weight = (2.0 / 3.0) * math.pi * r * denom
+        com_z = -h * (h + r) / denom
+        com = np.array([0.0, 0.0, com_z], dtype=np.float64)
+        axial = weight * (0.3 * r * r * (4.0 * h + r) / denom)
+        radial_origin = weight * (0.15 * r * r * (4.0 * h + r) / denom + 0.4 * h * h * (2.0 * h + 3.0 * r) / denom)
+        radial = radial_origin - weight * (com_z * com_z)
+        return weight, com, np.diag([radial, radial, axial])
+
+    if type == GeoType.ELLIPSOID:
+        rx, ry, rz = float(scale[0]), float(scale[1]), float(scale[2])
+        if not (math.isfinite(rx) and math.isfinite(ry) and math.isfinite(rz) and rx > 0.0 and ry > 0.0 and rz > 0.0):
+            return 0.0, zero_com, zero_inertia
+        pair_sum = ry * rz + rx * rz + rx * ry
+        prod = rx * ry * rz
+        weight = (4.0 / 3.0) * math.pi * pair_sum
+        ixx = weight * 0.2 * (ry * ry + rz * rz + 2.0 * prod * (ry + rz) / pair_sum)
+        iyy = weight * 0.2 * (rx * rx + rz * rz + 2.0 * prod * (rx + rz) / pair_sum)
+        izz = weight * 0.2 * (rx * rx + ry * ry + 2.0 * prod * (rx + ry) / pair_sum)
+        return weight, zero_com, np.diag([ixx, iyy, izz])
+
+    if type in (GeoType.MESH, GeoType.CONVEX_MESH):
+        if not isinstance(src, Mesh):
+            return 0.0, zero_com, zero_inertia
+        faces = np.asarray(src.indices, dtype=np.int64).reshape(-1, 3)
+        if len(faces) == 0:
+            return 0.0, zero_com, zero_inertia
+        scale_np = np.asarray(scale, dtype=np.float64)
+        if not np.all(np.isfinite(scale_np)):
+            return 0.0, zero_com, zero_inertia
+        vertices = np.asarray(src.vertices, dtype=np.float64).reshape(-1, 3) * scale_np
+        triangles = vertices[faces]
+        areas = 0.5 * np.linalg.norm(
+            np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0]), axis=1
+        )
+        total_area = float(areas.sum())
+        if not (math.isfinite(total_area) and total_area > 0.0):
+            return 0.0, zero_com, zero_inertia
+        # Shift by a vertex reference before accumulating moments to avoid cancellation far from origin.
+        reference = triangles[0, 0]
+        shifted = triangles - reference
+        com_rel = (areas[:, None] * shifted.mean(axis=1)).sum(axis=0) / total_area
+        com = com_rel + reference
+        relative = shifted - com_rel
+        sums = relative.sum(axis=1)
+        second = np.einsum("fi,fj->fij", sums, sums) + relative.transpose(0, 2, 1) @ relative
+        second = (areas[:, None, None] * second).sum(axis=0) / 12.0
+        return total_area, com, np.trace(second) * np.eye(3, dtype=np.float64) - second
+
+    raise ValueError(f"Unsupported shape type: {type}")
+
+
 def verify_and_correct_inertia(
     mass: float,
     inertia: wp.mat33,

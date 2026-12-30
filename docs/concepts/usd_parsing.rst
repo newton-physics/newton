@@ -854,7 +854,9 @@ Each enabled collider contributes mass to its body:
    surface (``"shell"``).  For ``newton:massModel = "shell"`` (or ``mjc:shellinertia = true``
    without ``mjc:inertia``), ``newton:shellThickness`` sets the wall thickness [m] measured
    inward from the outer surface; the sentinel ``-inf`` (default) falls back to
-   ``newton:contactMargin`` and density remains volumetric [kg/m³].  By contrast, MuJoCo's
+   ``newton:contactMargin`` and density remains volumetric [kg/m³].  When the wall thickness
+   resolves to zero and mass is authored, Newton uses the zero-thickness thin-shell limit
+   (surface mass distribution scaled to the authored mass) rather than solid geometry.  By contrast, MuJoCo's
    ``mjc:inertia = "shell"`` on ``MjcMeshCollisionAPI`` meshes follows MuJoCo's zero-thickness
    surface-area formula: unit-density mass equals surface area [m²], so collider/material
    density acts as area density [kg/m²] and shell thickness / contact margin are not used.

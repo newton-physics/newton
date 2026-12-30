@@ -4619,6 +4619,146 @@ def Xform "TensorOnly" (
         np.testing.assert_allclose(inertia, expected, atol=1e-5)
 
     @requires("pxr.Usd")
+    def test_zero_thickness_shell_with_authored_mass(self):
+        """Zero-thickness shell colliders with authored mass use the thin-shell limit rather than solid inertia."""
+        from pxr import Sdf, Usd, UsdGeom, UsdPhysics
+
+        def _import_stage(shape_kind: str, mass_model: str, thickness: float | None, *, mass_on_body: bool = False):
+            stage = Usd.Stage.CreateInMemory()
+            UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+            UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+            UsdPhysics.Scene.Define(stage, "/scene")
+            body = UsdGeom.Xform.Define(stage, "/body").GetPrim()
+            UsdPhysics.RigidBodyAPI.Apply(body)
+            if mass_on_body:
+                UsdPhysics.MassAPI.Apply(body).CreateMassAttr(2.0)
+
+            if shape_kind == "sphere":
+                shape = UsdGeom.Sphere.Define(stage, "/body/shape")
+                shape.CreateRadiusAttr(0.1)
+            elif shape_kind == "cube":
+                shape = UsdGeom.Cube.Define(stage, "/body/shape")
+                shape.CreateSizeAttr(0.4)
+            elif shape_kind == "capsule":
+                shape = UsdGeom.Capsule.Define(stage, "/body/shape")
+                shape.CreateRadiusAttr(0.1)
+                shape.CreateHeightAttr(0.4)
+                shape.CreateAxisAttr(UsdGeom.Tokens.z)
+            elif shape_kind == "cylinder":
+                shape = UsdGeom.Cylinder.Define(stage, "/body/shape")
+                shape.CreateRadiusAttr(0.1)
+                shape.CreateHeightAttr(0.4)
+                shape.CreateAxisAttr(UsdGeom.Tokens.z)
+            elif shape_kind == "cone":
+                shape = UsdGeom.Cone.Define(stage, "/body/shape")
+                shape.CreateRadiusAttr(0.2)
+                shape.CreateHeightAttr(0.6)
+                shape.CreateAxisAttr(UsdGeom.Tokens.z)
+            elif shape_kind == "mesh":
+                shape = UsdGeom.Mesh.Define(stage, "/body/shape")
+                box = newton.Mesh.create_box(0.2, 0.3, 0.4, duplicate_vertices=False, compute_inertia=False)
+                shape.CreatePointsAttr(box.vertices.tolist())
+                num_faces = len(box.indices) // 3
+                shape.CreateFaceVertexCountsAttr([3] * num_faces)
+                shape.CreateFaceVertexIndicesAttr(box.indices.tolist())
+            else:
+                raise AssertionError(f"Unexpected shape_kind: {shape_kind}")
+
+            prim = shape.GetPrim()
+            UsdPhysics.CollisionAPI.Apply(prim)
+            if not mass_on_body:
+                UsdPhysics.MassAPI.Apply(prim).CreateMassAttr(2.0)
+            prim.ApplyAPI("NewtonMassAPI")
+            prim.CreateAttribute("newton:massModel", Sdf.ValueTypeNames.Token).Set(mass_model)
+            if thickness is not None:
+                prim.CreateAttribute("newton:shellThickness", Sdf.ValueTypeNames.Float).Set(thickness)
+
+            builder = newton.ModelBuilder()
+            builder.add_usd(stage)
+            return (
+                float(builder.body_mass[0]),
+                np.array(builder.body_com[0], dtype=np.float64),
+                np.array(builder.body_inertia[0], dtype=np.float64).reshape(3, 3),
+            )
+
+        # Exact thin spherical shell: I = (2/3) * m * r^2 = 0.013333... (vs solid 2/5 * m * r^2 = 0.008).
+        r, m = 0.1, 2.0
+        thin_sphere_I = np.eye(3) * ((2.0 / 3.0) * m * r * r)
+        solid_sphere_I = np.eye(3) * (0.4 * m * r * r)
+
+        for thickness in (0.0, None):
+            for mass_on_body in (False, True):
+                with self.subTest(shape="sphere", thickness=thickness, mass_on_body=mass_on_body):
+                    mass, com, inertia = _import_stage("sphere", "shell", thickness, mass_on_body=mass_on_body)
+                    self.assertAlmostEqual(mass, m, places=6)
+                    np.testing.assert_allclose(com, [0.0, 0.0, 0.0], atol=1e-7)
+                    np.testing.assert_allclose(inertia, thin_sphere_I, rtol=1e-5)
+
+        # Solid massModel preserves solid inertia.
+        _, _, solid_I = _import_stage("sphere", "solid", None)
+        np.testing.assert_allclose(solid_I, solid_sphere_I, rtol=1e-5)
+
+        # Continuity as shellThickness -> 0+ across all USD collider shape types.
+        for shape_kind, tiny_t, tol in (
+            ("sphere", 1e-4, 2e-3),
+            ("cube", 1e-4, 2e-3),
+            ("capsule", 1e-4, 2e-3),
+            ("cylinder", 1e-4, 2e-3),
+            ("cone", 1e-4, 2e-3),
+            ("mesh", 1e-3, 2e-3),
+        ):
+            with self.subTest(continuity_shape=shape_kind):
+                m_zero, com_zero, I_zero = _import_stage(shape_kind, "shell", 0.0)
+                m_unset, com_unset, I_unset = _import_stage(shape_kind, "shell", None)
+                _m_tiny, com_tiny, I_tiny = _import_stage(shape_kind, "shell", tiny_t)
+                _, _, I_solid = _import_stage(shape_kind, "solid", None)
+
+                self.assertAlmostEqual(m_zero, m, places=6)
+                self.assertAlmostEqual(m_unset, m, places=6)
+                np.testing.assert_allclose(I_zero, I_unset, rtol=1e-6, atol=1e-8)
+                np.testing.assert_allclose(com_zero, com_unset, atol=1e-7)
+                np.testing.assert_allclose(I_zero, I_tiny, rtol=tol, atol=1e-6)
+                np.testing.assert_allclose(com_zero, com_tiny, atol=tol)
+                self.assertGreater(np.trace(I_zero), np.trace(I_solid))
+
+        # Single-prim rigid body + collider with authored mass and unauthored shellThickness.
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+        UsdPhysics.Scene.Define(stage, "/scene")
+        sphere = UsdGeom.Sphere.Define(stage, "/sphere_body")
+        sphere.CreateRadiusAttr(r)
+        prim = sphere.GetPrim()
+        UsdPhysics.RigidBodyAPI.Apply(prim)
+        UsdPhysics.CollisionAPI.Apply(prim)
+        UsdPhysics.MassAPI.Apply(prim).CreateMassAttr(m)
+        prim.ApplyAPI("NewtonMassAPI")
+        prim.CreateAttribute("newton:massModel", Sdf.ValueTypeNames.Token).Set("shell")
+        builder = newton.ModelBuilder()
+        builder.add_usd(stage)
+        self.assertAlmostEqual(builder.body_mass[0], m, places=6)
+        np.testing.assert_allclose(np.array(builder.body_inertia[0]).reshape(3, 3), thin_sphere_I, rtol=1e-5)
+
+        # Unauthored mass with zero-thickness shell still warns and yields zero mass.
+        stage_no_mass = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage_no_mass, UsdGeom.Tokens.z)
+        UsdGeom.SetStageMetersPerUnit(stage_no_mass, 1.0)
+        UsdPhysics.Scene.Define(stage_no_mass, "/scene")
+        body_prim = UsdGeom.Xform.Define(stage_no_mass, "/body").GetPrim()
+        UsdPhysics.RigidBodyAPI.Apply(body_prim)
+        sphere2 = UsdGeom.Sphere.Define(stage_no_mass, "/body/sphere")
+        sphere2.CreateRadiusAttr(r)
+        prim2 = sphere2.GetPrim()
+        UsdPhysics.CollisionAPI.Apply(prim2)
+        prim2.ApplyAPI("NewtonMassAPI")
+        prim2.CreateAttribute("newton:massModel", Sdf.ValueTypeNames.Token).Set("shell")
+        builder_no_mass = newton.ModelBuilder()
+        with self.assertWarnsRegex(UserWarning, "zero mass and inertia"):
+            builder_no_mass.add_usd(stage_no_mass)
+        self.assertEqual(builder_no_mass.body_mass[0], 0.0)
+        np.testing.assert_allclose(np.array(builder_no_mass.body_inertia[0]).reshape(3, 3), np.zeros((3, 3)), atol=0.0)
+
+    @requires("pxr.Usd")
     def test_newton_inertia_tensor_validation(self):
         """Malformed newton:inertia tensors emit warnings and fall back to shape-derived values."""
         from pxr import Usd
