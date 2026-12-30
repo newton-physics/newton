@@ -1053,6 +1053,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     else ""
                 )
             )
+        # The default self-contact schedule depends on the iteration count.
+        self.iterations = iterations
         # Per-step schedule cache; refreshed at every step() so runtime
         # set_collision_frequency() changes take effect at the next step.
         self._self_contact_mode_this_step, self._self_contact_freq_this_step = self._resolve_self_contact_schedule()
@@ -1140,7 +1142,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             )
 
         # Common parameters
-        self.iterations = iterations
         self.friction_epsilon = friction_epsilon
         self.rigid_soft_contact_use_log_barrier = bool(rigid_soft_contact_use_log_barrier)
 
@@ -5693,10 +5694,14 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             wp.copy(state_out.vbd.relaxation_twist_reference, state_in.vbd.relaxation_twist_reference)
 
     def _default_collision_frequency_type(self, slot: SolverBase.CollisionSlot) -> SolverBase.CollisionFrequencyType:
-        """Resolve ``AUTO``: ``PRE_POST_INIT`` for enabled self-contact and rigid DAT, else the base default."""
+        """Resolve ``AUTO``: ``ITERATIONS`` for self-contact, ``PRE_POST_INIT`` with rigid DAT, else the base default."""
         Frequency = SolverBase.CollisionFrequencyType
         if slot == SolverBase.CollisionSlot.SOFT_SELF_CONTACT and self.particle_enable_self_contact:
-            return Frequency.PRE_POST_INIT
+            # DAT truncates displacements from the last detection pose. A detection right after
+            # the inertial step would make that pose the reference before any contact force has
+            # acted, and a resting pile would then keep part of its inertial descent in every step.
+            # Rigid DAT shares the reference and needs the same schedule in both slots.
+            return Frequency.PRE_POST_INIT if self.rigid_soft_enable_dat else Frequency.ITERATIONS
         if slot == SolverBase.CollisionSlot.RIGID and self.rigid_soft_enable_dat:
             # Symmetric to the self-contact slot: rigid DAT references reset at each
             # detection, so AUTO detects before and right after initialization.
@@ -5724,8 +5729,14 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
 
     def _resolve_self_contact_schedule(self) -> tuple[SolverBase.CollisionFrequencyType, int]:
         """Resolve the soft self-contact slot to its effective mode and frequency."""
+        Frequency = SolverBase.CollisionFrequencyType
         slot = SolverBase.CollisionSlot.SOFT_SELF_CONTACT
-        return self._resolved_collision_frequency_type(slot), self._collision_frequency[slot]
+        mode = self._resolved_collision_frequency_type(slot)
+        if self._collision_frequency_type[slot] == Frequency.AUTO and mode == Frequency.ITERATIONS:
+            # Halfway through the iterations and at most once: twice this frequency is past the
+            # last iteration. A single iteration has no midpoint and keeps the first detection.
+            return mode, max(2, self.iterations // 2 + 1)
+        return mode, self._collision_frequency[slot]
 
     def _self_contact_is_due(self, iter_num: int) -> bool:
         """Return whether iterative soft self-contact detection is due before this iteration."""

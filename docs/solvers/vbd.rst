@@ -416,8 +416,10 @@ buffers of ``particle_vertex_contact_buffer_size`` and
 ``particle_edge_contact_buffer_size`` entries, and filtered by topological
 distance (``particle_topological_contact_filter_threshold``) and rest-shape
 distance (``particle_rest_shape_contact_exclusion_radius``). It runs on the
-schedule of the ``SOFT_SELF_CONTACT`` collision slot, by default before and
-after the inertial step of every substep. Rigid-soft records (particles, and
+schedule of the ``SOFT_SELF_CONTACT`` collision slot, by default before the
+inertial step of every substep and, with two or more iterations, once halfway
+through them (before and after the inertial step with
+``rigid_soft_enable_dat``). Rigid-soft records (particles, and
 with ``enable_rigid_soft_full_surface_contact`` also soft edges and faces) and
 body-body records come from the :class:`~newton.CollisionPipeline`, which
 detects out to its ``soft_contact_gap`` beyond :attr:`~newton.Model.particle_radius` plus the
@@ -619,7 +621,8 @@ The real call tree, with the control flow written out:
      _initialize_particle_body_attachments -> step_particle_body_attachment_lambda_rho
                                 (attachment rho from the endpoints' support; retained
                                  multipliers scaled by 0.999 by default)
-     collision detection (default: self-contact before and after this initialization;
+     collision detection (default: self-contact before this initialization and halfway through the
+                          iterations, or before and after it with rigid-soft DAT;
                           rigid contacts before it only, or before and after it with rigid-soft DAT)
      for iteration in range(iterations):
          if detection is due in this iteration (ITERATIONS schedule only):

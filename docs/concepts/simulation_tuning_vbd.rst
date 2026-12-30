@@ -158,12 +158,12 @@ can inherit ``model.vbd`` settings.
      - None in normal use.
    * - ``collision_frequency_type``, ``collision_frequency``
        (``SOFT_SELF_CONTACT`` slot)
-     - When self-contact detection runs. ``AUTO`` resolves to before and
-       after the inertial step. ``ITERATIONS`` with frequency :math:`k`
-       detects before the inertial step and then before iterations
-       :math:`k, 2k, \ldots`; the pass after the inertial step does not run,
-       so a :math:`k` above the iteration count detects less often than
-       ``AUTO``.
+     - When self-contact detection runs. ``AUTO`` resolves to before the
+       inertial step and once halfway through the iterations, or to before and
+       after the inertial step with ``rigid_soft_enable_dat``. ``ITERATIONS``
+       with frequency :math:`k` detects before the inertial step and then
+       before iterations :math:`k, 2k, \ldots`, so a :math:`k` above the
+       iteration count detects less often than ``AUTO``.
      - Fast motion with a small gap; for jitter only as the last resort.
      - One detection pass per refresh.
    * - ``rigid_soft_contact_use_log_barrier`` (False)
@@ -505,9 +505,13 @@ arrays, the four distances are:
        query radius in the model, with ``rigid_soft_enable_dat``
 
 The force kernels act below the interaction distance; detection finds pairs
-out to the query radius. The default self-contact schedule detects before and
-after the inertial step of every substep, so the motion budget is refreshed
-twice per substep.
+out to the query radius. The default self-contact schedule detects before the
+inertial step of every substep and once halfway through its iterations, so the
+motion budget is refreshed twice per substep (once with a single iteration).
+The second detection waits for the iterations because DAT measures motion from
+the last detection. Right after the inertial step (``PRE_POST_INIT``) that pose
+has moved with gravity but not yet with the contact forces, and a pile of cloth
+at rest can then sink into its support a little in every substep.
 
 **What DAT does to motion.** DAT works on the displacement each vertex has
 accumulated since the last detection, and it has two distinct parts. Its knobs
@@ -922,7 +926,7 @@ Work through these steps in order and stop at the first one that fixes it.
       )
 
    This detects before the inertial step and then before every second
-   iteration, in place of the pass after the inertial step. With
+   iteration, in place of the default pass halfway through the iterations. With
    ``rigid_soft_enable_dat`` on, give the ``RIGID`` slot the same type and
    frequency; the solver raises in ``step`` otherwise, because the two DAT
    families share one motion reference. A ``RIGID`` slot on ``ITERATIONS``
