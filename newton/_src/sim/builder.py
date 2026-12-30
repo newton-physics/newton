@@ -97,9 +97,11 @@ from ..utils.deprecation import deprecate_nonkeyword_arguments, warn_deprecation
 from ..utils.mesh import MeshAdjacency, split_mesh_components
 from .body_variants import (
     _BodyVariants,
+    _distinct_variant_sets,
     _plan_variant_rows,
     _snapshot_variants,
     _validate_variant_builder,
+    _VariantSet,
     _VariantShape,
     _VariantShapeRows,
 )
@@ -4386,6 +4388,7 @@ class ModelBuilder:
                 self._check_merged_world_values(full_key, attr.values)
         # Groups defined by criteria become assigned groups here; resolving them may raise.
         shape_groups = builder._resolved_shape_groups()
+        variant_sets = builder._resolved_variant_sets()
         self._merge_shape_group_flags(builder._shape_group_flags)
         attribute_specs = self._builder_merge_attribute_specs()
         bases = self._builder_merge_counts(self)
@@ -4597,6 +4600,7 @@ class ModelBuilder:
             # Copies share the variant sets by identity.
             for body, body_variants in builder._body_variants.items():
                 shifted = body_variants.shifted(int(shape_start))
+                shifted = replace(shifted, variant_set=variant_sets.get(id(shifted.variant_set), shifted.variant_set))
                 if material_ids:
                     shifted = replace(shifted, material_ids=tuple(material_ids[i] for i in shifted.material_ids))
                 self._body_variants[body + int(body_start)] = shifted
@@ -7256,8 +7260,9 @@ class ModelBuilder:
         self._merge_shape_group_flags(*(variant._shape_group_flags for variant in variants))
         for variant, snapshot in zip(variants, variant_set.variants, strict=True):
             if variant._shape_group_rules:
-                for shape, groups in zip(snapshot.shapes, variant._resolved_shape_groups(), strict=True):
-                    shape.values["_shape_groups"] = groups
+                groups = variant._resolved_shape_groups()
+                for shape, index in zip(snapshot.shapes, variant.body_shapes.get(0, ()), strict=True):
+                    shape.values["_shape_groups"] = groups[index]
         rows = _plan_variant_rows(variant_set, initial, self.body_label[body])
         # Merge the declarations into copies, so the variants' own declarations keep their notify flags.
         declarations: dict[str, ModelBuilder.CustomAttribute] = {}
@@ -10118,29 +10123,104 @@ class ModelBuilder:
         self._shape_group_flags = merged
 
     def _resolve_shape_groups(self) -> dict[str, np.ndarray]:
-        """Membership mask of each shape group."""
+        """Membership mask of each shape group over the shapes, then the variant shapes.
+
+        The variant shapes follow in the order of :func:`_distinct_variant_sets`. A variant row is in a
+        group if any shape it can hold is, so groups that exclude others still reach rows that hold a
+        shape outside the excluded group.
+        """
+        variant_sets = _distinct_variant_sets(self)
+        candidates = [
+            shape for variant_set in variant_sets for variant in variant_set.variants for shape in variant.shapes
+        ]
         variant_rows = [
             np.arange(variants.row_start, variants.row_start + variants.variant_set.row_count)
             for variants in self._body_variants.values()
         ]
+        flags = np.asarray(self.shape_flags, dtype=np.int64)
+        opacity = np.asarray(self.shape_opacity, dtype=np.float32)
+        if candidates:
+            flags = np.concatenate([flags, [int(c.values["shape_flags"]) for c in candidates]])
+            opacity = np.concatenate([opacity, [float(c.values.get("shape_opacity", 1.0)) for c in candidates]])
         flags = query_shape_flags(
-            np.asarray(self.shape_flags, dtype=np.int64),
-            np.asarray(self.shape_opacity, dtype=np.float32),
+            flags,
+            opacity,
             np.concatenate(variant_rows, dtype=np.int64) if variant_rows else np.zeros(0, dtype=np.int64),
         )
-        return resolve_shape_groups(self._shape_groups, self._shape_group_rules, labels=self.shape_label, flags=flags)
+        labels = [*self.shape_label]
+        for variant_set in variant_sets:
+            labels.extend(
+                f"{variant.label}/{shape.label}" for variant in variant_set.variants for shape in variant.shapes
+            )
+        members = resolve_shape_groups(
+            [*self._shape_groups, *(c.values["_shape_groups"] for c in candidates)],
+            self._shape_group_rules,
+            labels=labels,
+            flags=flags,
+        )
+        if not candidates:
+            return members
+        # Fold the shapes each row can hold into the row.
+        shape_count = len(self.shape_label)
+        row_starts = {}
+        for variants in self._body_variants.values():
+            row_starts.setdefault(id(variants.variant_set), []).append(variants.row_start)
+        first = shape_count
+        for variant_set in variant_sets:
+            table = np.array(variant_set.row_shapes, dtype=np.int64)
+            variant_start = first + np.concatenate(([0], np.cumsum([len(v.shapes) for v in variant_set.variants])[:-1]))
+            held = np.where(table >= 0, variant_start[:, None] + table, -1)
+            starts = np.asarray(row_starts[id(variant_set)], dtype=np.int64)
+            rows = (starts[:, None] + np.arange(held.shape[1])).ravel()
+            for mask in members.values():
+                mask[rows] = np.tile(((mask[held] & (held >= 0)).any(axis=0)), len(starts))
+            first += sum(len(v.shapes) for v in variant_set.variants)
+        return members
+
+    def _assigned_shape_groups(
+        self, members: Mapping[str, np.ndarray], groups: Sequence[tuple[str, ...]], offset: int
+    ) -> list[tuple[str, ...]]:
+        """``groups`` with the groups defined by criteria that the entries from ``offset`` of ``members`` are in."""
+        groups = list(groups)
+        for name, mask in members.items():
+            if self._shape_group_rules.get(name) is not None:
+                for entry in np.flatnonzero(mask[offset : offset + len(groups)]).tolist():
+                    if name not in groups[entry]:
+                        groups[entry] = (*groups[entry], name)
+        return groups
 
     def _resolved_shape_groups(self) -> list[tuple[str, ...]]:
         """Names of the groups each shape is in, including groups defined by criteria."""
         if not self._shape_group_rules:
             return self._shape_groups
-        shape_groups = list(self._shape_groups)
-        for name, members in self._resolve_shape_groups().items():
-            if self._shape_group_rules.get(name) is not None:
-                for shape in np.flatnonzero(members).tolist():
-                    if name not in shape_groups[shape]:
-                        shape_groups[shape] = (*shape_groups[shape], name)
-        return shape_groups
+        return self._assigned_shape_groups(self._resolve_shape_groups(), self._shape_groups, 0)
+
+    def _resolved_variant_sets(self) -> dict[int, _VariantSet]:
+        """Copies of the variant sets, by the identity of the set they replace, whose shapes are assigned the groups defined by criteria."""
+        if not self._shape_group_rules or not self._body_variants:
+            return {}
+        members = self._resolve_shape_groups()
+        offset = len(self.shape_label)
+        resolved = {}
+        for variant_set in _distinct_variant_sets(self):
+            shapes = [shape for variant in variant_set.variants for shape in variant.shapes]
+            groups = iter(
+                self._assigned_shape_groups(members, [shape.values["_shape_groups"] for shape in shapes], offset)
+            )
+            offset += len(shapes)
+            resolved[id(variant_set)] = _VariantSet(
+                tuple(
+                    replace(
+                        variant,
+                        shapes=tuple(
+                            replace(shape, values={**shape.values, "_shape_groups": next(groups)})
+                            for shape in variant.shapes
+                        ),
+                    )
+                    for variant in variant_set.variants
+                )
+            )
+        return resolved
 
     def add_shape(
         self,
@@ -16541,8 +16621,8 @@ class ModelBuilder:
             m.shape_flags = wp.array(self.shape_flags, dtype=wp.int32)
             m._shape_groups = {
                 name: ShapeGroup(
-                    np.flatnonzero(members).astype(np.int32),
-                    self._shape_group_flags.get(name, 0),
+                    np.flatnonzero(members[: self._variant_shape_rows.start]).astype(np.int32),
+                    np.flatnonzero(members[self._variant_shape_rows.start :]).astype(np.int32),
                 )
                 for name, members in shape_groups.items()
             }

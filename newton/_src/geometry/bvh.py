@@ -156,19 +156,26 @@ BVH_SHAPE_INACTIVE = wp.constant(wp.uint32(0xFFFFFFFF))
 def mark_inactive_bvh_shapes(
     variant_entries: wp.array[wp.int32],
     flags_mask: wp.int32,
+    variant_member: wp.array[wp.bool],
     bvh_shape_enabled: wp.array[wp.uint32],
     shape_variant_shape: wp.array[wp.int32],
     shape_flags: wp.array[wp.int32],
     shape_opacity: wp.array[wp.float32],
     query_shapes: wp.array[wp.uint32],
 ):
-    """Mark the BVH entries of a query's variant rows that are empty, or hold a shape with none of ``flags_mask``
-    if it is nonzero, by :data:`BVH_SHAPE_INACTIVE`, and restore the others."""
+    """Mark the BVH entries of a query's variant rows that are empty, or hold a shape outside the query, by
+    :data:`BVH_SHAPE_INACTIVE`, and restore the others.
+
+    A query with ``variant_member`` holds the variant shapes it marks. One without holds a shape if it has any of
+    ``flags_mask``, if that is nonzero."""
     entry = variant_entries[wp.tid()]
     shape = bvh_shape_enabled[entry]
     s = wp.int32(shape)
-    active = shape_variant_shape[s] >= 0
-    if active and flags_mask != 0:
+    held = shape_variant_shape[s]
+    active = held >= 0
+    if active and variant_member.shape[0] > 0:
+        active = variant_member[held]
+    elif active and flags_mask != 0:
         flags = shape_flags[s]
         if shape_opacity.shape[0] > 0 and shape_opacity[s] <= 0.0:
             flags = flags & ~_SHAPE_FLAG_VISIBLE

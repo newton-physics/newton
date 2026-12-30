@@ -1265,8 +1265,9 @@ class Model:
         query and the variant rows inactive at the last refit."""
         self._bvh_query_rows: dict[str | None, int] = {}
         """Row of :attr:`_bvh_query_shapes` by the shape group a query is limited to, or ``None``."""
-        self._bvh_query_variants: dict[str | None, tuple[wp.array[wp.int32], int]] = {}
-        """BVH entries of the variant rows of each query that has any, and the shape flags, if nonzero, a row needs any of."""
+        self._bvh_query_variants: dict[str | None, tuple[wp.array[wp.int32], int, wp.array[wp.bool]]] = {}
+        """BVH entries of the variant rows of each query that has any, the shape flags, if nonzero, a row needs any of,
+        and for a shape group, which variant shapes are in it."""
         self.bvh_shape_bounds: wp.array2d[wp.vec3f] | None = None
         """Local-space AABB per shape (min/max) for mesh and gaussian shapes, shape ``[shape_count, 2]`` [m]."""
         self.bvh_shape_world_transforms: wp.array[wp.transformf] | None = None
@@ -2484,13 +2485,17 @@ class Model:
             variant_rows,
         )
         # The BVH holds the shapes of every query.
-        queries = {None: ((flags & int(shape_flags)) != 0, int(shape_flags))}
+        queries = {None: ((flags & int(shape_flags)) != 0, int(shape_flags), None)}
         for name in shape_groups:
             group = self._shape_groups[name]
             members = np.zeros(shape_count, dtype=bool)
             members[group.shapes] = True
-            queries[name] = (members, group.flags)
-        shapes = np.flatnonzero(np.logical_or.reduce([members for members, _ in queries.values()]))
+            variant_members = None
+            if self._has_variant_rows:
+                variant_members = np.zeros(self._variant_shape_count, dtype=bool)
+                variant_members[group.variants] = True
+            queries[name] = (members, 0, variant_members)
+        shapes = np.flatnonzero(np.logical_or.reduce([members for members, *_ in queries.values()]))
         self.bvh_shape_enabled = wp.array(shapes.astype(np.uint32), dtype=wp.uint32, device=device)
         self.bvh_shape_count_enabled = len(shapes)
         self.bvh_shape_world_transforms = wp.empty(shape_count, dtype=wp.transformf, device=device)
@@ -2500,12 +2505,20 @@ class Model:
         query_shapes = np.full((len(queries), len(shapes)), 0xFFFFFFFF, dtype=np.uint32)
         self._bvh_query_rows = {name: row for row, name in enumerate(queries)}
         self._bvh_query_variants = {}
-        for name, (members, query_flags) in queries.items():
+        for name, (members, query_flags, variant_members) in queries.items():
             is_member = members[shapes]
             query_shapes[self._bvh_query_rows[name], is_member] = shapes[is_member]
             entries = np.flatnonzero(is_member & is_variant).astype(np.int32)
             if len(entries):
-                self._bvh_query_variants[name] = (wp.array(entries, dtype=wp.int32, device=device), query_flags)
+                self._bvh_query_variants[name] = (
+                    wp.array(entries, dtype=wp.int32, device=device),
+                    query_flags,
+                    wp.array(
+                        np.zeros(0, dtype=bool) if variant_members is None else variant_members,
+                        dtype=wp.bool,
+                        device=device,
+                    ),
+                )
         self._bvh_query_shapes = wp.array(query_shapes, dtype=wp.uint32, device=device)
 
         if self.bvh_shape_count_enabled == 0:
@@ -2590,13 +2603,14 @@ class Model:
         opacity = (
             self.shape_opacity if self.shape_opacity is not None else wp.empty(0, dtype=wp.float32, device=self.device)
         )
-        for name, (entries, flags) in self._bvh_query_variants.items():
+        for name, (entries, flags, variant_member) in self._bvh_query_variants.items():
             wp.launch(
                 mark_inactive_bvh_shapes,
                 dim=len(entries),
                 inputs=[
                     entries,
                     flags,
+                    variant_member,
                     self.bvh_shape_enabled,
                     self._shape_variant_shape,
                     self.shape_flags,

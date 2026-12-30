@@ -44,8 +44,8 @@ class ShapeGroup:
 
     shapes: np.ndarray
     """Sorted indices of the group's shapes, int32."""
-    flags: int
-    """Flags the group was defined with; a variant row is skipped while the shape it holds has none of them."""
+    variants: np.ndarray
+    """Sorted indices of the variant shapes in the group, int32; a variant row is skipped while the shape it holds is not one."""
 
 
 def validate_shape_group_names(names: Sequence[str] | None, what: str) -> tuple[str, ...]:

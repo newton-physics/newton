@@ -228,6 +228,15 @@ def _snapshot_variants(
     )
 
 
+def _distinct_variant_sets(builder: ModelBuilder) -> list[_VariantSet]:
+    """The variant sets of ``builder``'s bodies, each once, in body order."""
+    sets = {}
+    for body in sorted(builder._body_variants):
+        variant_set = builder._body_variants[body].variant_set
+        sets.setdefault(id(variant_set), variant_set)
+    return list(sets.values())
+
+
 def _plan_variant_rows(variant_set: _VariantSet, initial: int, body_label: str) -> list[_VariantRow]:
     """The shape rows a body needs to hold any variant of ``variant_set``.
 
@@ -283,12 +292,9 @@ class _VariantShapeRows:
     def __init__(self, builder: ModelBuilder):
         self.start = builder.shape_count
         """Index of the first variant shape row."""
-        self.variant_sets: dict[int, _VariantSet] = {}
+        self.variant_sets: dict[int, _VariantSet] = {id(s): s for s in _distinct_variant_sets(builder)}
         """Distinct variant sets, by identity, in body order."""
         self._rows: dict[str, Any] = {}
-        for body in sorted(builder._body_variants):
-            variant_set = builder._body_variants[body].variant_set
-            self.variant_sets.setdefault(id(variant_set), variant_set)
         for variant_set in self.variant_sets.values():
             for variant in variant_set.variants:
                 for shape in variant.shapes:

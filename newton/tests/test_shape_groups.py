@@ -329,6 +329,80 @@ def test_intersect_ray_shape_group_variant_flags_after_merge(test: TestShapeGrou
     np.testing.assert_array_equal(_cast_down(model, None, device)[1], rows)
 
 
+def test_intersect_ray_shape_group_composed_variant_groups(test: TestShapeGroups, device):
+    """Make a group that includes or excludes a flags group follow that group's hits through variant swaps."""
+
+    def collider(visible: bool) -> newton.ModelBuilder:
+        builder = newton.ModelBuilder()
+        body = builder.add_body()
+        builder.add_shape_box(body, hx=0.2, hy=0.2, hz=0.2, cfg=newton.ModelBuilder.ShapeConfig(is_visible=visible))
+        return builder
+
+    def scene(merge: bool) -> newton.Model:
+        env = newton.ModelBuilder()
+        env.add_body_variants(env.add_body(), [collider(True), collider(False)])
+        if merge:
+            env.add_shape_group("seen", flags=VISIBLE)
+            env.add_shape_group("camera", groups=["seen"])
+            env.add_shape_group("hidden", exclude_groups=["seen"])
+            robot = newton.ModelBuilder()
+            robot.add_builder(env)
+            env = robot
+        builder = newton.ModelBuilder()
+        builder.replicate(env, 2)
+        if not merge:
+            builder.add_shape_group("seen", flags=VISIBLE)
+            builder.add_shape_group("camera", groups=["seen"])
+            builder.add_shape_group("hidden", exclude_groups=["seen"])
+        builder.default_bvh_cfg.shape_flags |= COLLIDE_SHAPES
+        builder.default_bvh_cfg.shape_groups = ("seen", "camera", "hidden")
+        model = builder.finalize(device=device)
+        model.select_body_variants(wp.array([0, 1], dtype=wp.int32, device=device))
+        model.bvh_refit_shapes(model.state())
+        return model
+
+    for merge in (False, True):
+        model = scene(merge)
+        rows = _group_shapes(model, "seen")
+        for name, expected in (("seen", [rows[0], -1]), ("camera", [rows[0], -1]), ("hidden", [-1, rows[1]])):
+            with test.subTest(shape_group=name, merge=merge):
+                test.assertEqual(_group_shapes(model, name), rows)
+                np.testing.assert_array_equal(_cast_down(model, name, device)[1], expected)
+
+
+def test_shape_group_labels_follow_variant_shape_order(test: TestShapeGroups, device):
+    """Select the same variant shape by label as by config when collapsing reorders the body's shapes."""
+
+    def variant(tagged: bool) -> newton.ModelBuilder:
+        builder = newton.ModelBuilder()
+        root = builder.add_link(label="root")
+        second, first = builder.add_link(label="second"), builder.add_link(label="first")
+        joints = [builder.add_joint_free(root)]
+        joints += [builder.add_joint_fixed(root, link) for link in (second, first)]
+        builder.add_articulation(joints)
+        for body, x, label in ((root, 0.0, "s0"), (first, 1.0, "s1_tool"), (second, 2.0, "s2")):
+            cfg = ShapeConfig(groups=("tool",) if tagged and label == "s1_tool" else ())
+            builder.add_shape_box(
+                body, xform=wp.transform((x, 0.0, 0.0), wp.quat_identity()), hx=0.1, hy=0.1, hz=0.1, cfg=cfg, label=label
+            )  # fmt: skip
+        builder.collapse_fixed_joints()
+        if not tagged:
+            builder.add_shape_group("tool", shapes="s1_tool")
+        return builder
+
+    held = {}
+    for tagged in (True, False):
+        env = newton.ModelBuilder()
+        env.add_body_variants(env.add_body(), [variant(tagged)])
+        model = env.finalize(device=device)
+        (row,) = _group_shapes(model, "tool")
+        held[tagged] = model._variant_shape_geometry["shape_transform"].numpy()[
+            model._shape_variant_shape.numpy()[row], 0
+        ]
+    test.assertAlmostEqual(held[True], 1.0)
+    test.assertAlmostEqual(held[False], held[True])
+
+
 devices = get_test_devices()
 add_function_test(TestShapeGroups, "test_intersect_ray_shape_groups", test_intersect_ray_shape_groups, devices=devices)
 add_function_test(
@@ -341,6 +415,18 @@ add_function_test(
     TestShapeGroups,
     "test_intersect_ray_shape_group_variant_flags_after_merge",
     test_intersect_ray_shape_group_variant_flags_after_merge,
+    devices=devices,
+)
+add_function_test(
+    TestShapeGroups,
+    "test_intersect_ray_shape_group_composed_variant_groups",
+    test_intersect_ray_shape_group_composed_variant_groups,
+    devices=devices,
+)
+add_function_test(
+    TestShapeGroups,
+    "test_shape_group_labels_follow_variant_shape_order",
+    test_shape_group_labels_follow_variant_shape_order,
     devices=devices,
 )
 
