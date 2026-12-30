@@ -2409,7 +2409,9 @@ class TestActuatorControlNeuralLSTM(unittest.TestCase):
             control_target_vel_attr="joint_target_qd",
         )
 
+        self.assertIsNone(drive._net_input.grad)
         actuator.set_effort_mode_implicit(response=response)
+        self.assertIsNotNone(drive._net_input.grad)
         response.refresh(state)
         sa, sb = actuator.state(), actuator.state()
         control.joint_f.zero_()

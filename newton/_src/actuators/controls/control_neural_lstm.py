@@ -314,21 +314,6 @@ class ActuatorControlNeuralLSTM(ActuatorControlBase):
                 _flatten_lstm_weights(self.network)
             return
 
-        runtime, _ = load_checkpoint(
-            self.model_path,
-            device=device,
-            input_batch_axes={
-                self._input_name: 1,
-                self._hidden_in_name: 1,
-                self._cell_in_name: 1,
-            },
-            requires_grad=True,
-        )
-        self._network = runtime
-        self.network = runtime
-
-        self._net_input = wp.zeros((1, num_actuators, 2), dtype=wp.float32, device=device)
-        self._net_input.requires_grad = True
         self._grad_seed = wp.full((num_actuators, 1), 1.0, dtype=wp.float32, device=device)
         self._next_hidden = wp.zeros(
             (self._num_layers, num_actuators, self._hidden_size), dtype=wp.float32, device=device
@@ -337,13 +322,7 @@ class ActuatorControlNeuralLSTM(ActuatorControlBase):
             (self._num_layers, num_actuators, self._hidden_size), dtype=wp.float32, device=device
         )
 
-        outputs = runtime(
-            {
-                self._input_name: self._net_input,
-                self._hidden_in_name: self._next_hidden,
-                self._cell_in_name: self._next_cell,
-            }
-        )
+        outputs = self._prepare_network(requires_grad)
         out_shape = outputs[self._output_name].shape
         if out_shape != (num_actuators, 1):
             raise ValueError(
@@ -371,6 +350,33 @@ class ActuatorControlNeuralLSTM(ActuatorControlBase):
         self._dtau_dq = wp.zeros(num_actuators, dtype=wp.float32, device=device)
         self._dtau_dqd = wp.zeros(num_actuators, dtype=wp.float32, device=device)
 
+    def _prepare_network(self, requires_grad: bool) -> dict[str, wp.array]:
+        # Warm the network before graph capture and publish it only after preparation succeeds.
+        runtime, _ = load_checkpoint(
+            self.model_path,
+            device=self._device,
+            input_batch_axes={
+                self._input_name: 1,
+                self._hidden_in_name: 1,
+                self._cell_in_name: 1,
+            },
+            requires_grad=requires_grad,
+        )
+        net_input = wp.zeros(
+            (1, self._num_actuators, 2), dtype=wp.float32, device=self._device, requires_grad=requires_grad
+        )
+        outputs = runtime(
+            {
+                self._input_name: net_input,
+                self._hidden_in_name: self._next_hidden,
+                self._cell_in_name: self._next_cell,
+            }
+        )
+        self._net_input = net_input
+        self._network = runtime
+        self.network = runtime
+        return outputs
+
     def is_stateful(self) -> bool:
         return True
 
@@ -388,9 +394,15 @@ class ActuatorControlNeuralLSTM(ActuatorControlBase):
         """Linearization pack ``[tau0, a, b, q0, qd0]``; ``None`` if implicit unsupported.
 
         The pack is allocated in :meth:`finalize` and rewritten in place each
-        step by :meth:`prepare_implicit`. ``None`` for the Torch backend.
+        step by :meth:`prepare_implicit`. Binding prepares the gradient-enabled
+        network before stepping. Recapture CUDA graphs after switching effort
+        modes. ``None`` for the Torch backend.
         """
-        return self._lin_params if self._implicit_supported() else None
+        if not self._implicit_supported():
+            return None
+        if not self._net_input.requires_grad:
+            self._prepare_network(requires_grad=True)
+        return self._lin_params
 
     def prepare_implicit(
         self,
@@ -418,6 +430,8 @@ class ActuatorControlNeuralLSTM(ActuatorControlBase):
         """
         if control_state is None:
             raise RuntimeError("Implicit ActuatorControlNeuralLSTM requires control state (hidden/cell)")
+        if not self._net_input.requires_grad:
+            self._prepare_network(requires_grad=True)
         device = device or self._device
         n = self._num_actuators
         wp.launch(
