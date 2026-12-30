@@ -3601,7 +3601,7 @@ def update_site_properties_kernel(
     site_pos[world, site] = tf.p
     site_quat[world, site] = quat_xyzw_to_wxyz(tf.q)
 
-    scale = shape_scale[shape]
+    scale = wp.abs(shape_scale[shape])
     # Mirror export: fill zero components with the first positive one.
     nonzero = 0.0
     if scale[0] > 0.0:
