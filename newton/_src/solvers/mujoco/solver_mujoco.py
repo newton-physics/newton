@@ -1203,6 +1203,19 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         )
 
     @staticmethod
+    def _parse_actuatorgroupdisable(value: str | int, context: dict[str, Any] | None = None) -> int:
+        """Parse an actuator group list such as ``"1 3"`` into MuJoCo's ``disableactuator`` bitmask."""
+        if not isinstance(value, str):
+            return int(value)
+        mask = 0
+        for token in value.split():
+            group = int(token)
+            if not 0 <= group <= 30:
+                raise ValueError(f"MJCF option actuatorgroupdisable groups must be in [0, 30], got {group}")
+            mask |= 1 << group
+        return mask
+
+    @staticmethod
     def _parse_solver(value: str | int, context: dict[str, Any] | None = None) -> int:
         """Parse solver option: CG=1, Newton=2. PGS (0) is not supported."""
         return SolverMuJoCo._parse_named_int(value, {"cg": 1, "newton": 2})
@@ -2424,6 +2437,18 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         )
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
+                name="actuatorgroupdisable",
+                frequency=AttributeFrequency.ONCE,
+                assignment=AttributeAssignment.MODEL,
+                dtype=wp.int32,
+                default=0,
+                namespace="mujoco",
+                mjcf_attribute_name="actuatorgroupdisable",
+                mjcf_value_transformer=cls._parse_actuatorgroupdisable,
+            )
+        )
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
                 name="solver",
                 frequency=AttributeFrequency.ONCE,
                 assignment=AttributeAssignment.MODEL,
@@ -3394,6 +3419,19 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 default=0,
                 namespace="mujoco",
                 usd_attribute_name="mjc:ctrlSpec",
+            )
+        )
+
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="actuator_group",
+                frequency="mujoco:actuator",
+                assignment=AttributeAssignment.MODEL,
+                dtype=wp.int32,
+                default=0,
+                namespace="mujoco",
+                mjcf_attribute_name="group",
+                usd_attribute_name="mjc:group",
             )
         )
 
@@ -4925,6 +4963,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if lengthrange_arr is not None:
                 # MuJoCo keeps a valid authored range and only computes (0, 0) ranges for muscles.
                 general_args["lengthrange"] = tuple(lengthrange_arr[mujoco_act_idx])
+            if hasattr(mujoco_attrs, "actuator_group"):
+                general_args["group"] = int(mujoco_attrs.actuator_group.numpy()[mujoco_act_idx])
             if hasattr(mujoco_attrs, "actuator_actearly"):
                 actearly = mujoco_attrs.actuator_actearly.numpy()[mujoco_act_idx]
                 general_args["actearly"] = bool(actearly)
@@ -8564,6 +8604,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         spec = mujoco.MjSpec()
         spec.option.enableflags = enableflags
         spec.option.disableflags = disableflags
+        if mujoco_attrs is not None and hasattr(mujoco_attrs, "actuatorgroupdisable"):
+            spec.option.disableactuator = int(mujoco_attrs.actuatorgroupdisable.numpy()[0])
         spec.option.gravity = np.array([*model.gravity.numpy()[self._option_world]])
         spec.option.solver = solver
         spec.option.integrator = integrator
@@ -9501,6 +9543,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             jt_damping = get_custom_attribute("actuator_damping")
             jt_dampingpoly = get_custom_attribute("actuator_dampingpoly")
             jt_armature = get_custom_attribute("actuator_armature")
+            jt_group = get_custom_attribute("actuator_group")
             jt_label = getattr(mujoco_attrs, "actuator_label", None)
 
             # Which sub-actuator a row feeds (as is_position): position->position only,
@@ -9549,6 +9592,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                         *(jt_dampingpoly[row] if jt_dampingpoly is not None else (0.0, 0.0)),
                     ],
                     "armature": float(jt_armature[row]) if jt_armature is not None else 0.0,
+                    "group": int(jt_group[row]) if jt_group is not None else 0,
                 }
                 for is_position in kinds:
                     joint_target_ranges[(dof, is_position)] = info
@@ -9565,6 +9609,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 kwargs["name"] = _unique_name(info["label"], used_jt_actuator_names)
             kwargs["damping"] = info["damping"]
             kwargs["armature"] = info["armature"]
+            kwargs["group"] = info["group"]
             if info["ctrllimited"] is not None:
                 kwargs["ctrllimited"] = info["ctrllimited"]
             if info["has_ctrlrange"] and info["ctrlrange"] is not None:
