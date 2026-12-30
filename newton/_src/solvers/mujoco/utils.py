@@ -160,6 +160,7 @@ def mjc_add_equality_loop_joint(
     world_xform: wp.transform | None = None,
     *,
     collision_filter_parent: bool | None = None,
+    log_torquescale: bool = True,
 ) -> tuple[int, int]:
     """Add a Newton loop joint and its authoritative MuJoCo equality row.
 
@@ -170,6 +171,8 @@ def mjc_add_equality_loop_joint(
     original equality row, so it keeps all of them. ``world_xform`` places a weld's world-side frame, as in
     :func:`mjc_loop_joint_xforms`; the equality row keeps the values as given.
     ``collision_filter_parent`` is passed to the loop joint; ``None`` retains the builder's default.
+    ``log_torquescale`` reports how a weld's ``torquescale`` is converted; importers clear it for a weld row that
+    stands for an authored connect.
     """
     weld = eq_type == EqType.WELD
     parent, child, parent_xform, child_xform = mjc_loop_joint_xforms(
@@ -180,12 +183,13 @@ def mjc_add_equality_loop_joint(
         # The weld frames put the anchor on body2 and its held position (relpose) on body1, which is the point
         # MuJoCo's weld residual pins; a BALL joint on those frames pins it the same way and leaves rotation free.
         add_joint = builder.add_joint_ball
-        logger.warning(
-            "MuJoCo weld %r has torquescale=0, which MuJoCo enforces as a point constraint with rotation free; it is "
-            "converted to a BALL loop joint (rotation free) instead of a FIXED one. SolverMuJoCo enforces the "
-            "original weld row.",
-            label,
-        )
+        if log_torquescale:
+            logger.warning(
+                "MuJoCo weld %r has torquescale=0, which MuJoCo enforces as a point constraint with rotation free; it "
+                "is converted to a BALL loop joint (rotation free) instead of a FIXED one. SolverMuJoCo enforces the "
+                "original weld row.",
+                label,
+            )
     elif weld and torquescale != 1.0:
         logger.warning(
             "MuJoCo weld %r has torquescale=%g; it is converted to a FIXED loop joint, which solvers that enforce loop "

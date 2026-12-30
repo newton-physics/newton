@@ -7795,6 +7795,151 @@ class TestImportMjcfActuatorsFrames(unittest.TestCase):
             np.testing.assert_allclose(np.array(x_p.p), pivot, atol=1e-5)
             np.testing.assert_allclose(np.array(wp.transform_point(builder.body_q[c], x_c.p)), pivot, atol=1e-5)
 
+    SITE_EQUALITY_MJCF = """<?xml version="1.0" ?>
+<mujoco model="sites">
+    <worldbody>
+        <site name="w" pos="0.3 0.1 0.9" euler="0 0 90"/>
+        <body name="a" pos="0 0 1" euler="0 30 0">
+            <joint type="hinge" axis="0 1 0" ref="25"/>
+            <geom type="sphere" size="0.05"/>
+            <site name="a" pos="0.1 0.05 0" euler="40 0 0"/>
+        </body>
+        <body name="b" pos="0.5 0 1">
+            <freejoint/>
+            <geom type="box" size="0.1 0.05 0.02"/>
+            <site name="b" pos="0 0.1 0.05" euler="0 20 70"/>
+        </body>
+    </worldbody>
+    <equality>
+        {equality}
+    </equality>
+</mujoco>
+"""
+
+    @requires(*MUJOCO_MODULES)
+    def test_site_equalities_match_native_mujoco(self):
+        """Pull separated sites together with MuJoCo's accelerations, from connects and welds in either site order."""
+        mujoco, _ = SolverMuJoCo.import_mujoco()
+        rng = np.random.default_rng(0)
+        for kind, sites, convert in itertools.product(
+            ("connect", "weld"), (("a", "b"), ("w", "a"), ("w", "b"), ("b", "w")), (True, False)
+        ):
+            with self.subTest(kind=kind, sites=sites, convert=convert):
+                equality = f'<{kind} site1="{sites[0]}" site2="{sites[1]}" solref="0.05 1"/>'
+                mjcf = self.SITE_EQUALITY_MJCF.format(equality=equality)
+                builder = newton.ModelBuilder()
+                SolverMuJoCo.register_custom_attributes(builder)
+                with warnings.catch_warnings():
+                    # The constraints parallel the free joint.
+                    warnings.filterwarnings(
+                        "ignore", "Adding a .* another joint already connects", newton.NewtonWarning
+                    )
+                    builder.add_mjcf(mjcf, convert_mjc_equality_constraints=convert)
+                solver = SolverMuJoCo(
+                    builder.finalize(device="cpu"), use_mujoco_cpu=True, kinematic_switchable_roots=False
+                )
+
+                native = mujoco.MjModel.from_xml_string(mjcf)
+                qpos = native.qpos0 + rng.uniform(-0.2, 0.2, native.nq)
+                qvel = rng.uniform(-1.0, 1.0, native.nv)
+                accelerations = []
+                for model in (native, solver.mj_model):
+                    model.opt.iterations, model.opt.tolerance = 100, 1e-10
+                    data = mujoco.MjData(model)
+                    data.qpos[:], data.qvel[:] = qpos, qvel
+                    mujoco.mj_forward(model, data)
+                    accelerations.append(data.qacc.copy())
+                np.testing.assert_allclose(accelerations[1], accelerations[0], rtol=1e-3, atol=1e-3)
+
+    def test_converted_site_equality_frames_are_the_sites(self):
+        """Put converted loop joint frames on the sites after an import transform and scale."""
+        xform = wp.transform(wp.vec3(1.0, 2.0, 3.0), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.7))
+        for kind, sites in itertools.product(("connect", "weld"), (("a", "b"), ("w", "b"), ("b", "w"))):
+            with self.subTest(kind=kind, sites=sites):
+                equality = f'<{kind} name="eq" site1="{sites[0]}" site2="{sites[1]}"/>'
+                builder = newton.ModelBuilder()
+                with warnings.catch_warnings():
+                    # The constraints parallel the free joint.
+                    warnings.filterwarnings(
+                        "ignore", "Adding a .* another joint already connects", newton.NewtonWarning
+                    )
+                    builder.add_mjcf(self.SITE_EQUALITY_MJCF.format(equality=equality), xform=xform, scale=2.0)
+                j = builder.joint_label.index("sites/eq")
+                is_weld = kind == "weld"
+                self.assertEqual(builder.joint_type[j], newton.JointType.FIXED if is_weld else newton.JointType.BALL)
+                # Separate connect sites need two points, which only a WELD row stores; torquescale 0 frees rotation.
+                attributes = builder.custom_attributes
+                self.assertEqual(attributes["mujoco:equality_constraint_type"].values, [int(SolverMuJoCo.EqType.WELD)])
+                self.assertEqual(attributes["mujoco:equality_constraint_torquescale"].values, [float(is_weld)])
+                site_frames = {
+                    builder.shape_body[i]: builder.shape_transform[i]
+                    for i, label in enumerate(builder.shape_label)
+                    if builder.shape_flags[i] & ShapeFlags.SITE and label.rsplit("/", 1)[-1] in sites
+                }
+                site_p, site_c = site_frames[builder.joint_parent[j]], site_frames[builder.joint_child[j]]
+                x_p, x_c = builder.joint_X_p[j], builder.joint_X_c[j]
+                np.testing.assert_allclose(np.array(x_p.p), np.array(site_p.p), atol=1e-5)
+                np.testing.assert_allclose(np.array(x_c.p), np.array(site_c.p), atol=1e-5)
+                if is_weld:
+                    actual = np.array(x_p.q * wp.quat_inverse(x_c.q))
+                    expected = np.array(site_p.q * wp.quat_inverse(site_c.q))
+                    np.testing.assert_allclose(actual * np.sign(actual @ expected), expected, atol=1e-5)
+
+    def test_site_connect_stays_a_connect_when_the_sites_meet(self):
+        """Keep a CONNECT row for sites that coincide at the reference pose, which joint ``ref`` does not move."""
+        mjcf = """<?xml version="1.0" ?>
+<mujoco>
+    <worldbody>
+        <body name="a" pos="0 0 1" euler="0 30 0">
+            <joint type="hinge" axis="0 1 0" ref="10"/>
+            <geom type="sphere" size="0.05"/>
+            <site name="a" pos="0.1 0.2 0.3"/>
+            <body name="b" pos="0.1 0.2 0" euler="0 0 45">
+                <joint type="hinge" axis="1 0 0" ref="35"/>
+                <geom type="sphere" size="0.05"/>
+                <site name="b" pos="0 0 0.3"/>
+            </body>
+        </body>
+    </worldbody>
+    <equality><connect site1="a" site2="b"/></equality>
+</mujoco>
+"""
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf, convert_mjc_equality_constraints=False)
+        self.assertEqual(
+            builder.custom_attributes["mujoco:equality_constraint_type"].values, [int(SolverMuJoCo.EqType.CONNECT)]
+        )
+        sites = [i for i, flags in enumerate(builder.shape_flags) if flags & ShapeFlags.SITE]
+        points = [
+            wp.transform_point(builder.body_q[builder.shape_body[i]], builder.shape_transform[i].p) for i in sites
+        ]
+        np.testing.assert_allclose(np.array(points[0]), np.array(points[1]), atol=1e-6)
+
+    def test_far_import_keeps_separate_connect_sites_separate(self):
+        """Treat separated connect sites as separate however far from the origin the model is placed."""
+        mjcf = """<?xml version="1.0" ?>
+<mujoco>
+    <worldbody>
+        <site name="target" pos="0.25 0 0"/>
+        <body name="hand">
+            <freejoint/>
+            <geom type="sphere" size="0.05"/>
+            <site name="grip"/>
+        </body>
+    </worldbody>
+    <equality><connect site1="grip" site2="target"/></equality>
+</mujoco>
+"""
+        for distance in (0.0, 1.0e6):
+            with self.subTest(distance=distance):
+                builder = newton.ModelBuilder()
+                xform = wp.transform(wp.vec3(distance, 0.0, 0.0), wp.quat_identity())
+                builder.add_mjcf(mjcf, xform=xform, convert_mjc_equality_constraints=False)
+                self.assertEqual(
+                    builder.custom_attributes["mujoco:equality_constraint_type"].values,
+                    [int(SolverMuJoCo.EqType.WELD)],
+                )
+
     @requires(*MUJOCO_MODULES)
     def test_converted_weld_torquescale_selects_the_loop_joint(self):
         """Convert a weld to a BALL loop joint on its anchor for torquescale 0 and to FIXED otherwise, logging unless 1."""
