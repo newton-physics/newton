@@ -1340,46 +1340,61 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
         local_ta_b = wp.quat_rotate_inv(relative_orientation_b, -tangent_a)
         local_tb_b = wp.quat_rotate_inv(relative_orientation_b, -tangent_b)
 
-        for e in range(5):
+        # Five directions leave a gap opposite each sample. If a hull facing
+        # a sampled face yielded just one vertex, try the opposite tangents
+        # until we find a second vertex. Keep the original face and let the
+        # usual segment projector and support checks validate the edge.
+        for e in range(10):
+            sample_a = e < 5 or (geom_a.shape_type == int(GeoType.CONVEX_MESH) and a_count == 1 and b_count >= 3)
+            sample_b = e < 5 or (geom_b.shape_type == int(GeoType.CONVEX_MESH) and b_count == 1 and a_count >= 3)
+            if not sample_a and not sample_b:
+                break
+
+            index = e % 5
             c = PENT_COS_0
             s = PENT_SIN_0
-            if e == 1:
+            if index == 1:
                 c = PENT_COS_1
                 s = PENT_SIN_1
-            elif e == 2:
+            elif index == 2:
                 c = PENT_COS_2
                 s = PENT_SIN_2
-            elif e == 3:
+            elif index == 3:
                 c = PENT_COS_3
                 s = PENT_SIN_3
-            elif e == 4:
+            elif index == 4:
                 c = PENT_COS_4
                 s = PENT_SIN_4
 
             cos_tilt = COS_TILT_ANGLE
             c_sin = c * SIN_TILT_ANGLE
             s_sin = s * SIN_TILT_ANGLE
+            if e >= 5:
+                c_sin = -c_sin
+                s_sin = -s_sin
 
-            # Shape A: direction and result both in A-local frame, zero quaternion ops.
-            dir_a = normal * cos_tilt + c_sin * tangent_a + s_sin * tangent_b
-            pt_a_3d = support_contact_feature(geom_a, dir_a, feature_normal_a, data_provider)
-            projected_a = pt_a_3d - center
-            pt_a_2d = wp.vec2(wp.dot(tangent_a, projected_a), wp.dot(tangent_b, projected_a))
-            a_count, was_added_a = add_contact_feature_point(a_buffer, points_a, a_count, pt_a_2d, pt_a_3d, EPS)
-            if was_added_a:
-                points_a[a_count - 1] = pt_a_3d
-                plane_tracker_a = update_incremental_plane_tracker(plane_tracker_a, pt_a_3d, a_count - 1, planar_a)
+            if sample_a:
+                # Shape A: direction and result both in A-local frame, zero quaternion ops.
+                dir_a = normal * cos_tilt + c_sin * tangent_a + s_sin * tangent_b
+                pt_a_3d = support_contact_feature(geom_a, dir_a, feature_normal_a, data_provider)
+                projected_a = pt_a_3d - center
+                pt_a_2d = wp.vec2(wp.dot(tangent_a, projected_a), wp.dot(tangent_b, projected_a))
+                a_count, was_added_a = add_contact_feature_point(a_buffer, points_a, a_count, pt_a_2d, pt_a_3d, EPS)
+                if was_added_a:
+                    points_a[a_count - 1] = pt_a_3d
+                    plane_tracker_a = update_incremental_plane_tracker(plane_tracker_a, pt_a_3d, a_count - 1, planar_a)
 
-            # Shape B: direction in B-local, result transformed to A-local.
-            local_dir_b = local_normal_b * cos_tilt + c_sin * local_ta_b + s_sin * local_tb_b
-            pt_b_local = support_contact_feature(geom_b, local_dir_b, local_feature_normal_b, data_provider)
-            pt_b_3d = wp.quat_rotate(relative_orientation_b, pt_b_local) + relative_position_b
-            projected_b = pt_b_3d - center
-            pt_b_2d = wp.vec2(wp.dot(tangent_a, projected_b), wp.dot(tangent_b, projected_b))
-            b_count, was_added_b = add_contact_feature_point(b_buffer, points_b, b_count, pt_b_2d, pt_b_3d, EPS)
-            if was_added_b:
-                points_b[b_count - 1] = pt_b_3d
-                plane_tracker_b = update_incremental_plane_tracker(plane_tracker_b, pt_b_3d, b_count - 1, planar_b)
+            if sample_b:
+                # Shape B: direction in B-local, result transformed to A-local.
+                local_dir_b = local_normal_b * cos_tilt + c_sin * local_ta_b + s_sin * local_tb_b
+                pt_b_local = support_contact_feature(geom_b, local_dir_b, local_feature_normal_b, data_provider)
+                pt_b_3d = wp.quat_rotate(relative_orientation_b, pt_b_local) + relative_position_b
+                projected_b = pt_b_3d - center
+                pt_b_2d = wp.vec2(wp.dot(tangent_a, projected_b), wp.dot(tangent_b, projected_b))
+                b_count, was_added_b = add_contact_feature_point(b_buffer, points_b, b_count, pt_b_2d, pt_b_3d, EPS)
+                if was_added_b:
+                    points_b[b_count - 1] = pt_b_3d
+                    plane_tracker_b = update_incremental_plane_tracker(plane_tracker_b, pt_b_3d, b_count - 1, planar_b)
 
         # World-space normal (computed once for all output contacts)
         normal_world = wp.quat_rotate(orientation_a, normal)
