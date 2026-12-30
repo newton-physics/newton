@@ -945,7 +945,30 @@ def _longitude_directions(num_longitudes: int) -> list[tuple[float, float]]:
     for j in range(num_longitudes + 1):
         phi = j * 2 * np.pi / num_longitudes
         directions.append((np.cos(phi), np.sin(phi)))
+    directions[-1] = directions[0]  # Keep the UV seam coincident even at large radii.
     return directions
+
+
+def _uv_sphere_indices(num_latitudes: int, num_longitudes: int, reverse_winding: bool) -> np.ndarray:
+    """Triangulate the latitude rings shared by UV spheres and ellipsoids."""
+    if num_latitudes < 2:
+        raise ValueError(f"num_latitudes must be >= 2, got {num_latitudes}")
+
+    indices = []
+    for i in range(num_latitudes):
+        for j in range(num_longitudes):
+            first = i * (num_longitudes + 1) + j
+            second = first + num_longitudes + 1
+            # Each pole row represents a single point with distinct UVs.
+            if i > 0:
+                indices.extend((first, first + 1, second))
+            if i < num_latitudes - 1:
+                indices.extend((second, first + 1, second + 1))
+
+    faces = np.asarray(indices, dtype=np.uint32).reshape(-1, 3)
+    if reverse_winding:
+        faces[:, [1, 2]] = faces[:, [2, 1]]
+    return faces.ravel()
 
 
 def create_mesh_sphere(
@@ -961,12 +984,12 @@ def create_mesh_sphere(
     positions = []
     normals = [] if compute_normals else None
     uvs = [] if compute_uvs else None
-    indices = []
 
+    indices = _uv_sphere_indices(num_latitudes, num_longitudes, reverse_winding)
     directions = _longitude_directions(num_longitudes)
     for i in range(num_latitudes + 1):
         theta = i * np.pi / num_latitudes
-        sin_theta = np.sin(theta)
+        sin_theta = 0.0 if i == num_latitudes else np.sin(theta)
         cos_theta = np.cos(theta)
 
         for j, (cos_phi, sin_phi) in enumerate(directions):
@@ -981,18 +1004,9 @@ def create_mesh_sphere(
                 v = float(i) / num_latitudes
                 uvs.append([u, v])
 
-    for i in range(num_latitudes):
-        for j in range(num_longitudes):
-            first = i * (num_longitudes + 1) + j
-            second = first + num_longitudes + 1
-            if reverse_winding:
-                indices.extend([first, second, first + 1, second, second + 1, first + 1])
-            else:
-                indices.extend([first, first + 1, second, second, first + 1, second + 1])
-
     return (
         np.asarray(positions, dtype=np.float32),
-        np.asarray(indices, dtype=np.uint32),
+        indices,
         None if normals is None else np.asarray(normals, dtype=np.float32),
         None if uvs is None else np.asarray(uvs, dtype=np.float32),
     )
@@ -1013,12 +1027,12 @@ def create_mesh_ellipsoid(
     positions = []
     normals = [] if compute_normals else None
     uvs = [] if compute_uvs else None
-    indices = []
 
+    indices = _uv_sphere_indices(num_latitudes, num_longitudes, reverse_winding)
     directions = _longitude_directions(num_longitudes)
     for i in range(num_latitudes + 1):
         theta = i * np.pi / num_latitudes
-        sin_theta = np.sin(theta)
+        sin_theta = 0.0 if i == num_latitudes else np.sin(theta)
         cos_theta = np.cos(theta)
         for j, (cos_phi, sin_phi) in enumerate(directions):
             ux = cos_phi * sin_theta
@@ -1044,18 +1058,9 @@ def create_mesh_ellipsoid(
                 v = float(i) / num_latitudes
                 uvs.append([u, v])
 
-    for i in range(num_latitudes):
-        for j in range(num_longitudes):
-            first = i * (num_longitudes + 1) + j
-            second = first + num_longitudes + 1
-            if reverse_winding:
-                indices.extend([first, second, first + 1, second, second + 1, first + 1])
-            else:
-                indices.extend([first, first + 1, second, second, first + 1, second + 1])
-
     return (
         np.asarray(positions, dtype=np.float32),
-        np.asarray(indices, dtype=np.uint32),
+        indices,
         None if normals is None else np.asarray(normals, dtype=np.float32),
         None if uvs is None else np.asarray(uvs, dtype=np.float32),
     )

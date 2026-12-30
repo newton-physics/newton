@@ -101,6 +101,53 @@ class TestComputeVertexNormals(unittest.TestCase):
 
 
 class TestPrimitiveMeshes(unittest.TestCase):
+    def test_uv_mesh_minimum_latitudes(self) -> None:
+        """Require at least one ring between the two poles."""
+        for factory in (newton.Mesh.create_sphere, newton.Mesh.create_ellipsoid):
+            for latitudes in (-1, 0, 1):
+                with self.subTest(factory=factory.__name__, latitudes=latitudes):
+                    with self.assertRaisesRegex(ValueError, f"num_latitudes must be >= 2, got {latitudes}"):
+                        factory(num_latitudes=latitudes, compute_inertia=False)
+
+    def test_uv_sphere_and_ellipsoid_topology(self) -> None:
+        """Check pole topology, UV seams and mass after removing collapsed triangles."""
+        for factory, radii in ((newton.Mesh.create_sphere, (1.0,)), (newton.Mesh.create_ellipsoid, (1.0, 2.0, 0.5))):
+            # Both sets of radii have unit product. Compare with the original 32x32 CPU mass.
+            with self.subTest(factory=factory.__name__, quantity="mass"), wp.ScopedDevice("cpu"):
+                mesh = factory(*radii, num_latitudes=32, num_longitudes=32, compute_inertia=True)
+                self.assertAlmostEqual(mesh.mass, 4.151916, places=5)
+
+            for latitudes, longitudes in ((2, 8), (3, 8), (5, 7)):
+                for reverse in (False, True):
+                    with self.subTest(factory=factory.__name__, latitudes=latitudes, reverse=reverse):
+                        mesh = factory(
+                            *radii,
+                            num_latitudes=latitudes,
+                            num_longitudes=longitudes,
+                            reverse_winding=reverse,
+                            compute_inertia=False,
+                        )
+                        self.assertTrue(mesh.is_watertight)
+                        faces = mesh.indices.reshape(-1, 3)
+                        self.assertEqual(len(faces), 2 * longitudes * (latitudes - 1))
+                        # Keep the rectangular UV grid, including one unused seam endpoint at each pole.
+                        vertex_count = (latitudes + 1) * (longitudes + 1)
+                        self.assertEqual(len(mesh.vertices), vertex_count)
+                        unused = np.setdiff1d(np.arange(vertex_count), faces)
+                        np.testing.assert_array_equal(unused, [0, vertex_count - 1])
+                        a, b, c = mesh.vertices[faces].transpose(1, 0, 2)
+                        signed = np.sum(np.cross(b - a, c - a) * a, axis=1)
+                        self.assertTrue(np.all(signed < 0) if reverse else np.all(signed > 0))
+
+                        # Weld only for the topology check. The UV seam needs both u=0 and u=1.
+                        points, ids = np.unique(mesh.vertices, axis=0, return_inverse=True)
+                        welded = ids.reshape(-1)[faces]
+                        edges = np.concatenate([welded[:, [0, 1]], welded[:, [1, 2]], welded[:, [2, 0]]])
+                        unique, counts = np.unique(np.sort(edges, axis=1), axis=0, return_counts=True)
+                        np.testing.assert_array_equal(counts, 2)
+                        self.assertEqual(len(points) - len(unique) + len(faces), 2)
+                        self.assertTrue(np.all(np.ptp(mesh.uvs[faces, 0], axis=1) < 0.5))
+
     def test_capsule_topology(self) -> None:
         """Verify closed, outward capsule faces and shared cylinder equators."""
         for axis in newton.Axis:
