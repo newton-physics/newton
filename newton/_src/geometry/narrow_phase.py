@@ -13,6 +13,7 @@ import warp as wp
 
 from ..core.types import MAXVAL, Devicelike
 from ..exceptions import NewtonWarning
+from ..geometry.box_contact import BOX_FACE_SLOT, box_contact_candidates, reduce_box_contacts
 from ..geometry.collision_convex import (
     ConvexQueryResult,
     create_write_convex_query_result,
@@ -628,12 +629,13 @@ def create_narrow_phase_primitive_kernel(
     hydroelastic_enabled: bool = False,
     mesh_bounds_culling: bool = False,
     _tetrahedron_separation: bool = False,
+    _has_box_pairs: bool = True,
 ):
     """
     Create a kernel for fast analytical collision detection of primitive shapes.
 
     This kernel handles lightweight primitive pairs (sphere-sphere, sphere-capsule,
-    capsule-capsule, plane-sphere, plane-capsule) using direct analytical formulas
+    capsule-capsule, plane-sphere, plane-capsule, box-box) using direct analytical formulas
     instead of iterative GJK/MPR. Remaining pairs are routed to specialized buffers
     for mesh handling or to the GJK/MPR kernel for complex convex pairs.
 
@@ -644,11 +646,14 @@ def create_narrow_phase_primitive_kernel(
         hydroelastic_enabled: Route hydroelastic pairs to the SDF-SDF pipeline.
         mesh_bounds_culling: Cull separated oriented mesh bounds in discrete BVH queries.
         _tetrahedron_separation: Reject distant four-vertex hulls using padded local bounds.
+        _has_box_pairs: Include the SAT code only when a box pair can reach this kernel.
 
     Returns:
         A warp kernel for primitive collision detection
     """
     _module = f"narrow_phase_primitive_{writer_func.__name__}_{speculative}_{sparse_gjk_pairs}_{hydroelastic_enabled}"
+    if not _has_box_pairs:
+        _module += "_no_box_pairs"
     if mesh_bounds_culling:
         _module += "_mesh_bounds"
     if _tetrahedron_separation:
@@ -853,7 +858,7 @@ def create_narrow_phase_primitive_kernel(
             # Existing mesh-mesh pairs keep their legacy SDF/BVH fallback
             # behavior. New planar SDF cases require both shapes to have
             # texture SDF data and edges; otherwise the old routing is cheaper.
-            # Keep box-box on its existing GJK/MPR path even when SDFs are
+            # Keep box-box on its analytic path even when SDFs are
             # present. The output buffer must exist for the SDF edge route.
             if (is_mesh_a and is_mesh_b) or (
                 shape_pairs_mesh_mesh.shape[0] > 0
@@ -969,6 +974,53 @@ def create_narrow_phase_primitive_kernel(
                         shape_gap[shape_a] + shape_gap[shape_b] + data_a[3] + data_b[3],
                     ):
                         continue
+
+            if wp.static(_has_box_pairs):
+                if is_box_a and is_box_b:
+                    # The search gap bounds the SAT query. Admit individual
+                    # vertices with the authored gap and their own velocities.
+                    box = ContactData()
+                    box.shape_a = shape_a
+                    box.shape_b = shape_b
+                    box.margin_a = data_a[3]
+                    box.margin_b = data_b[3]
+                    box.gap_sum = shape_base_gap[shape_a] + shape_base_gap[shape_b]
+                    margin = box.margin_a + box.margin_b
+                    candidates = box_contact_candidates(
+                        shape_transform[shape_a],
+                        scale_a,
+                        shape_transform[shape_b],
+                        scale_b,
+                        shape_gap[shape_a] + shape_gap[shape_b] + margin,
+                    )
+                    box.contact_normal_a_to_b = candidates.normal
+                    mask = int(0)
+                    for k in range(candidates.count):
+                        row = candidates.rows[k]
+                        if _admit(
+                            box,
+                            wp.vec3(row[0], row[1], row[2]),
+                            row[3],
+                            shape_transform,
+                            shape_linear_velocity,
+                            shape_angular_velocity,
+                            collision_update_dt,
+                            max_speculative_extension,
+                        ):
+                            mask |= 1 << k
+                    if mask != 0:
+                        patch = reduce_box_contacts(candidates, mask, margin)
+                        base = wp.atomic_add(writer_data.contact_count, 0, patch.count)
+                        for k in range(patch.count):
+                            if base + k >= writer_data.contact_max:
+                                break
+                            row = patch.rows[k]
+                            box.contact_point_center = wp.vec3(row[0], row[1], row[2])
+                            box.contact_distance = row[3]
+                            box.sort_sub_key = k
+                            box.box_slot = (k + 1) | (BOX_FACE_SLOT if patch.complete_face else 0)
+                            writer_func(box, writer_data, base + k)
+                    continue
 
             # Route pairs without an analytical path before allocating contact
             # storage and walking the primitive dispatch chain.
@@ -1401,8 +1453,8 @@ def create_narrow_phase_kernel_gjk_mpr(
     - Routed hydroelastic pairs to SDF-SDF buffer
     - Handled primitive collisions analytically
 
-    The remaining pairs are complex convex-convex (plane-box, plane-cylinder,
-    plane-cone, box-box, cylinder-cylinder, etc.) that need GJK/MPR.
+    Remaining convex pairs such as plane-cone and cylinder-cylinder
+    use GJK/MPR. The primitive kernel already handled box-box pairs.
     """
     _sf = support_func.__name__ if support_func is not None else "default"
     _ppc = post_process_contact.__name__ if post_process_contact is not None else "default"
@@ -3407,6 +3459,7 @@ class NarrowPhase:
     """
 
     _tetrahedron_separation = False
+    _has_box_pairs = True
     _mesh_only = False
     # Whether a pair for the warp-per-pair kernel can occur (see _warp_shared_pair).
     _warp_shared_pairs = True
@@ -3723,6 +3776,7 @@ class NarrowPhase:
             hydroelastic_enabled=hydroelastic_sdf is not None,
             mesh_bounds_culling=has_meshes and not speculative and not self.mesh_sdf_texture_only,
             _tetrahedron_separation=self._tetrahedron_separation,
+            _has_box_pairs=self._has_box_pairs,
         )
         # GJK/MPR kernel handles remaining convex-convex pairs. Only models with cooked
         # support data select the accelerated support function; other models
@@ -5742,6 +5796,7 @@ class _PipelineNarrowPhase(NarrowPhase):
         self,
         *,
         tetrahedron_separation: bool,
+        has_box_pairs: bool,
         warp_shared_pairs: bool,
         mesh_only: bool,
         exhaustive_hulls_only: bool,
@@ -5749,6 +5804,7 @@ class _PipelineNarrowPhase(NarrowPhase):
     ):
         self._mesh_only = mesh_only
         self._tetrahedron_separation = tetrahedron_separation
+        self._has_box_pairs = bool(has_box_pairs)
         self._warp_shared_pairs = warp_shared_pairs
         super().__init__(**kwargs)
         if exhaustive_hulls_only and self.split_gjk_mpr:

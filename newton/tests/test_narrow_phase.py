@@ -2389,8 +2389,8 @@ class TestBufferOverflowWarnings(unittest.TestCase):
         geom_list = [
             {"type": GeoType.PLANE, "data": ([0.0, 0.0, 0.0], 0.0)},
             {
-                "type": GeoType.BOX,
-                "data": ([0.5, 0.5, 0.5], 0.0),
+                "type": GeoType.ELLIPSOID,
+                "data": ([0.4, 0.45, 0.5], 0.0),
                 "transform": ([0.0, 0.0, 5.0], [0.0, 0.0, 0.0, 1.0]),
             },
             {
@@ -2448,8 +2448,8 @@ class TestBufferOverflowWarnings(unittest.TestCase):
         geom_list = [
             {"type": GeoType.PLANE, "data": ([0.0, 0.0, 0.0], 0.0)},
             {
-                "type": GeoType.BOX,
-                "data": ([0.5, 0.5, 0.5], 0.0),
+                "type": GeoType.ELLIPSOID,
+                "data": ([0.4, 0.45, 0.5], 0.0),
                 "transform": ([0.0, 0.0, 5.0], [0.0, 0.0, 0.0, 1.0]),
             },
             {

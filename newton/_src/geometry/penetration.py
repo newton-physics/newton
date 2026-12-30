@@ -134,6 +134,22 @@ def _box_box_depth(half_a: wp.vec3, half_b: wp.vec3, rotation: wp.quat, position
     from above, so degenerate cross products cannot undercut it. The normal
     points from A toward B, matching the Minkowski support convention.
     """
+    normal, depth, _ = _box_box_feature(half_a, half_b, rotation, position)
+    return normal, depth
+
+
+@wp.func
+def _box_box_feature(
+    half_a: wp.vec3, half_b: wp.vec3, rotation: wp.quat, position: wp.vec3, prefer_face: bool = False
+) -> tuple[wp.vec3, float, int]:
+    """Return the depth, together with a face (0-5) or crossed edges (6 + 3*i + j).
+
+    The returned normal points from A to B. For manifold reconstruction a
+    numerically tied face is preferable to a spurious crossing of the edge
+    lines beyond their endpoints. The minimum overlap remains unmodified.
+    """
+    feature = int(0)
+    face_limit = float(1.0e30)
     axes_b = wp.quat_to_matrix(rotation)
     normal = wp.vec3(1.0, 0.0, 0.0)
     depth = float(1.0e30)
@@ -153,8 +169,15 @@ def _box_box_depth(half_a: wp.vec3, half_b: wp.vec3, rotation: wp.quat, position
             overlap = radius - wp.abs(offset)
             if overlap < depth:
                 depth = overlap
-                normal = axis if offset >= 0.0 else -axis
-    return normal, depth
+                if prefer_face and index < 6:
+                    # Bound float32 roundoff in the projected spans and
+                    # their difference. Scale by the operands before
+                    # cancellation, not by the potentially tiny depth.
+                    face_limit = overlap - (8.0 * 1.1920928955078125e-7) * (radius + wp.abs(offset))
+                if index < 6 or overlap < 0.0 or overlap < face_limit:
+                    normal = axis if offset >= 0.0 else -axis
+                    feature = index
+    return normal, depth, feature
 
 
 @wp.func

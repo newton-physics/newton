@@ -3273,6 +3273,43 @@ add_function_test(
 class TestSolverMuJoCoCouplingHooks(unittest.TestCase):
     """MuJoCo-specific coupling hook behavior."""
 
+    @requires(*MUJOCO_MODULES)
+    def test_entry_contacts_follow_sliding_box(self):
+        """Transport filtered box contacts even after redetecting into the parent buffer."""
+        builder = newton.ModelBuilder()
+        builder.add_shape_sphere(-1, radius=0.05)
+        support = builder.add_shape_box(-1, hx=0.5, hy=0.5, hz=0.05)
+        body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.099), wp.quat_identity()))
+        box = builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05)
+        model = builder.finalize()
+        entry = SolverCoupled.Entry(
+            "box",
+            lambda view: SolverMuJoCo(view, use_mujoco_contacts=False),
+            bodies=[body],
+            joints=[0],
+            shapes=[support, box],
+        )
+        coupled = SolverCoupled(model, [entry])
+        state = model.state()
+        pipeline = newton.CollisionPipeline(model)
+        contacts = pipeline.contacts()
+        pipeline.collide(state, contacts)
+        self.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 4)
+
+        # Refilter on the return trip to check that the snapshot advances with the rows.
+        data = coupled.solver("box").mjw_data
+        q = state.joint_q.numpy()
+        for x in (0.1, 0.0):
+            held = coupled.entry_contacts("box", contacts)
+            q[0] = x
+            state.joint_q.assign(q)
+            newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+            pipeline.collide(state, contacts)
+            coupled.step(state, model.state(), None, held, 0.002)
+            self.assertEqual(int(data.nacon.numpy()[0]), 4)
+            expected = x + np.array([-0.05, -0.05, 0.05, 0.05])
+            np.testing.assert_allclose(np.sort(data.contact.pos.numpy()[:4, 0]), expected, atol=1.0e-6)
+
     def test_gravity_acceleration_kernel_uses_global_gravity(self):
         """Use dedicated global gravity in the multi-world coupling kernel."""
         for device in get_test_devices():
