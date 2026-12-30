@@ -29,6 +29,7 @@ def _get_pgs_solve_sparse_kernel(
     *,
     free_body_constraint_max: int = 0,
     free_row_dofs: int = 0,
+    stateless_velocity_limits: bool = False,
 ) -> wp.Kernel:
     """Build a CUDA sweep over factored articulations and physical free bodies.
 
@@ -43,7 +44,10 @@ def _get_pgs_solve_sparse_kernel(
     the dense matrix-free sweep. Joint velocity-limit
     rows of articulations are not supported; the caller selects this kernel only
     without them. Free-body rows follow the articulated rows in every sweep with
-    their own response, capacity, friction law and impulse buffer.
+    their own response, capacity, friction law and impulse buffer. A free-body
+    velocity-limit row accumulates its impulse ``lambda >= 0`` and is projected
+    without relaxation; ``stateless_velocity_limits`` instead applies only the
+    current overshoot correction (``SolverSteel(velocity_limit_mode="stateless")``).
 
     Launch with ``ceil(world_count / 2)`` tiles and 64 threads per tile.
     """
@@ -59,6 +63,18 @@ def _get_pgs_solve_sparse_kernel(
     limit_type = int(PGS_CONSTRAINT_TYPE_JOINT_LIMIT)
     velocity_limit_type = int(PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT)
     mf_storage = mf_initialize = mf_sweep = mf_writeback = ""
+    if stateless_velocity_limits:
+        velocity_limit_update = f"""            }} else if (kind == {velocity_limit_type}) {{
+                // Velocity limits apply a stateless, unrelaxed correction.
+                new_impulse = residual < 0.0f ? -residual * inverse_diagonal : 0.0f;"""
+        velocity_limit_change = f"kind == {velocity_limit_type} ? new_impulse : new_impulse - old_impulse"
+    else:
+        velocity_limit_update = f"""            }} else if (kind == {velocity_limit_type}) {{
+                // Velocity limits project their accumulated impulse without relaxation.
+                new_impulse = fmaxf(old_impulse - residual * inverse_diagonal, 0.0f);"""
+        velocity_limit_change = "new_impulse - old_impulse"
+    # Releasable rows read the old impulse in every lane; lane 0 overwrites it only after all have read it.
+    impulse_write_sync = "" if stateless_velocity_limits else "\n            __syncwarp(MASK);"
     if F:
         mf_storage = f"""
     __shared__ float mf_impulse_storage[{W * F}];
@@ -171,14 +187,12 @@ def _get_pgs_solve_sparse_kernel(
                 const float new_sibling = pair.y * scale;
                 sibling_change = new_sibling - old_sibling;
                 if (lane == 0) mf_impulse[sibling] = new_sibling;
-            }} else if (kind == {velocity_limit_type}) {{
-                // Velocity limits apply a stateless, unrelaxed correction.
-                new_impulse = residual < 0.0f ? -residual * inverse_diagonal : 0.0f;
+{velocity_limit_update}
             }} else {{
                 new_impulse = old_impulse - omega * residual * inverse_diagonal;
                 if (kind == {contact_type}) new_impulse = fmaxf(new_impulse, 0.0f);
             }}
-            const float change = kind == {velocity_limit_type} ? new_impulse : new_impulse - old_impulse;
+            const float change = {velocity_limit_change};{impulse_write_sync}
             if (lane == 0) mf_impulse[row] = new_impulse;
             if (change != 0.0f || sibling_change != 0.0f) {{
                 changed = 1;
@@ -421,6 +435,6 @@ def _get_pgs_solve_sparse_kernel(
                 factor_velocity_delta,
             )
 
-    solve.__name__ = f"pgs_solve_sparse_{M}_{D}_{S}_{F}_{P}"
+    solve.__name__ = f"pgs_solve_sparse_{M}_{D}_{S}_{F}_{P}{'_vstateless' if stateless_velocity_limits else ''}"
     solve.__qualname__ = solve.__name__
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(solve)
