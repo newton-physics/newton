@@ -4,6 +4,7 @@
 import gc
 import itertools
 import unittest
+import weakref
 from unittest import mock
 
 import numpy as np
@@ -17,6 +18,7 @@ from newton._src.sim.collide import (
 )
 from newton._src.sim.model import _pack_shape_pair_codes, _ShapeCollisionFilterPairs
 from newton._src.sim.shape_contact_pairs import (
+    _CANDIDATE_FILTERS,
     _shape_contact_pair_count_for_mask,
     _shape_contact_pair_counts,
     _shape_contact_pairs_for_mask,
@@ -312,6 +314,45 @@ class TestShapeContactPairs(unittest.TestCase):
             np.testing.assert_array_equal(_shape_contact_pair_counts(model, shape_mask=shape_mask), [0, 0, 0])
         with self.assertRaisesRegex(ValueError, "shape_pairs_filtered must be provided"):
             newton.CollisionPipeline(model)
+
+    def test_decoded_filter_pairs_are_kept_only_for_cached_masked_counts(self):
+        """Hold the decoded filter pairs only once a cached masked count asks for them.
+
+        Finalizing a model, direct counts and pair building leave nothing behind, and
+        the held pairs go away with the model.
+        """
+        builder = _make_builder()
+        expected = _reference_builder_pairs(builder)
+        worlds = np.asarray(builder.shape_world)
+        model = builder.finalize(device="cpu")
+        topology = model._shape_contact_pair_data
+        mask = np.arange(model.shape_count) % 3 != 0
+
+        def masked_reference(shape_mask):
+            counts = np.zeros(model.world_count + 1, dtype=np.int64)
+            for a, b in expected:
+                if shape_mask[a] and shape_mask[b]:
+                    counts[max(worlds[a], worlds[b]) + 1] += 1
+            return counts
+
+        _shape_contact_pair_counts(model)
+        topology.count_pairs()
+        np.testing.assert_array_equal(topology.count_pairs(mask), masked_reference(mask))
+        self.assertEqual(len(topology.build_pairs(mask)), int(masked_reference(mask).sum()))
+        self.assertNotIn(topology, _CANDIDATE_FILTERS)
+
+        np.testing.assert_array_equal(_shape_contact_pair_counts(model, shape_mask=mask), masked_reference(mask))
+        self.assertIn(topology, _CANDIDATE_FILTERS)
+        # Later counts under other masks read the held pairs and stay exact.
+        for other in (~mask, np.arange(model.shape_count) % 2 == 0):
+            np.testing.assert_array_equal(topology.count_pairs(other), masked_reference(other))
+            np.testing.assert_array_equal(_shape_contact_pair_counts(model, shape_mask=other), masked_reference(other))
+        self.assertNotIn("_candidate_filters", vars(topology))
+
+        released = weakref.ref(topology)
+        del model, topology
+        gc.collect()
+        self.assertIsNone(released())
 
     def test_view_and_supplied_pair_count_sources(self):
         """Count view-local replacement arrays without generating base pairs."""

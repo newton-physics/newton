@@ -372,6 +372,64 @@ def test_unsupported_loop_joints_are_rejected(test, device):
         SolverSteel(b.finalize(device=device))
 
 
+def _hinge_chain(builder, link_count):
+    links, joints = [], []
+    for i in range(link_count):
+        link = builder.add_link(xform=wp.transform(wp.vec3(0.1 * i, 0.0, 1.0), wp.quat_identity()))
+        builder.add_shape_box(link, hx=0.04, hy=0.02, hz=0.02)
+        joints.append(builder.add_joint_revolute(-1 if i == 0 else links[-1], link, axis=(0.0, 1.0, 0.0)))
+        links.append(link)
+    builder.add_articulation(joints)
+
+
+def test_cyclic_joint_ancestry_is_reported(test, device):
+    """Name the lowest body on a cyclic ancestor chain, its articulation and the revisited joint.
+
+    Covered: every world cyclic in a large batch, and a cycle in a short articulation
+    next to a much longer well-formed one (the walk must not wait for the long chain).
+    """
+    chain = newton.ModelBuilder()
+    _hinge_chain(chain, 3)
+
+    def corrupt(model, articulations, target_offset):
+        ancestor = model.joint_ancestor.numpy()
+        roots = model.articulation_start.numpy()[articulations]
+        ancestor[roots] = roots + target_offset
+        model.joint_ancestor.assign(ancestor)
+
+    # Every root is its own ancestor, in 4,096 worlds.
+    builder = newton.ModelBuilder()
+    builder.replicate(chain, 4096)
+    model = builder.finalize(device=device)
+    corrupt(model, np.arange(model.articulation_count), 0)
+    with test.assertRaisesRegex(ValueError, r"cyclic joint ancestry .*\(body 0, articulation 0, joint 0\)"):
+        SolverSteel(model)
+
+    # One cyclic three-joint articulation between well-formed ones, beside a 48-joint chain.
+    builder = newton.ModelBuilder()
+    long_chain = newton.ModelBuilder()
+    _hinge_chain(long_chain, 48)
+    builder.add_world(long_chain)
+    for _ in range(8):
+        builder.add_world(chain)
+    model = builder.finalize(device=device)
+    cyclic = 5
+    start = int(model.articulation_start.numpy()[cyclic])
+    # The root's ancestor is the articulation's last joint: all three bodies are on the cycle.
+    corrupt(model, np.array([cyclic]), 2)
+    body = int(model.joint_child.numpy()[start])
+    with test.assertRaisesRegex(
+        ValueError, rf"cyclic joint ancestry .*\(body {body}, articulation {cyclic}, joint {start}\)"
+    ):
+        SolverSteel(model)
+
+    # The same models are accepted once the ancestry is restored.
+    ancestor = model.joint_ancestor.numpy()
+    ancestor[start] = -1
+    model.joint_ancestor.assign(ancestor)
+    SolverSteel(model)
+
+
 def test_closure_row_overflow_is_reported(test, device):
     """Drop a closure that does not fit whole, and flag the overflow."""
     model = _build_four_bar().finalize(device=device)
@@ -1255,6 +1313,7 @@ for _name in (
     "test_standalone_world_root_is_not_loop_joint",
     "test_connect_survives_foreign_joint_between_tree_and_loop",
     "test_unsupported_loop_joints_are_rejected",
+    "test_cyclic_joint_ancestry_is_reported",
     "test_closure_row_overflow_is_reported",
     "test_imported_connect_equality_is_enforced",
     "test_imported_weld_equality_holds_the_authored_pose",
