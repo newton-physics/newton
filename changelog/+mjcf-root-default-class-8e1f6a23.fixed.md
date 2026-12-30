@@ -1,0 +1,1 @@
+Apply MJCF root defaults when the root class is named `main` or split over several `<default>` sections, and resolve `class="main"` to the root class. Models with such defaults now import with the authored values.

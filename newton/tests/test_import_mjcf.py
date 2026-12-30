@@ -7317,6 +7317,46 @@ class TestImportMjcfSolverParams(unittest.TestCase):
         self.assertAlmostEqual(builder.shape_material_mu_torsional[0], 0.005)
         self.assertAlmostEqual(builder.shape_material_mu_rolling[0], 0.0001)
 
+    @requires("mujoco")
+    def test_root_default_class_matches_native(self):
+        """Apply the root default class like MuJoCo when it is named "main" or split over several sections."""
+        import mujoco
+
+        joint = '<joint damping="3" armature="0.5"/>'
+        geom = '<geom density="500" friction="0.3"/>'
+        nested = '<default class="nested"><joint damping="4"/><geom friction="0.6"/></default>'
+        cases = (
+            # name, default sections, childclass of the body, class of its joint and geom
+            ("unnamed", f"<default>{joint}{geom}{nested}</default>", "", ""),
+            ("main", f'<default class="main">{joint}{geom}{nested}</default>', "", ""),
+            ("nested in main", f'<default class="main">{joint}{geom}{nested}</default>', "", 'class="nested"'),
+            ("main as class", f"<default>{joint}{geom}{nested}</default>", 'childclass="nested"', 'class="main"'),
+            ("main as childclass", f"<default>{joint}{geom}{nested}</default>", 'childclass="main"', ""),
+            ("two sections", f'<default>{joint}</default><default class="main">{geom}</default>', "", ""),
+            (
+                "nested class before the second section",
+                f'<default>{joint}{geom}{nested}</default><default><joint armature="0.7"/><geom density="9"/></default>',
+                "",
+                'class="nested"',
+            ),
+        )
+        for name, defaults, childclass, element_class in cases:
+            with self.subTest(case=name):
+                mjcf = f"""<mujoco>
+    {defaults}
+    <worldbody>
+        <body {childclass}><joint {element_class}/><geom size="0.1" {element_class}/></body>
+    </worldbody>
+</mujoco>"""
+                native = mujoco.MjModel.from_xml_string(mjcf)
+                builder = newton.ModelBuilder()
+                builder.add_mjcf(mjcf)
+
+                np.testing.assert_allclose(builder.joint_damping, native.dof_damping, rtol=1e-6)
+                np.testing.assert_allclose(builder.joint_armature, native.dof_armature, rtol=1e-6)
+                np.testing.assert_allclose(builder.body_mass, native.body_mass[1:], rtol=1e-6)
+                np.testing.assert_allclose(builder.shape_material_mu, native.geom_friction[:, 0], rtol=1e-6)
+
 
 class TestImportMjcfActuatorsFrames(unittest.TestCase):
     def test_multiple_actuator_sections(self):
