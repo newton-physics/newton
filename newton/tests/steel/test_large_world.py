@@ -2142,9 +2142,9 @@ class TestSteelLargeWorld(unittest.TestCase):
             self.assertLess(v[:, 0, 2].max(), 0.0)
             self.assertGreater(v[:, 1:, 2].min(), 0.0)
             momentum = v.astype(np.float64) * m.body_mass.numpy()[1:].reshape(-1, 17, 1)
-            # Point friction accumulates individual rows atomically. Compare the
-            # two sides before cancellation so rounding scales with the load.
-            rtol = 2e-6 if anchor_beta == 0.0 else 0.0
+            # Rows accumulate in float32, in any order. Compare the two sides
+            # before cancellation so rounding scales with the load.
+            rtol = 2e-6
             np.testing.assert_allclose(momentum[:, 0], -momentum[:, 1:].sum(axis=1), rtol=rtol, atol=2e-5)
             # Starting from rest, the full impulse (including the warm start) accounts for each body's momentum.
             n = int(solver._propagation_constraint_count.numpy()[0])

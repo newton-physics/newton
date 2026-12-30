@@ -108,6 +108,17 @@ def _world_point(q: wp.array[wp.transform], body: int, point: wp.vec3):
 
 
 @wp.func
+def _frame_reach(q: wp.array[wp.transform], shape_transform: wp.array[wp.transform], body: int, shape: int):
+    """Return the larger of a body's distance from the world origin and its shape's distance from the body [m]."""
+    reach = float(0.0)
+    if body >= 0:
+        reach = wp.length(wp.transform_get_translation(q[body]))
+    if shape >= 0:
+        reach = wp.max(reach, wp.length(wp.transform_get_translation(shape_transform[shape])))
+    return reach
+
+
+@wp.func
 def _surface_point(q: wp.array[wp.transform], body: int, point: wp.vec3, normal: wp.vec3, margin: float):
     # Collision points are already local. Rotating only the margin avoids losing
     # witness precision in a round trip through a distant world origin.
@@ -640,6 +651,9 @@ _FLOOD_MIN_CONTACTS = 32
 _TOUCH_TOLERANCE = wp.constant(0.01)
 """Fraction of the smaller body's radius by which a contact may be separated and still count as touching."""
 
+_FLOAT32_EPS = wp.constant(2.0**-23)
+"""Spacing of float32 values relative to their magnitude."""
+
 _SUPPORT_EDGE_FRACTION = wp.constant(0.05)
 """Fraction of a footprint's principal extent that groups members into each end's support edge.
 
@@ -957,9 +971,19 @@ def _build(
             xy = float(sum_xy - sum_x * sum_y / member_count)
             yy = float(sum_yy - sum_y * sum_y / member_count)
             spread = wp.sqrt((xx - yy) * (xx - yy) + 4.0 * xy * xy)
+            # Contact points round in proportion to the largest of their world
+            # position, body origin and shape offset. Moving each member by up to
+            # ``rounding`` changes the spread by at most
+            # 2 * rounding * sqrt(members * (xx + yy)).
+            reach = wp.max(wp.length(location0), wp.length(location1))
+            reach = wp.max(reach, _frame_reach(q, shape_transform, frame.body_a[seed], frame.shape_a[seed]))
+            reach = wp.max(reach, _frame_reach(q, shape_transform, frame.body_b[seed], frame.shape_b[seed]))
+            rounding = _FLOAT32_EPS * reach
+            spread_error = 2.0 * rounding * wp.sqrt(float(members) * (xx + yy))
             # An isotropic footprint has no distinguished axis; retain its
-            # canonical farthest pair instead of amplifying roundoff.
-            if spread > 1.0e-6 * (xx + yy):
+            # canonical farthest pair instead of amplifying roundoff. An elongation
+            # within the rounding allowance also counts as isotropic.
+            if spread > 1.0e-6 * (xx + yy) + spread_error:
                 largest = 0.5 * (xx + yy + spread)
                 axis2 = wp.vec2(xy, largest - xx)
                 if xx >= yy:

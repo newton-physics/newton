@@ -2885,6 +2885,87 @@ def test_separated_region_leaves_touching_anchor_history(test, device):
             np.testing.assert_allclose(patches.current.displacement.numpy()[1, :2], [1.0e-3, 0.0], atol=1.0e-6)
 
 
+def _footprint_anchors(points, device):
+    """Return the two friction anchors [m] of one contact footprint."""
+    _, _, _, patches = _patch_fixture(np.asarray(points, dtype=np.float32), device=device)
+    return patches.view.point_a.numpy()[patches.view.weight.numpy() > 0.0].astype(np.float64)
+
+
+def test_square_footprint_keeps_corner_anchors_at_any_world_position(test, device):
+    """Anchor a square footprint at opposite corners where float32 rounds its world points unevenly."""
+    for half, center, angle in (
+        (0.05, (0.0, 0.0, 0.0), 0.0),
+        (0.05, (20.0, 0.0, 0.0), 0.0),
+        (0.05, (20.0, 0.0, 0.0), 0.37),
+        (0.05, (0.0, -100.0, 3.0), 0.0),
+        (0.005, (0.0, 3.0, 0.0), 0.0),
+    ):
+        with test.subTest(half=half, center=center, angle=angle):
+            along = np.array([np.cos(angle), np.sin(angle), 0.0])
+            across = np.array([-np.sin(angle), np.cos(angle), 0.0])
+            points = [np.array(center) + half * (i * along + j * across) for i in (-1, 1) for j in (-1, 1)]
+            anchors = _footprint_anchors(points, device)
+            test.assertEqual(len(anchors), 2)
+            # Edge midpoints would span 2 * half and lose 29% of the twist lever arm.
+            span = np.linalg.norm(anchors[1] - anchors[0])
+            test.assertAlmostEqual(span / (2.0 * math.sqrt(2.0) * half), 1.0, delta=1.0e-3)
+
+
+def test_longer_footprint_keeps_its_axis_away_from_the_origin(test, device):
+    """Anchor a footprint 1% longer than wide along its length, also 20 m from the origin."""
+    long, wide = 0.0505, 0.05
+    for x in (0.0, 20.0):
+        with test.subTest(x=x):
+            points = [[x + i * wide, j * long, 0.0] for i in (-1, 1) for j in (-1, 1)]
+            anchors = _footprint_anchors(points, device)
+            test.assertEqual(len(anchors), 2)
+            np.testing.assert_allclose(anchors[:, 0], x, rtol=0.0, atol=1.0e-5)
+            np.testing.assert_allclose(np.sort(anchors[:, 1]), [-long, long], rtol=0.0, atol=1.0e-5)
+
+
+def test_square_box_holds_the_same_twist_at_any_world_position(test, device):
+    """Hold a resting box under 95% of its twist limit wherever the box and the center of its floor are."""
+    half, mu, mass = 0.05, 0.5, 1.0
+    floor_cfg = newton.ModelBuilder.ShapeConfig(mu=mu)
+    box_cfg = newton.ModelBuilder.ShapeConfig(mu=mu, density=mass / (2.0 * half) ** 3)
+    # Contact points also round with the distance to a static shape's center or to a body's origin.
+    scenes = (("plane", 0.0, 0.0), ("plane", 20.0, 0.0), ("static", 0.1, 9.0), ("kinematic", 0.1, 20.0))
+    builder = newton.ModelBuilder()
+    boxes = []
+    for floor, x, floor_x in scenes:
+        world = newton.ModelBuilder()
+        center = wp.transform(wp.vec3(floor_x, 0.0, -0.5), wp.quat_identity())
+        extent = {"hx": floor_x + 1.0, "hy": 1.0, "hz": 0.5, "cfg": floor_cfg}
+        if floor == "plane":
+            world.add_ground_plane(cfg=floor_cfg)
+        elif floor == "static":
+            world.add_shape_box(-1, xform=center, **extent)
+        else:
+            world.add_shape_box(world.add_body(xform=center, is_kinematic=True), **extent)
+        body = world.add_body(xform=wp.transform(wp.vec3(x, 0.0, half), wp.quat_identity()))
+        world.add_shape_box(body, hx=half, hy=half, hz=half, cfg=box_cfg)
+        boxes.append(builder.body_count + body)
+        builder.add_world(world)
+    model = builder.finalize(device=device)
+    solver = SolverSteel(model)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    s0, s1, control = model.state(), model.state(), model.control()
+    # Coulomb friction at the four corners resists up to mu * m * g * sqrt(2) * half about the vertical.
+    torque = 0.95 * mu * mass * G * math.sqrt(2.0) * half
+    joint_f = control.joint_f.numpy()
+    joint_f[model.joint_qd_start.numpy()[boxes] + 5] = torque
+    control.joint_f.assign(joint_f)
+    for _ in range(60):
+        pipeline.collide(s0, contacts)
+        solver.step(s0, s1, control, contacts, 1.0 / 240.0)
+        s0, s1 = s1, s0
+    yaw = 2.0 * np.arcsin(s0.body_q.numpy()[boxes, 5])
+    for (floor, x, floor_x), turned in zip(scenes, yaw, strict=True):
+        with test.subTest(floor=floor, x=x, floor_x=floor_x):
+            test.assertLess(abs(float(turned)), 1.0e-4)
+
+
 class TestSteelFrictionAnchorGaps(unittest.TestCase):
     pass
 
@@ -2895,6 +2976,9 @@ for _fn in (
     test_band_boundary_contacts_group_alike_on_every_device,
     test_separated_contacts_without_touch_keep_nearest_anchors,
     test_separated_region_leaves_touching_anchor_history,
+    test_square_footprint_keeps_corner_anchors_at_any_world_position,
+    test_longer_footprint_keeps_its_axis_away_from_the_origin,
+    test_square_box_holds_the_same_twist_at_any_world_position,
 ):
     add_function_test(TestSteelFrictionAnchorGaps, _fn.__name__, _fn, devices=get_test_devices())
 
