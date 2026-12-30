@@ -1369,13 +1369,10 @@ def eval_rigid_id(
 
     solve_origin = wp.vec3()
     if start < end:
-        root = start
-        root_type = joint_type[root]
-        if root_type == JointType.FREE or root_type == JointType.DISTANCE:
-            # Floating roots are the numerically sensitive case: translating
-            # the internal frame to the root COM keeps moment arms small while
-            # preserving the public COM/world twist and wrench contract.
-            solve_origin = wp.transform_get_translation(body_q_com[joint_child[root]])
+        # Translating the internal frame to the root COM keeps moment arms small
+        # wherever the articulation stands, while preserving the public COM/world
+        # twist and wrench contract.
+        solve_origin = wp.transform_get_translation(body_q_com[joint_child[start]])
 
     # compute link velocities and coriolis forces in the internal solve frame
     for i in range(start, end):
@@ -1555,10 +1552,7 @@ def eval_rigid_id_joint_motion(
             return
 
     root = articulation_start[art_idx]
-    solve_origin = wp.vec3()
-    root_type = joint_type[root]
-    if root_type == JointType.FREE or root_type == JointType.DISTANCE:
-        solve_origin = wp.transform_get_translation(body_q_com[joint_child[root]])
+    solve_origin = wp.transform_get_translation(body_q_com[joint_child[root]])
 
     parent = joint_parent[i]
     X_wpj = joint_X_p[i]
@@ -2604,9 +2598,8 @@ def compute_body_parent_f(
     solve-frame shift and negation as ``eval_rigid_tau`` before summing.
     Their sum is the spatial
     wrench transmitted from the parent through the inbound joint, still in
-    the solve frame. For floating-root articulations this frame is
-    translated to the root COM; for other roots it remains at the world
-    origin. We translate it to the body's COM (matching
+    the solve frame, which is translated to the root COM. We translate it
+    to the body's COM (matching
     :class:`SolverMuJoCo` and the ``SolverBase.Observables.body_parent_f``
     convention -- linear ``[N]`` first, torque ``[N·m]`` referenced to the
     COM, both in world frame).
