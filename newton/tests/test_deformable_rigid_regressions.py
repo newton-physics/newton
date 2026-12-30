@@ -22,7 +22,7 @@ from newton._src.geometry.soft_contacts_sdf import (
     optimize_edge_sdf,
     optimize_face_sdf,
 )
-from newton._src.solvers.vbd.rigid_vbd_kernels import compute_body_particle_contact_forces
+from newton._src.solvers.vbd.rigid_vbd_kernels import SoftContactAnchors, compute_body_particle_contact_forces
 from newton.solvers.experimental.coupled import SolverCoupled
 from newton.tests.unittest_utils import (
     StdOutCapture,
@@ -2028,6 +2028,7 @@ def test_mesh_vertex_fallback_sign(test, device):
                 model.body_com,
                 0.01,
                 False,
+                SoftContactAnchors(),
                 penalty,
                 zero_material,
                 zero_material,

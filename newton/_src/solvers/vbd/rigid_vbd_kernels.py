@@ -2149,12 +2149,190 @@ def _evaluate_rigid_soft_contact_force_norm(
         return -k * penetration_depth, k
 
 
+@wp.struct
+class SoftContactAnchors:
+    """Contact points VBD solves rigid-soft records at; null arrays when records are not anchored."""
+
+    barycentric: wp.array[wp.vec3]
+    """Soft-side material point, as weights over the record's soft particles [unitless]."""
+    body_pos: wp.array[wp.vec3]
+    """Body-frame surface point [m]."""
+
+
+@wp.struct
+class SoftContactAnchorHistory:
+    """Anchors saved for the next step or collision pass, with the records they belong to."""
+
+    barycentric: wp.array[wp.vec3]
+    """Soft-side material point, as weights over the record's soft particles [unitless]."""
+    body_pos: wp.array[wp.vec3]
+    """Body-frame surface point [m]."""
+    indices: wp.array[wp.vec3i]
+    """Soft particles of the record [dimensionless]."""
+    shape: wp.array[int]
+    """Shape of the record [dimensionless]."""
+
+
+@wp.func
+def _soft_point(corners: wp.vec3i, bary: wp.vec3, particle_q: wp.array[wp.vec3]):
+    x = bary[0] * particle_q[corners[0]]
+    if corners[1] >= 0:
+        x += bary[1] * particle_q[corners[1]]
+    if corners[2] >= 0:
+        x += bary[2] * particle_q[corners[2]]
+    return x
+
+
+@wp.func
+def _soft_radius(corners: wp.vec3i, particle_radius: wp.array[float]):
+    radius = particle_radius[corners[0]]
+    if corners[1] >= 0:
+        radius = wp.max(radius, particle_radius[corners[1]])
+    if corners[2] >= 0:
+        radius = wp.max(radius, particle_radius[corners[2]])
+    return radius
+
+
+@wp.func
+def _friction_slip(
+    anchors: SoftContactAnchors,
+    x: wp.vec3,
+    bx: wp.vec3,
+    surface_velocity: wp.vec3,
+    relative_translation: wp.vec3,
+):
+    """Friction slip of a body-particle contact.
+
+    With anchors, ``x`` and ``bx`` are the anchor points, and the slip is their drift since the record was
+    first seen. Without anchors, or on a moving surface, it is this step's motion.
+    """
+    if anchors.body_pos and wp.length_sq(surface_velocity) == 0.0:
+        return x - bx
+    return relative_translation
+
+
+@wp.func
+def _anchor_frame(body: int, body_q: wp.array[wp.transform]):
+    if body >= 0:
+        return body_q[body]
+    return wp.transform_identity()
+
+
+@wp.kernel(enable_backward=False)
+def restore_body_particle_contact_anchors(
+    max_offset: float,
+    worker_count: int,
+    particle_q: wp.array[wp.vec3],
+    particle_radius: wp.array[float],
+    body_q: wp.array[wp.transform],
+    shape_body: wp.array[int],
+    shape_margin: wp.array[float],
+    soft_contact_count: wp.array[int],
+    soft_contact_max: int,
+    soft_contact_indices: wp.array[wp.vec3i],
+    soft_contact_shape: wp.array[int],
+    soft_contact_barycentric: wp.array[wp.vec3],
+    soft_contact_body_pos: wp.array[wp.vec3],
+    soft_contact_body_vel: wp.array[wp.vec3],
+    soft_contact_normal: wp.array[wp.vec3],
+    match_index: wp.array[wp.int32],
+    match_generation: wp.array[wp.int32],
+    contact_generation: wp.array[wp.int32],
+    contact_buffer_id: int,
+    history_frame: wp.array[wp.int32],
+    history: SoftContactAnchorHistory,
+    # out
+    anchors: SoftContactAnchors,
+):
+    """Start each record at its saved anchor, or at its fresh points.
+
+    A saved anchor applies to the record of the same soft particles and shape while its body point lies within ``max_offset`` of this pass's contact plane and its
+    soft point still touches. A record on a moving surface (conveyor) starts fresh, since the surface carries its
+    material away from any body-frame point.
+    """
+    for i in range(wp.tid(), wp.min(soft_contact_count[0], soft_contact_max), worker_count):
+        anchors.barycentric[i] = soft_contact_barycentric[i]
+        anchors.body_pos[i] = soft_contact_body_pos[i]
+        corners = soft_contact_indices[i]
+        if corners[0] < 0 or wp.length_sq(soft_contact_body_vel[i]) > 0.0:
+            continue
+        slot = _contact_history_slot(
+            i, match_index, match_generation, contact_generation, contact_buffer_id, history_frame
+        )
+        if slot < 0:
+            continue
+        shape = soft_contact_shape[i]
+        same_record = history.indices[slot] == corners and history.shape[slot] == shape
+        if not same_record:
+            continue
+        X_wb = _anchor_frame(shape_body[shape], body_q)
+        n = soft_contact_normal[i]
+        surface = wp.transform_point(X_wb, history.body_pos[slot])
+        if wp.abs(wp.dot(n, surface - wp.transform_point(X_wb, soft_contact_body_pos[i]))) > max_offset:
+            continue
+        contact_distance = _soft_radius(corners, particle_radius)
+        if shape_margin.shape[0] > 0:
+            contact_distance += shape_margin[shape]
+        if wp.dot(n, _soft_point(corners, history.barycentric[slot], particle_q) - surface) >= contact_distance:
+            continue
+        anchors.barycentric[i] = history.barycentric[slot]
+        anchors.body_pos[i] = history.body_pos[slot]
+
+
+@wp.kernel(enable_backward=False)
+def save_body_particle_contact_anchors(
+    max_slip: float,
+    worker_count: int,
+    particle_q: wp.array[wp.vec3],
+    body_q: wp.array[wp.transform],
+    shape_body: wp.array[int],
+    soft_contact_count: wp.array[int],
+    soft_contact_max: int,
+    soft_contact_indices: wp.array[wp.vec3i],
+    soft_contact_shape: wp.array[int],
+    soft_contact_normal: wp.array[wp.vec3],
+    soft_contact_body_vel: wp.array[wp.vec3],
+    contact_generation: wp.array[wp.int32],
+    contact_buffer_id: int,
+    anchors: SoftContactAnchors,
+    # out
+    history_frame: wp.array[wp.int32],
+    history: SoftContactAnchorHistory,
+):
+    """Save the anchors, each body point dragged along so its soft point is at most ``max_slip`` away tangentially.
+
+    Drift beyond the friction regularization length within a step is sliding. Kept, it would pull a
+    body back once it stops.
+    """
+    if wp.tid() == 0:
+        history_frame[0] = contact_buffer_id
+        history_frame[1] = contact_generation[0]
+    for i in range(wp.tid(), wp.min(soft_contact_count[0], soft_contact_max), worker_count):
+        history.barycentric[i] = anchors.barycentric[i]
+        body_pos = anchors.body_pos[i]
+        corners = soft_contact_indices[i]
+        history.indices[i] = corners
+        history.shape[i] = soft_contact_shape[i]
+        if corners[0] >= 0 and wp.length_sq(soft_contact_body_vel[i]) == 0.0:
+            X_wb = _anchor_frame(shape_body[soft_contact_shape[i]], body_q)
+            bx = wp.transform_point(X_wb, body_pos)
+            n = soft_contact_normal[i]
+            d = _soft_point(corners, anchors.barycentric[i], particle_q) - bx
+            slip = d - wp.dot(d, n) * n
+            slip_length = wp.length(slip)
+            if slip_length > max_slip:
+                bx += slip * (1.0 - max_slip / slip_length)
+                body_pos = wp.transform_point(wp.transform_inverse(X_wb), bx)
+        history.body_pos[i] = body_pos
+
+
 @wp.func
 def _compute_body_particle_contact_force(
     distance: float,
     collision_radius: float,
     n: wp.vec3,
     relative_translation: wp.vec3,
+    friction_translation: wp.vec3,
     ke: float,
     kd: float,
     mu: float,
@@ -2166,7 +2344,8 @@ def _compute_body_particle_contact_force(
 
     All geometry and kinematics (distance, contact radius, normal, relative displacement) are
     resolved by the caller.  This function only computes the contact force and
-    Hessian from those scalar/vector inputs. Damping acts only while the gap closes, and only over
+    Hessian from those scalar/vector inputs. Damping acts on ``relative_translation`` and friction
+    on ``friction_translation``. Damping acts only while the gap closes, and only over
     the penetration gained in this step: a contact separated at the step start is damped from the
     moment it touches, not over the free flight before it (see
     :func:`_evaluate_rigid_contact_for_body`).
@@ -2184,7 +2363,7 @@ def _compute_body_particle_contact_force(
         force = force + (kd / dt) * damping_stroke * n
 
     eps_u = friction_epsilon * dt
-    friction_force, friction_hessian = compute_projected_isotropic_friction(mu, f_n, n, relative_translation, eps_u)
+    friction_force, friction_hessian = compute_projected_isotropic_friction(mu, f_n, n, friction_translation, eps_u)
     force = force + friction_force
     hessian = hessian + friction_hessian
 
@@ -2214,6 +2393,7 @@ def _eval_body_particle_contact(
     shape_margin: wp.array[float],
     dt: float,
     use_log_barrier: bool,
+    anchors: SoftContactAnchors,
 ):
     """Particle-rigid contact force/Hessian - resolves geometry from arrays then
     delegates to ``_compute_body_particle_contact_force``.
@@ -2256,12 +2436,20 @@ def _eval_body_particle_contact(
             bv = body_v + wp.cross(body_w, r) + wp.transform_vector(X_wb, contact_body_vel[contact_index])
 
         relative_translation = dx - bv * dt
+        friction_translation = _friction_slip(
+            anchors,
+            particle_pos,
+            bx,
+            wp.transform_vector(X_wb, contact_body_vel[contact_index]),
+            relative_translation,
+        )
 
         return _compute_body_particle_contact_force(
             distance,
             collision_radius,
             n,
             relative_translation,
+            friction_translation,
             body_particle_contact_ke,
             body_particle_contact_kd,
             friction_mu,
@@ -2297,6 +2485,7 @@ def _eval_soft_ef_contact(
     shape_margin: wp.array[float],
     dt: float,
     use_log_barrier: bool,
+    anchors: SoftContactAnchors,
 ):
     """Soft-contact force/Hessian at a barycentric contact point over a record's soft particles.
 
@@ -2364,6 +2553,13 @@ def _eval_soft_ef_contact(
             bv = body_v + wp.cross(body_w, r) + wp.transform_vector(X_wb, contact_body_vel[contact_index])
 
         relative_translation = dx - bv * dt
+        friction_translation = _friction_slip(
+            anchors,
+            x,
+            bx,
+            wp.transform_vector(X_wb, contact_body_vel[contact_index]),
+            relative_translation,
+        )
 
         # Use the same pre-mixed material as the particle path.
         force, hessian = _compute_body_particle_contact_force(
@@ -2371,6 +2567,7 @@ def _eval_soft_ef_contact(
             collision_radius,
             n,
             relative_translation,
+            friction_translation,
             contact_ke,
             contact_kd,
             contact_mu,
@@ -2437,6 +2634,7 @@ def evaluate_body_particle_contact(
         shape_margin,
         dt,
         False,
+        SoftContactAnchors(),  # unanchored friction for per-shape mu callers
     )
 
 
@@ -5871,6 +6069,7 @@ def accumulate_body_particle_contacts_per_body(
     # Body-particle contact material properties
     friction_epsilon: float,
     rigid_body_particle_contact_use_log_barrier: bool,
+    soft_contact_anchors: SoftContactAnchors,
     body_particle_contact_material_ke: wp.array[float],
     body_particle_contact_material_kd: wp.array[float],
     body_particle_contact_material_mu: wp.array[float],
@@ -5986,12 +6185,20 @@ def accumulate_body_particle_contacts_per_body(
             bv = (cp_world - bx_prev) / dt + wp.transform_vector(X_wb, body_particle_contact_body_vel[contact_idx])
             dx = particle_pos - particle_q_prev[particle_idx]
             relative_translation = dx - bv * dt
+            friction_translation = _friction_slip(
+                soft_contact_anchors,
+                particle_pos,
+                cp_world,
+                wp.transform_vector(X_wb, body_particle_contact_body_vel[contact_idx]),
+                relative_translation,
+            )
 
             f_soft, h_soft = _compute_body_particle_contact_force(
                 distance,
                 collision_radius,
                 n,
                 relative_translation,
+                friction_translation,
                 body_particle_contact_material_ke[contact_idx],
                 body_particle_contact_material_kd[contact_idx],
                 body_particle_contact_material_mu[contact_idx],
@@ -6026,6 +6233,7 @@ def accumulate_body_particle_contacts_per_body(
                 shape_margin,
                 dt,
                 rigid_body_particle_contact_use_log_barrier,
+                soft_contact_anchors,
             )
 
         # Equal-and-opposite reaction on the body at the rigid contact point (shared by both kinds).
@@ -6062,6 +6270,7 @@ def compute_body_particle_contact_forces(
     # Body-particle contact material properties
     friction_epsilon: float,
     rigid_body_particle_contact_use_log_barrier: bool,
+    soft_contact_anchors: SoftContactAnchors,
     body_particle_contact_material_ke: wp.array[float],
     body_particle_contact_material_kd: wp.array[float],
     body_particle_contact_material_mu: wp.array[float],
@@ -6137,6 +6346,7 @@ def compute_body_particle_contact_forces(
             shape_margin,
             dt,
             rigid_body_particle_contact_use_log_barrier,
+            soft_contact_anchors,
         )
         cp_world = wp.transform_point(X_wb, body_particle_contact_body_pos[tid])
     else:
@@ -6164,6 +6374,7 @@ def compute_body_particle_contact_forces(
             shape_margin,
             dt,
             rigid_body_particle_contact_use_log_barrier,
+            soft_contact_anchors,
         )
 
     f_body = -f_soft

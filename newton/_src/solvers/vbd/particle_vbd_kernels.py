@@ -18,6 +18,7 @@ import warp as wp
 
 from newton._src.math import orthonormal_basis
 from newton._src.solvers.vbd.rigid_vbd_kernels import (
+    SoftContactAnchors,
     _attachment_auto_rho,
     _eval_body_particle_contact,
     _eval_soft_ef_contact,
@@ -2051,6 +2052,7 @@ def gather_particle_body_contact_force_and_hessian(
     # body-particle contact
     friction_epsilon: float,
     rigid_body_particle_contact_use_log_barrier: bool,
+    soft_contact_anchors: SoftContactAnchors,
     particle_radius: wp.array[float],
     body_particle_contact_indices: wp.array[wp.vec3i],
     particle_contact_head: wp.array[int],
@@ -2132,6 +2134,7 @@ def gather_particle_body_contact_force_and_hessian(
                 shape_margin,
                 dt,
                 rigid_body_particle_contact_use_log_barrier,
+                soft_contact_anchors,
             )
             force += contact_force
             hessian += contact_hessian
@@ -2160,6 +2163,7 @@ def gather_particle_body_contact_force_and_hessian(
                 shape_margin,
                 dt,
                 rigid_body_particle_contact_use_log_barrier,
+                soft_contact_anchors,
             )
             weight = bary[corner]
             force += weight * contact_force
@@ -2183,6 +2187,7 @@ def scatter_particle_body_contact_force_and_hessian(
     # body-particle contact
     friction_epsilon: float,
     rigid_body_particle_contact_use_log_barrier: bool,
+    soft_contact_anchors: SoftContactAnchors,
     particle_radius: wp.array[float],
     body_particle_contact_indices: wp.array[wp.vec3i],
     body_particle_contact_count: wp.array[int],
@@ -2255,6 +2260,7 @@ def scatter_particle_body_contact_force_and_hessian(
                     shape_margin,
                     dt,
                     rigid_body_particle_contact_use_log_barrier,
+                    soft_contact_anchors,
                 )
                 wp.atomic_add(particle_forces, particle_index, contact_force)
                 wp.atomic_add(particle_hessians, particle_index, contact_hessian)
@@ -2291,6 +2297,7 @@ def scatter_particle_body_contact_force_and_hessian(
                     shape_margin,
                     dt,
                     rigid_body_particle_contact_use_log_barrier,
+                    soft_contact_anchors,
                 )
                 for i in range(3):
                     corner_index = corners[i]

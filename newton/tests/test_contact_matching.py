@@ -3,6 +3,7 @@
 
 """Tests for frame-to-frame contact matching."""
 
+import math
 import unittest
 from functools import partial
 from unittest import mock
@@ -1663,6 +1664,285 @@ def test_sticky_disabled_no_sticky_buffers(test, device):
         test.assertIsNotNone(p_sticky._contact_matcher._prev_offset0)
         test.assertIsNotNone(p_sticky._contact_matcher._prev_offset1)
 
+        model, state = _build_soft_particle_scene(device)
+        for mode in ("disabled", "latest", "sticky"):
+            pipeline = newton.CollisionPipeline(model, contact_matching=mode)
+            contacts = pipeline.contacts()
+            pipeline.collide(state, contacts)
+            test.assertGreater(contacts.soft_contact_max, 0)
+            test.assertIsNone(contacts.soft_contact_match_index, f"{mode} must not allocate soft match indices")
+
+
+def _build_soft_particle_scene(device, world_count=1):
+    """Build one particle pressing into a static box per world, the particle at ``x = 0``."""
+    world = newton.ModelBuilder()
+    world.add_shape_box(body=-1, xform=wp.transform(wp.vec3(0.0, 0.0, -0.1)), hx=0.5, hy=0.5, hz=0.1)
+    world.add_particle(pos=wp.vec3(0.0, 0.0, 0.009), vel=wp.vec3(0.0), mass=1.0, radius=0.01)
+    builder = newton.ModelBuilder()
+    for w in range(world_count):
+        builder.add_world(world, xform=wp.transform(wp.vec3(0.0, 2.0 * w, 0.0)))
+    model = builder.finalize(device=device)
+    return model, model.state()
+
+
+def _soft_matches(contacts, world_count):
+    """The particle of each record's matched previous record, or -1, ordered by particle.
+
+    One soft contact per particle, so the previous records are identified by their particles.
+    """
+    count = int(contacts.soft_contact_count.numpy()[0])
+    assert count == world_count
+    particles = contacts.soft_contact_indices.numpy()[:count, 0]
+    order = np.argsort(particles)
+    match = contacts.soft_contact_match_index.numpy()[:count][order]
+    return match, particles
+
+
+class _SoftPasses:
+    """Collision passes of one pipeline, each checked against the records of its previous pass."""
+
+    def __init__(self, test, pipeline, state, world_count):
+        self.test, self.pipeline, self.state, self.world_count = test, pipeline, state, world_count
+        self.prev = {}
+
+    def collide(self, contacts, x=0.0, collide=None):
+        q = self.state.particle_q.numpy()
+        q[:, 0] = x
+        self.state.particle_q.assign(q)
+        (collide or self.pipeline.collide)(self.state, contacts)
+        match, particles = _soft_matches(contacts, self.world_count)
+        generation = int(contacts.soft_contact_match_generation.numpy()[0])
+        prev_generation, prev_particles = self.prev.get(id(contacts), (None, None))
+        matched = match >= 0
+        if matched.any():
+            self.test.assertEqual(generation, prev_generation)
+            np.testing.assert_array_equal(prev_particles[match[matched]], np.sort(particles)[matched])
+        self.prev = {id(contacts): (int(contacts.contact_generation.numpy()[0]), particles)}
+        return matched.tolist()
+
+
+def _check_soft_contact_match(test, device, *, use_capture):
+    with wp.ScopedDevice(device):
+        model, state = _build_soft_particle_scene(device, world_count=2)
+        pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.01, soft_contact_matching=True)
+        contacts = pipeline.contacts()
+        collide = None
+        if use_capture:
+            with wp.ScopedCapture(device=device) as capture:
+                pipeline.collide(state, contacts)
+
+            def collide(state, contacts):
+                wp.capture_launch(capture.graph)
+
+        passes = _SoftPasses(test, pipeline, state, 2)
+        test.assertEqual(passes.collide(contacts, 0.0, collide), [False, False])
+        test.assertEqual(int(contacts.soft_contact_match_generation.numpy()[0]), -1)
+        test.assertEqual(passes.collide(contacts, 0.0002, collide), [True, True])
+        test.assertEqual(passes.collide(contacts, 0.05, collide), [True, True])
+        pipeline.reset_contact_matching()
+        test.assertEqual(passes.collide(contacts, 0.05, collide), [False, False])
+        test.assertEqual(passes.collide(contacts, 0.05, collide), [True, True])
+
+
+def test_soft_contact_match_follows_records(test, device):
+    """Each soft record matches the previous pass's record with the same key, however far it slid.
+
+    Matching is by key alone; how far an anchored contact may slip is the solver's decision. A reset
+    forgets the previous records.
+    """
+    _check_soft_contact_match(test, device, use_capture=False)
+
+
+def test_soft_contact_match_cuda_graph(test, device):
+    """Match soft records from a captured collision pass."""
+    _check_soft_contact_match(test, device, use_capture=True)
+
+
+def test_soft_contact_match_reset_selects_worlds(test, device):
+    """A masked reset leaves only the selected world's records unmatched, on the next pass only."""
+    with wp.ScopedDevice(device):
+        model, state = _build_soft_particle_scene(device, world_count=2)
+        pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.01, soft_contact_matching=True)
+        contacts = pipeline.contacts()
+        passes = _SoftPasses(test, pipeline, state, 2)
+        passes.collide(contacts)
+        pipeline.reset_contact_matching(wp.array((True, False, False), dtype=wp.bool, device=device))
+        pipeline.reset_contact_matching(wp.array((False, False, False), dtype=wp.bool, device=device))
+        test.assertEqual(passes.collide(contacts), [False, True])
+        test.assertEqual(passes.collide(contacts), [True, True])
+        pipeline.reset_contact_matching(wp.array((False, True, False), dtype=wp.bool, device=device))
+        test.assertEqual(passes.collide(contacts), [True, False])
+
+
+def test_soft_contact_match_reset_reaches_both_worlds_of_a_record(test, device):
+    """A masked reset leaves a record between a world and the global entities unmatched when it selects either side.
+
+    A particle of world 0 presses into a global box and a global particle into a box of world 0, so each
+    record's particle belongs to one world and its shape to the other.
+    """
+    world = newton.ModelBuilder()
+    world.add_particle(pos=wp.vec3(0.0, 0.0, 0.009), vel=wp.vec3(0.0), mass=1.0, radius=0.01)
+    world.add_shape_box(body=-1, xform=wp.transform(wp.vec3(0.0, 2.0, -0.1)), hx=0.5, hy=0.5, hz=0.1)
+    builder = newton.ModelBuilder()
+    builder.add_shape_box(body=-1, xform=wp.transform(wp.vec3(0.0, 0.0, -0.1)), hx=0.5, hy=0.5, hz=0.1)
+    builder.add_particle(pos=wp.vec3(0.0, 2.0, 0.009), vel=wp.vec3(0.0), mass=1.0, radius=0.01)
+    builder.add_world(world)
+    with wp.ScopedDevice(device):
+        model = builder.finalize(device=device)
+        state = model.state()
+        pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.01, soft_contact_matching=True)
+        contacts = pipeline.contacts()
+        passes = _SoftPasses(test, pipeline, state, 2)
+        passes.collide(contacts)
+        test.assertEqual(passes.collide(contacts), [True, True])
+        for world_mask in ((False, True), (True, False)):
+            pipeline.reset_contact_matching(wp.array(world_mask, dtype=wp.bool, device=device))
+            test.assertEqual(passes.collide(contacts), [False, False])
+
+
+def test_soft_contact_match_follows_buffer(test, device):
+    """Records match only the previous pass into the same buffer.
+
+    A pass into another buffer, a buffer last filled by another pipeline, and a pass of a pipeline without
+    soft contact matching each leave the records unmatched.
+    """
+    with wp.ScopedDevice(device):
+        model, state = _build_soft_particle_scene(device)
+        pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.01, soft_contact_matching=True)
+        contacts, other = pipeline.contacts(), pipeline.contacts()
+        passes = _SoftPasses(test, pipeline, state, 1)
+        passes.collide(contacts)
+        test.assertEqual(passes.collide(contacts), [True])
+        test.assertEqual(passes.collide(other), [False])
+        test.assertEqual(passes.collide(contacts), [False])
+
+        handed_over = newton.CollisionPipeline(model, soft_contact_gap=0.01, soft_contact_matching=True)
+        test.assertEqual(passes.collide(contacts, collide=handed_over.collide), [False])
+        test.assertEqual(passes.collide(contacts, collide=handed_over.collide), [True])
+
+        plain = newton.CollisionPipeline(model, soft_contact_gap=0.01)
+        test.assertEqual(passes.collide(contacts, collide=plain.collide), [False])
+        test.assertEqual(int(contacts.soft_contact_match_generation.numpy()[0]), -1)
+
+
+def test_soft_contact_match_saves_buffer_without_mesh_features(test, device):
+    """A full-surface pass matches records in a buffer last filled by a pipeline without mesh features.
+
+    The buffer carries particle records but no mesh feature array, which matching reads as invalid features.
+    """
+    with wp.ScopedDevice(device):
+        builder = newton.ModelBuilder()
+        builder.add_shape_mesh(body=-1, mesh=newton.Mesh.create_box(0.5))
+        builder.add_cloth_grid(
+            pos=wp.vec3(-0.4, -0.4, 0.45),
+            rot=wp.quat_identity(),
+            vel=wp.vec3(0.0),
+            dim_x=4,
+            dim_y=4,
+            cell_x=0.2,
+            cell_y=0.2,
+            mass=0.1,
+        )
+        model = builder.finalize(device=device)
+        state = model.state()
+        full_surface = newton.CollisionPipeline(
+            model, soft_contact_gap=0.1, soft_contact_matching=True, enable_rigid_soft_full_surface_contact=True
+        )
+        particles_only = newton.CollisionPipeline(
+            model, soft_contact_gap=0.1, soft_contact_matching=True, soft_contact_max=full_surface.soft_contact_max
+        )
+        contacts = particles_only.contacts()
+        particles_only.collide(state, contacts)
+        test.assertIsNone(contacts._soft_contact_mesh_features)
+        test.assertGreater(int(contacts.soft_contact_count.numpy()[0]), 0)
+
+        full_surface.collide(state, contacts)
+        full_surface.collide(state, contacts)
+        count = int(contacts.soft_contact_count.numpy()[0])
+        test.assertGreater(count, 0)
+        test.assertTrue(np.all(contacts.soft_contact_match_index.numpy()[:count] >= 0))
+
+
+def _matched_after_move(model, state, particle_q, body_q=None):
+    pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.01, soft_contact_matching=True)
+    contacts = pipeline.contacts()
+    pipeline.collide(state, contacts)
+    first_normal = contacts.soft_contact_normal.numpy()[0].copy()
+    state.particle_q.assign([particle_q])
+    if body_q is not None:
+        state.body_q.assign([body_q])
+    pipeline.collide(state, contacts)
+    return first_normal, contacts.soft_contact_normal.numpy()[0], int(contacts.soft_contact_match_index.numpy()[0])
+
+
+def test_soft_contact_match_drops_record_of_opposing_surface(test, device):
+    """A record that moves to the opposing wall of the same mesh, or the other face of a plate, starts over.
+
+    The record keeps its key, so matching must see that its body-frame normal now points the other way,
+    even when both faces of a plate lie within reach of the old contact point.
+    """
+    gap = 0.028
+    lower = newton.Mesh.create_box(0.5, 0.5, 0.05, compute_inertia=False)
+    vertices = np.asarray(lower.vertices)
+    indices = np.asarray(lower.indices)
+    walls = newton.Mesh(
+        np.vstack([vertices + np.array([0.0, 0.0, -0.05]), vertices + np.array([0.0, 0.0, gap + 0.05])]),
+        np.concatenate([indices, indices + len(vertices)]),
+        compute_inertia=False,
+    )
+    thickness = 0.0003
+    plate = newton.Mesh.create_box(0.5, 0.5, 0.5 * thickness, compute_inertia=False)
+    for mesh, offset, below in ((walls, 0.0, gap - 0.009), (plate, -0.5 * thickness, -thickness - 0.0097)):
+        builder = newton.ModelBuilder()
+        builder.add_shape_mesh(body=-1, xform=wp.transform(wp.vec3(0.0, 0.0, offset)), mesh=mesh)
+        builder.add_particle(pos=wp.vec3(0.0, 0.0, 0.009), vel=wp.vec3(0.0), mass=1.0, radius=0.01)
+        with wp.ScopedDevice(device):
+            model = builder.finalize(device=device)
+            first, second, match = _matched_after_move(model, model.state(), [0.0, 0.0, below])
+        np.testing.assert_allclose(first, [0.0, 0.0, 1.0], atol=1.0e-6)
+        np.testing.assert_allclose(second, [0.0, 0.0, -1.0], atol=1.0e-6)
+        test.assertEqual(match, -1)
+
+
+def test_soft_contact_match_keeps_record_on_tilting_body(test, device):
+    """A record keeps its match while the body turns under it, though its world normal turns along."""
+    builder = newton.ModelBuilder()
+    body = builder.add_body()
+    builder.add_shape_box(body=body, xform=wp.transform(wp.vec3(0.0, 0.0, -0.1)), hx=0.5, hy=0.5, hz=0.1)
+    builder.add_particle(pos=wp.vec3(0.0, 0.0, 0.009), vel=wp.vec3(0.0), mass=1.0, radius=0.01)
+    with wp.ScopedDevice(device):
+        model = builder.finalize(device=device)
+        for angle in (20.0, 180.0):
+            tilt = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), math.radians(angle))
+            particle = wp.quat_rotate(tilt, wp.vec3(0.0002, 0.0, 0.009))
+            _, _, match = _matched_after_move(model, model.state(), particle, wp.transform(wp.vec3(0.0), tilt))
+            test.assertEqual(match, 0)
+
+
+def test_soft_contact_matching_buffers(test, device):
+    """Only soft contact matching allocates match indices, and it neither needs nor implies rigid matching."""
+    with wp.ScopedDevice(device):
+        model, state = _build_soft_particle_scene(device)
+        for contact_matching in ("disabled", "latest", "sticky"):
+            pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.01, contact_matching=contact_matching)
+            test.assertIsNone(pipeline.contacts().soft_contact_match_index)
+
+        pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.01, soft_contact_matching=True)
+        test.assertIsNone(pipeline._contact_matcher)
+        test.assertFalse(pipeline.deterministic)
+        test.assertIsNotNone(pipeline.contacts().soft_contact_match_index)
+
+        plain = newton.CollisionPipeline(model, soft_contact_gap=0.01).contacts()
+        with test.assertRaisesRegex(ValueError, "soft_contact_matching"):
+            pipeline.collide(state, plain)
+        larger = newton.CollisionPipeline(
+            model, soft_contact_gap=0.01, soft_contact_matching=True, soft_contact_max=pipeline.soft_contact_max + 1
+        ).contacts()
+        with test.assertRaisesRegex(ValueError, "soft_contact_max"):
+            pipeline.collide(state, larger)
+        with test.assertRaises(ValueError):
+            newton.CollisionPipeline(model, soft_contact_matching=True, requires_grad=True)
+
 
 # ---------------------------------------------------------------------------
 # Register tests
@@ -1874,6 +2154,60 @@ add_function_test(
     "test_sticky_rotated_witness_cuda_graph",
     test_sticky_rotated_witness_cuda_graph,
     devices=cuda_devices,
+)
+add_function_test(
+    TestContactMatchingSticky,
+    "test_soft_contact_match_follows_records",
+    test_soft_contact_match_follows_records,
+    devices=devices,
+)
+add_function_test(
+    TestContactMatchingSticky,
+    "test_soft_contact_match_cuda_graph",
+    test_soft_contact_match_cuda_graph,
+    devices=cuda_devices,
+)
+add_function_test(
+    TestContactMatchingSticky,
+    "test_soft_contact_match_reset_selects_worlds",
+    test_soft_contact_match_reset_selects_worlds,
+    devices=devices,
+)
+add_function_test(
+    TestContactMatchingSticky,
+    "test_soft_contact_match_reset_reaches_both_worlds_of_a_record",
+    test_soft_contact_match_reset_reaches_both_worlds_of_a_record,
+    devices=devices,
+)
+add_function_test(
+    TestContactMatchingSticky,
+    "test_soft_contact_match_follows_buffer",
+    test_soft_contact_match_follows_buffer,
+    devices=devices,
+)
+add_function_test(
+    TestContactMatchingSticky,
+    "test_soft_contact_match_saves_buffer_without_mesh_features",
+    test_soft_contact_match_saves_buffer_without_mesh_features,
+    devices=devices,
+)
+add_function_test(
+    TestContactMatchingSticky,
+    "test_soft_contact_match_drops_record_of_opposing_surface",
+    test_soft_contact_match_drops_record_of_opposing_surface,
+    devices=devices,
+)
+add_function_test(
+    TestContactMatchingSticky,
+    "test_soft_contact_match_keeps_record_on_tilting_body",
+    test_soft_contact_match_keeps_record_on_tilting_body,
+    devices=devices,
+)
+add_function_test(
+    TestContactMatchingSticky,
+    "test_soft_contact_matching_buffers",
+    test_soft_contact_matching_buffers,
+    devices=devices,
 )
 
 add_function_test(
