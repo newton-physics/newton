@@ -64,6 +64,8 @@ logger = logging.getLogger(__name__)
 # of a cube measuring 0.1 mm on each side.
 _MIN_EXPLICIT_MASS_REFERENCE_MASS = 1.0e-12
 
+_ORIENTATION_ATTRS = frozenset({"quat", "euler", "axisangle", "xyaxes", "zaxis"})
+
 _ACTUATOR_SHORTCUT_DEFAULTS = {
     "position": {"mujoco:actuator_biastype": 1},  # affine
     "velocity": {"mujoco:actuator_biastype": 1},  # affine
@@ -1251,9 +1253,8 @@ def parse_mjcf(
                 shared = {key: value for key, value in attrib.items() if key in _SHARED_ACTUATOR_DEFAULTS}
                 shared |= shortcut_default_resets(child)
                 defaults["actuator"] = merge_attrib(defaults.get("actuator", {}), shared, tag="actuator")
-                defaults[child.tag] = {
-                    key: value for key, value in attrib.items() if key not in _SHARED_ACTUATOR_DEFAULTS
-                }
+                specific = {key: value for key, value in attrib.items() if key not in _SHARED_ACTUATOR_DEFAULTS}
+                defaults[child.tag] = merge_attrib(defaults.get(child.tag, {}), specific, tag=child.tag)
             else:
                 # A class can be declared in several <default> blocks, e.g. after <include>.
                 # Later values win; attributes they do not set are kept.
@@ -1265,6 +1266,10 @@ def parse_mjcf(
 
     def merge_attrib(default_attrib: dict, incoming_attrib: dict, *, tag: str | None = None) -> dict:
         attrib = default_attrib.copy()
+        # The orientation forms set one property, so a later form replaces an earlier one.
+        if not _ORIENTATION_ATTRS.isdisjoint(incoming_attrib):
+            for key in _ORIENTATION_ATTRS:
+                attrib.pop(key, None)
         for key, value in incoming_attrib.items():
             if key in attrib:
                 if isinstance(attrib[key], dict):

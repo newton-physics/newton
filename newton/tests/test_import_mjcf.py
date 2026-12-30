@@ -1205,7 +1205,7 @@ class TestImportMjcfBasic(unittest.TestCase):
         self.assertTrue(collision_flags & ShapeFlags.VISIBLE)
 
     def test_repeated_default_blocks_merge(self):
-        """A second <default> block adds to the first instead of replacing it, as in MuJoCo."""
+        """Add a second <default> block to the first instead of replacing it, as MuJoCo does."""
         builder = newton.ModelBuilder()
         builder.add_mjcf("""
 <mujoco>
@@ -1221,6 +1221,25 @@ class TestImportMjcfBasic(unittest.TestCase):
         self.assertAlmostEqual(builder.joint_friction[dof], 0.4)
         self.assertAlmostEqual(builder.shape_material_mu[0], 0.3)
         self.assertAlmostEqual(builder.body_mass[0], 50.0 * 4.0 / 3.0 * np.pi * 0.1**3, places=5)
+
+    def test_later_default_orientation_and_actuator_values_win(self):
+        """Merge repeated actuator defaults and let the later orientation form apply."""
+        builder = newton.ModelBuilder()
+        newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+        builder.add_mjcf("""
+<mujoco>
+    <default><geom size="1 2 3" euler="0 0 90"/><general dyntype="filter"/></default>
+    <default><geom quat="1 0 0 0"/><general dynprm="0.3"/></default>
+    <worldbody>
+        <body><joint name="j" axis="0 1 0"/><geom type="box"/></body>
+    </worldbody>
+    <actuator><general joint="j"/></actuator>
+</mujoco>
+""")
+        np.testing.assert_allclose(builder.shape_transform[0].q, [0.0, 0.0, 0.0, 1.0], atol=1e-6)
+        mujoco_attrs = builder.finalize().mujoco
+        self.assertEqual(mujoco_attrs.actuator_dyntype.numpy()[0], 2)
+        self.assertAlmostEqual(mujoco_attrs.actuator_dynprm.numpy()[0, 0], 0.3, places=6)
 
     def test_massless_fixed_root_default_preserves_topology(self):
         builder = newton.ModelBuilder()
