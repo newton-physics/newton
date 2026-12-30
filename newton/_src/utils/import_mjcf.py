@@ -768,6 +768,47 @@ def _common_hinge_anchor(positions: Sequence[Any], axes: Sequence[np.ndarray], t
     return wp.vec3(*anchor) if on_all_axis_lines(anchor) else None
 
 
+def _generate_builtin_mesh(name: str, builtin: str, params: str | None) -> dict[str, str] | None:
+    """Return inline ``vertex`` and ``face`` data for a MuJoCo built-in mesh asset.
+
+    MuJoCo generates these meshes itself, so its compiler is used to build them.
+
+    Args:
+        name: Name of the mesh asset, used in messages.
+        builtin: Value of the MJCF ``builtin`` attribute, such as ``"sphere"``.
+        params: Value of the MJCF ``params`` attribute, or ``None`` if unauthored.
+
+    Returns:
+        The ``vertex`` and ``face`` attribute strings, or ``None`` if MuJoCo is not installed.
+    """
+    try:
+        import mujoco
+    except ImportError:
+        warnings.warn(
+            f"MJCF mesh {name!r} uses builtin={builtin!r}, which needs the 'mujoco' package; skipping it.",
+            NewtonWarning,
+            stacklevel=2,
+        )
+        return None
+
+    root = ET.Element("mujoco")
+    mesh = ET.SubElement(ET.SubElement(root, "asset"), "mesh", name="builtin", builtin=builtin)
+    # Shell inertia also accepts open surfaces such as plates; it does not move the vertices.
+    mesh.set("inertia", "shell")
+    if params is not None:
+        mesh.set("params", params)
+    model = mujoco.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
+
+    # MuJoCo stores vertices in the mesh's inertial frame; map them back to the authored frame.
+    rotation = np.zeros(9)
+    mujoco.mju_quat2Mat(rotation, model.mesh_quat[0])
+    vertices = model.mesh_vert @ rotation.reshape(3, 3).T + model.mesh_pos[0]
+    return {
+        "vertex": " ".join(map(str, vertices.ravel().tolist())),
+        "face": " ".join(map(str, model.mesh_face.ravel().tolist())),
+    }
+
+
 def parse_mjcf(
     builder: ModelBuilder,
     source: str,
@@ -1330,6 +1371,16 @@ def parse_mjcf(
                     f"expected one of {sorted(_MESH_INERTIA_MODES)}."
                 )
             inertia_hullvert = max(int(mesh_attrib.get("maxhullvert", "-1")), 0)
+
+            builtin = mesh_attrib.get("builtin", "none")
+            if builtin != "none" and not mesh_file:
+                if not mesh_name:
+                    raise ValueError("Built-in MJCF mesh assets require a name.")
+                generated = _generate_builtin_mesh(mesh_name, builtin, mesh_attrib.get("params"))
+                if generated is None:
+                    continue
+                # The inline branch below applies scale, reference pose and inertia mode.
+                mesh_attrib = {**mesh_attrib, **generated}
 
             if mesh_file:
                 fname = os.path.join(mesh_dir, mesh_file)
