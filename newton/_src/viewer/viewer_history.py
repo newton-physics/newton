@@ -891,6 +891,9 @@ class FrameHistory:
         self._live = True
         self._live_recorded = False
         self._loaded.clear()
+        # Drop snapshots captured for an open frame so replay/recording cannot use them after the clear.
+        self._replay = None
+        self._pending = None
 
     def set_recording(self, enabled: bool) -> None:
         """Start a fresh bounded recording, or retain the current snapshots."""

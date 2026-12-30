@@ -515,6 +515,8 @@ class PropertyInspector:
                 "reset",
                 "Restore all Control inputs to the example's initial values."
                 if editable
+                else "Control inputs are read only."
+                if ws._at_live_frame()
                 else "Return to the live frame to change Control inputs.",
                 label="Reset Control",
                 size=22,
@@ -527,6 +529,8 @@ class PropertyInspector:
                 "clear",
                 "Zero all Control forces, velocities, activations and custom inputs; preserve initial position targets."
                 if editable
+                else "Control inputs are read only."
+                if ws._at_live_frame()
                 else "Return to the live frame to change Control inputs.",
                 label="Zero inputs",
                 size=22,
@@ -795,7 +799,11 @@ class PropertyInspector:
             and ws.can_edit_control()
         )
         reason = (
-            "Return to the live frame to edit Control inputs."
+            (
+                "Control inputs are read only."
+                if ws._at_live_frame()
+                else "Return to the live frame to edit Control inputs."
+            )
             if component == Assignment.CONTROL
             else "Read only: simulation state is owned by the solver."
             if component == Assignment.STATE
