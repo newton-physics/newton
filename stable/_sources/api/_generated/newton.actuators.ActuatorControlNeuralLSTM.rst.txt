@@ -1,0 +1,8 @@
+﻿newton.actuators.ActuatorControlNeuralLSTM
+==========================================
+
+.. autoclass:: newton.actuators.ActuatorControlNeuralLSTM
+   :members:
+   :undoc-members:
+   :show-inheritance:
+   :member-order: groupwise

@@ -1,0 +1,8 @@
+﻿newton.sensors.SensorTactile
+============================
+
+.. autoclass:: newton.sensors.SensorTactile
+   :members:
+   :undoc-members:
+   :show-inheritance:
+   :member-order: groupwise

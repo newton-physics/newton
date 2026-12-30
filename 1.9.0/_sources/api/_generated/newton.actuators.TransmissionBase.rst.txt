@@ -1,0 +1,8 @@
+﻿newton.actuators.TransmissionBase
+=================================
+
+.. autoclass:: newton.actuators.TransmissionBase
+   :members:
+   :undoc-members:
+   :show-inheritance:
+   :member-order: groupwise

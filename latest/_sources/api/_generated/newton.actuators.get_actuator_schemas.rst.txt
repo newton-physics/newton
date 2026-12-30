@@ -1,0 +1,6 @@
+﻿newton.actuators.get\_actuator\_schemas
+=======================================
+
+.. currentmodule:: newton.actuators
+
+.. autofunction:: get_actuator_schemas

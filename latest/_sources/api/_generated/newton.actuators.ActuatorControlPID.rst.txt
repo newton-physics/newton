@@ -1,0 +1,8 @@
+﻿newton.actuators.ActuatorControlPID
+===================================
+
+.. autoclass:: newton.actuators.ActuatorControlPID
+   :members:
+   :undoc-members:
+   :show-inheritance:
+   :member-order: groupwise

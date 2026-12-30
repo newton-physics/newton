@@ -1,0 +1,1755 @@
+<!DOCTYPE html>
+
+
+<html lang="en" data-content_root="../" >
+
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+    <title>Steel &#8212; Newton Physics</title>
+  
+  
+  
+  <script data-cfasync="false">
+    document.documentElement.dataset.mode = localStorage.getItem("mode") || "";
+    document.documentElement.dataset.theme = localStorage.getItem("theme") || "";
+  </script>
+  <!--
+    this give us a css class that will be invisible only if js is disabled
+  -->
+  <noscript>
+    <style>
+      .pst-js-only { display: none !important; }
+
+    </style>
+  </noscript>
+  
+  <!-- Loaded before other Sphinx assets -->
+  <link href="../_static/styles/theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
+<link href="../_static/styles/pydata-sphinx-theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
+
+    <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=8f2a1f02" />
+    <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
+    <link rel="stylesheet" type="text/css" href="../_static/sphinx-design.min.css?v=95c83b7e" />
+    <link rel="stylesheet" type="text/css" href="../_static/custom.css?v=57292b40" />
+  
+  <!-- So that users can add custom icons -->
+  <script defer src="../_static/scripts/fontawesome.js?digest=75c7c72ae941e8b558d8"></script>
+  <!-- Pre-loaded scripts that we'll load fully later -->
+  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8" />
+<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8" />
+
+    <script src="../_static/documentation_options.js?v=9b3985ad"></script>
+    <script src="../_static/doctools.js?v=9bcbadda"></script>
+    <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
+    <script src="../_static/clipboard.min.js?v=a7894cd8"></script>
+    <script src="../_static/copybutton.js?v=f281be69"></script>
+    <script src="../_static/design-tabs.js?v=f930bc37"></script>
+    <script crossorigin="anonymous" integrity="sha256-Ae2Vz/4ePdIu6ZyI/5ZGsYnb+m0JlOmKPjt6XZ9JJkA=" src="https://cdnjs.cloudflare.com/ajax/libs/require.js/2.3.4/require.min.js"></script>
+    <script>window.MathJax = {"tex": {"inlineMath": [["$", "$"], ["\\(", "\\)"]], "processEscapes": true, "packages": {"[+]": ["amsmath", "amssymb", "amsfonts"]}, "displayMath": [["$$", "$$"], ["\\[", "\\]"]], "processEnvironments": true, "tags": "ams", "macros": {"RR": "{\\mathbb{R}}", "bold": ["{\\mathbf{#1}}", 1], "vec": ["{\\mathbf{#1}}", 1]}}, "options": {"ignoreHtmlClass": "annotation", "processHtmlClass": "tex2jax_process|mathjax_process|math|output_area"}}</script>
+    <script defer="defer" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+    <script>DOCUMENTATION_OPTIONS.pagename = 'solvers/steel';</script>
+    <script>
+        DOCUMENTATION_OPTIONS.theme_version = '0.24.0';
+        DOCUMENTATION_OPTIONS.theme_switcher_json_url = 'https://newton-physics.github.io/newton/switcher.json';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = 'dev';
+        DOCUMENTATION_OPTIONS.show_version_warning_banner =
+            false;
+        </script>
+    <script>DOCUMENTATION_OPTIONS.search_as_you_type = false;</script>
+    <script src="../_static/mermaid-nbsphinx.js?v=613f558e"></script>
+    <link rel="index" title="Index" href="../genindex.html" />
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="Simulation Tuning" href="../concepts/simulation_tuning.html" />
+    <link rel="prev" title="VBD" href="vbd.html" />
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <meta name="color-scheme" content="light dark"/>
+  <meta name="docsearch:language" content="en"/>
+  <meta name="docsearch:version" content="" />
+  
+    
+    <script src="../_static/searchtools.js"></script>
+    <script src="../_static/language_data.js"></script>
+    <script src="../searchindex.js"></script>
+  
+  </head>
+  <body data-default-mode="">
+  
+  
+  <div id="pst-skip-link" class="skip-link d-print-none"><a href="#main-content">Skip to main content</a></div>
+
+  
+  <div id="pst-scroll-pixel-helper"></div>
+  
+  <button type="button" class="btn rounded-pill" id="pst-back-to-top">
+    <i class="fa-solid fa-arrow-up"></i>Back to top</button>
+  
+  
+  
+  
+  <dialog id="pst-search-dialog">
+    
+<form class="bd-search d-flex align-items-center"
+      action="../search.html"
+      method="get">
+  <i class="fa-solid fa-magnifying-glass"></i>
+  <input type="search"
+         class="form-control"
+         name="q"
+         placeholder="Search the docs ..."
+         aria-label="Search the docs ..."
+         autocomplete="off"
+         autocorrect="off"
+         autocapitalize="off"
+         spellcheck="false"/>
+  <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
+</form>
+  </dialog>
+
+  <div class="pst-async-banner-revealer d-none">
+  <aside id="bd-header-version-warning" class="d-none d-print-none" aria-label="Version warning"></aside>
+</div>
+
+  
+    <header id="pst-header" class="bd-header navbar navbar-expand-lg bd-navbar d-print-none">
+<div class="bd-header__inner bd-page-width">
+  <button type="button" class="pst-navbar-icon sidebar-toggle primary-toggle" aria-label="Site navigation" aria-expanded="false" aria-controls="pst-primary-sidebar-modal">
+    <span class="fa-solid fa-bars"></span>
+  </button>
+  
+  
+  <div class="col-lg-3 navbar-header-items__start">
+    
+      <div class="navbar-item">
+
+  
+    
+  
+
+<a class="navbar-brand logo" href="../index.html">
+  
+  
+  
+  
+  
+    
+    
+      
+    
+    
+    <img src="../_static/newton-logo-light.png" class="logo__image only-light" alt="Newton Physics Logo"/>
+    <img src="../_static/newton-logo-dark.png" class="logo__image only-dark pst-js-only" alt="Newton Physics Logo"/>
+  
+  
+    <p class="title logo__title">Newton Physics <span style='font-size: 0.8em; color: #888;'>(1.10.0.dev0)</span></p>
+  
+</a></div>
+    
+  </div>
+  
+  <div class="col-lg-9 navbar-header-items">
+    
+    <div class="me-auto navbar-header-items__center">
+      
+        <div class="navbar-item">
+<nav>
+  <ul class="bd-navbar-elements navbar-nav">
+    
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../guide/overview.html">
+    Overview
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../guide/installation.html">
+    Installation
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../guide/compatibility.html">
+    Compatibility and Support
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../guide/visualization.html">
+    Viewers and Debugging
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../guide/diagnostics.html">
+    Logging and Warnings
+  </a>
+</li>
+
+            <li class="nav-item dropdown">
+                <button class="btn dropdown-toggle nav-item" type="button"
+                data-bs-toggle="dropdown" aria-expanded="false"
+                aria-controls="pst-nav-more-links">
+                    More
+                </button>
+                <ul id="pst-nav-more-links" class="dropdown-menu">
+                    
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../guide/tutorials.html">
+    Tutorials
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../guide/performance.html">
+    Performance
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../guide/development.html">
+    Development
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../guide/source_code_guidelines.html">
+    Source Code Guidelines
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../guide/review_guidelines.html">
+    Review Guidelines
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../concepts/worlds.html">
+    Worlds
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../concepts/articulations.html">
+    Articulations
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../concepts/deformable_objects.html">
+    Deformable Objects
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../concepts/selection.html">
+    Selection API
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../concepts/deformable_selection.html">
+    Deformable Selection
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../concepts/mass_inertia.html">
+    Mass and Inertia
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../concepts/sites.html">
+    Sites
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../concepts/sensors.html">
+    Sensors
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../concepts/conventions.html">
+    Conventions
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../concepts/usd_parsing.html">
+    USD Parsing
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../concepts/custom_attributes.html">
+    Custom Attributes
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../concepts/solver_observables.html">
+    Solver Observables
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../concepts/collisions.html">
+    Collisions and Contacts
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../concepts/hydroelastic.html">
+    Hydroelastic Contacts
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../concepts/determinism.html">
+    Deterministic Simulation
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../concepts/coupling.html">
+    Coupled Solvers
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../concepts/actuators.html">
+    Actuators
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="index.html">
+    Overview
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="mujoco.html">
+    MuJoCo
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="kamino.html">
+    Kamino
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="style3d.html">
+    Style3D
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="vbd.html">
+    VBD
+  </a>
+</li>
+
+
+<li class=" current active">
+  <a class="nav-link dropdown-item nav-internal" href="#" aria-current="page">
+    Steel
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../concepts/simulation_tuning.html">
+    Overview
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../concepts/simulation_tuning_solvers.html">
+    Solver Reference
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../concepts/simulation_tuning_mujoco.html">
+    MuJoCo
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../concepts/simulation_tuning_vbd.html">
+    VBD
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../api/newton.html">
+    newton
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../api/newton_actuators.html">
+    newton.actuators
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../api/newton_config.html">
+    newton.config
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../api/newton_controllers.html">
+    newton.controllers
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../api/newton_geometry.html">
+    newton.geometry
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../api/newton_ik.html">
+    newton.ik
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../api/newton_math.html">
+    newton.math
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../api/newton_selection.html">
+    newton.selection
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../api/newton_sensors.html">
+    newton.sensors
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../api/newton_solvers.html">
+    newton.solvers
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../api/newton_usd.html">
+    newton.usd
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../api/newton_utils.html">
+    newton.utils
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../api/newton_viewer.html">
+    newton.viewer
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../faq.html">
+    FAQ
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../tendons.html">
+    Massless Routed Tendons
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../lab/isaac-lab.html">
+    Isaac Lab
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../migration.html">
+    Migrating from warp.sim
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-external" href="https://github.com/newton-physics/newton">
+     GitHub
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-external" href="https://github.com/newton-physics/newton/blob/main/PUBLICATIONS.md">
+     Publications
+  </a>
+</li>
+
+                </ul>
+            </li>
+            
+  </ul>
+</nav></div>
+      
+    </div>
+    
+    
+    <div class="navbar-header-items__end">
+      
+        <div class="navbar-item navbar-persistent--container">
+          
+
+<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+ <i class="fa-solid fa-magnifying-glass"></i>
+ <span class="search-button__default-text">Search</span>
+ <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+</button>
+        </div>
+      
+      
+        <div class="navbar-item">
+
+<div class="theme-switch-container dropdown pst-js-only" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Color mode">
+  <button type="button" class="btn btn-sm nav-link pst-navbar-icon theme-switch-button dropdown-toggle" aria-label="Color mode" data-bs-toggle="dropdown">
+    <i class="theme-switch fa-solid fa-sun fa-lg" data-mode="light" title="Light"></i>
+    <i class="theme-switch fa-solid fa-moon fa-lg" data-mode="dark" title="Dark"></i>
+    <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg" data-mode="auto" title="System Settings"></i>
+  </button>
+  <ul class="dropdown-menu dropdown-menu-end">
+    <li><button type="button" class="dropdown-item d-flex align-items-center theme-change-button" data-mode="auto"><i class="fa-solid fa-circle-half-stroke fa-lg me-1"></i>System Settings</button></li>
+    <li><button type="button" class="dropdown-item d-flex align-items-center theme-change-button" data-mode="light"><i class="fa-solid fa-sun fa-lg me-1"></i>Light</button></li>
+    <li><button type="button" class="dropdown-item d-flex align-items-center theme-change-button" data-mode="dark"><i class="fa-solid fa-moon fa-lg me-1"></i>Dark</button></li>
+  </ul>
+</div></div>
+      
+        <div class="navbar-item">
+<div class="version-switcher__container dropdown pst-js-only">
+  <button id="pst-version-switcher-button-2"
+    type="button"
+    class="version-switcher__button btn btn-sm dropdown-toggle"
+    data-bs-toggle="dropdown"
+    aria-haspopup="listbox"
+    aria-controls="pst-version-switcher-list-2"
+    aria-label="Version switcher list"
+  >
+    Choose version  <!-- this text may get changed later by javascript -->
+    <span class="caret"></span>
+  </button>
+  <div id="pst-version-switcher-list-2"
+    class="version-switcher__menu dropdown-menu list-group-flush py-0"
+    role="listbox" aria-labelledby="pst-version-switcher-button-2">
+    <!-- dropdown will be populated by javascript on page load -->
+  </div>
+</div></div>
+      
+    </div>
+    
+  </div>
+  
+  
+    <div class="navbar-persistent--mobile">
+
+<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+ <i class="fa-solid fa-magnifying-glass"></i>
+ <span class="search-button__default-text">Search</span>
+ <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+</button>
+    </div>
+  
+
+  
+    <button type="button" class="pst-navbar-icon sidebar-toggle secondary-toggle" aria-label="On this page" aria-expanded="false" aria-controls="pst-secondary-sidebar-modal">
+      <span class="fa-solid fa-outdent"></span>
+    </button>
+  
+</div>
+
+    </header>
+  
+
+  <div class="bd-container">
+    <div class="bd-container__inner bd-page-width">
+      
+      
+      
+      <dialog id="pst-primary-sidebar-modal" tabindex="-1"></dialog>
+      <div id="pst-primary-sidebar" class="bd-sidebar-primary bd-sidebar">
+        
+
+  
+  <div class="sidebar-header-items sidebar-primary__section">
+    
+    
+      <div class="sidebar-header-items__center">
+        
+          
+          
+            <div class="navbar-item">
+<nav>
+  <ul class="bd-navbar-elements navbar-nav">
+    
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../guide/overview.html">
+    Overview
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../guide/installation.html">
+    Installation
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../guide/compatibility.html">
+    Compatibility and Support
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../guide/visualization.html">
+    Viewers and Debugging
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../guide/diagnostics.html">
+    Logging and Warnings
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../guide/tutorials.html">
+    Tutorials
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../guide/performance.html">
+    Performance
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../guide/development.html">
+    Development
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../guide/source_code_guidelines.html">
+    Source Code Guidelines
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../guide/review_guidelines.html">
+    Review Guidelines
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../concepts/worlds.html">
+    Worlds
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../concepts/articulations.html">
+    Articulations
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../concepts/deformable_objects.html">
+    Deformable Objects
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../concepts/selection.html">
+    Selection API
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../concepts/deformable_selection.html">
+    Deformable Selection
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../concepts/mass_inertia.html">
+    Mass and Inertia
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../concepts/sites.html">
+    Sites
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../concepts/sensors.html">
+    Sensors
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../concepts/conventions.html">
+    Conventions
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../concepts/usd_parsing.html">
+    USD Parsing
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../concepts/custom_attributes.html">
+    Custom Attributes
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../concepts/solver_observables.html">
+    Solver Observables
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../concepts/collisions.html">
+    Collisions and Contacts
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../concepts/hydroelastic.html">
+    Hydroelastic Contacts
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../concepts/determinism.html">
+    Deterministic Simulation
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../concepts/coupling.html">
+    Coupled Solvers
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../concepts/actuators.html">
+    Actuators
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="index.html">
+    Overview
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="mujoco.html">
+    MuJoCo
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="kamino.html">
+    Kamino
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="style3d.html">
+    Style3D
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="vbd.html">
+    VBD
+  </a>
+</li>
+
+
+<li class="nav-item current active">
+  <a class="nav-link nav-internal" href="#" aria-current="page">
+    Steel
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../concepts/simulation_tuning.html">
+    Overview
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../concepts/simulation_tuning_solvers.html">
+    Solver Reference
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../concepts/simulation_tuning_mujoco.html">
+    MuJoCo
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../concepts/simulation_tuning_vbd.html">
+    VBD
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../api/newton.html">
+    newton
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../api/newton_actuators.html">
+    newton.actuators
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../api/newton_config.html">
+    newton.config
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../api/newton_controllers.html">
+    newton.controllers
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../api/newton_geometry.html">
+    newton.geometry
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../api/newton_ik.html">
+    newton.ik
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../api/newton_math.html">
+    newton.math
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../api/newton_selection.html">
+    newton.selection
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../api/newton_sensors.html">
+    newton.sensors
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../api/newton_solvers.html">
+    newton.solvers
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../api/newton_usd.html">
+    newton.usd
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../api/newton_utils.html">
+    newton.utils
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../api/newton_viewer.html">
+    newton.viewer
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../faq.html">
+    FAQ
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../tendons.html">
+    Massless Routed Tendons
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../lab/isaac-lab.html">
+    Isaac Lab
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../migration.html">
+    Migrating from warp.sim
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-external" href="https://github.com/newton-physics/newton">
+     GitHub
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-external" href="https://github.com/newton-physics/newton/blob/main/PUBLICATIONS.md">
+     Publications
+  </a>
+</li>
+
+  </ul>
+</nav></div>
+          
+        
+      </div>
+    
+    
+    
+      <div class="sidebar-header-items__end">
+        
+          <div class="navbar-item">
+
+<div class="theme-switch-container dropdown pst-js-only" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Color mode">
+  <button type="button" class="btn btn-sm nav-link pst-navbar-icon theme-switch-button dropdown-toggle" aria-label="Color mode" data-bs-toggle="dropdown">
+    <i class="theme-switch fa-solid fa-sun fa-lg" data-mode="light" title="Light"></i>
+    <i class="theme-switch fa-solid fa-moon fa-lg" data-mode="dark" title="Dark"></i>
+    <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg" data-mode="auto" title="System Settings"></i>
+  </button>
+  <ul class="dropdown-menu dropdown-menu-end">
+    <li><button type="button" class="dropdown-item d-flex align-items-center theme-change-button" data-mode="auto"><i class="fa-solid fa-circle-half-stroke fa-lg me-1"></i>System Settings</button></li>
+    <li><button type="button" class="dropdown-item d-flex align-items-center theme-change-button" data-mode="light"><i class="fa-solid fa-sun fa-lg me-1"></i>Light</button></li>
+    <li><button type="button" class="dropdown-item d-flex align-items-center theme-change-button" data-mode="dark"><i class="fa-solid fa-moon fa-lg me-1"></i>Dark</button></li>
+  </ul>
+</div></div>
+        
+          <div class="navbar-item">
+<div class="version-switcher__container dropdown pst-js-only">
+  <button id="pst-version-switcher-button-3"
+    type="button"
+    class="version-switcher__button btn btn-sm dropdown-toggle"
+    data-bs-toggle="dropdown"
+    aria-haspopup="listbox"
+    aria-controls="pst-version-switcher-list-3"
+    aria-label="Version switcher list"
+  >
+    Choose version  <!-- this text may get changed later by javascript -->
+    <span class="caret"></span>
+  </button>
+  <div id="pst-version-switcher-list-3"
+    class="version-switcher__menu dropdown-menu list-group-flush py-0"
+    role="listbox" aria-labelledby="pst-version-switcher-button-3">
+    <!-- dropdown will be populated by javascript on page load -->
+  </div>
+</div></div>
+        
+      </div>
+    
+  </div>
+  
+    <div class="sidebar-primary-items__start sidebar-primary__section">
+        <div class="sidebar-primary-item">
+<nav class="bd-docs-nav bd-links"
+     aria-label="Table of Contents">
+  <p class="bd-links__title" role="heading" aria-level="1">Table of Contents</p>
+  <div class="bd-toc-item navbar-nav"><p aria-level="2" class="caption" role="heading"><span class="caption-text">User Guide</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../guide/overview.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../guide/installation.html">Installation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../guide/compatibility.html">Compatibility and Support</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../guide/visualization.html">Viewers and Debugging</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../guide/diagnostics.html">Logging and Warnings</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../guide/tutorials.html">Tutorials</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../guide/performance.html">Performance</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../guide/development.html">Development</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../guide/source_code_guidelines.html">Source Code Guidelines</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../guide/review_guidelines.html">Review Guidelines</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Concepts</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../concepts/worlds.html">Worlds</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../concepts/articulations.html">Articulations</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../concepts/deformable_objects.html">Deformable Objects</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../concepts/selection.html">Selection API</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../concepts/deformable_selection.html">Deformable Selection</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../concepts/mass_inertia.html">Mass and Inertia</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../concepts/sites.html">Sites</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../concepts/sensors.html">Sensors</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../concepts/conventions.html">Conventions</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../concepts/usd_parsing.html">USD Parsing</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../concepts/custom_attributes.html">Custom Attributes</a></li>
+
+<li class="toctree-l1"><a class="reference internal" href="../concepts/solver_observables.html">Solver Observables</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../concepts/collisions.html">Collisions and Contacts</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../concepts/hydroelastic.html">Hydroelastic Contacts</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../concepts/determinism.html">Deterministic Simulation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../concepts/coupling.html">Coupled Solvers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../concepts/actuators.html">Actuators</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Solvers</span></p>
+<ul class="current nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="index.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="mujoco.html">MuJoCo</a></li>
+<li class="toctree-l1"><a class="reference internal" href="kamino.html">Kamino</a></li>
+<li class="toctree-l1"><a class="reference internal" href="style3d.html">Style3D</a></li>
+<li class="toctree-l1"><a class="reference internal" href="vbd.html">VBD</a></li>
+<li class="toctree-l1 current active"><a aria-current="page" class="current reference internal" href="#">Steel</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Simulation Tuning</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../concepts/simulation_tuning.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../concepts/simulation_tuning_solvers.html">Solver Reference</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../concepts/simulation_tuning_mujoco.html">MuJoCo</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../concepts/simulation_tuning_vbd.html">VBD</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">API Reference</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../api/newton.html">newton</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../api/newton_actuators.html">newton.actuators</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../api/newton_config.html">newton.config</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../api/newton_controllers.html">newton.controllers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../api/newton_geometry.html">newton.geometry</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../api/newton_ik.html">newton.ik</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../api/newton_math.html">newton.math</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../api/newton_selection.html">newton.selection</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../api/newton_sensors.html">newton.sensors</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../api/newton_solvers.html">newton.solvers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../api/newton_usd.html">newton.usd</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../api/newton_utils.html">newton.utils</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../api/newton_viewer.html">newton.viewer</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Further Reading</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../faq.html">FAQ</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../tendons.html">Massless Routed Tendons</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../lab/isaac-lab.html">Isaac Lab</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../migration.html">Migrating from warp.sim</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Project Links</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference external" href="https://github.com/newton-physics/newton"> GitHub</a></li>
+<li class="toctree-l1"><a class="reference external" href="https://github.com/newton-physics/newton/blob/main/PUBLICATIONS.md"> Publications</a></li>
+</ul>
+</div>
+</nav></div>
+    </div>
+  
+  
+  <div class="sidebar-primary-items__end sidebar-primary__section">
+      <div class="sidebar-primary-item">
+<div id="ethical-ad-placement"
+      class="flat"
+      data-ea-publisher="readthedocs"
+      data-ea-type="readthedocs-sidebar"
+      data-ea-manual="true">
+</div></div>
+  </div>
+
+
+      </div>
+      
+      <main id="main-content" class="bd-main" role="main">
+        
+        
+          <div class="bd-content">
+            <div class="bd-article-container">
+              
+              <div class="bd-header-article d-print-none">
+<div class="header-article-items header-article__inner">
+  
+    <div class="header-article-items__start">
+      
+        <div class="header-article-item">
+
+<nav aria-label="Breadcrumb" class="d-print-none">
+  <ul class="bd-breadcrumbs">
+    
+    <li class="breadcrumb-item breadcrumb-home">
+      <a href="../index.html" class="nav-link" aria-label="Home">
+        <i class="fa-solid fa-house"></i>
+      </a>
+    </li>
+    <li class="breadcrumb-item active" aria-current="page"><span class="ellipsis">Steel</span></li>
+  </ul>
+</nav>
+</div>
+      
+    </div>
+  
+  
+</div>
+</div>
+              
+              
+              
+                
+<div id="searchbox"></div>
+                <article class="bd-article">
+                  
+  <section id="steel">
+<h1>Steel<a class="headerlink" href="#steel" title="Link to this heading">#</a></h1>
+<p>Steel is Skild AI’s rigid-body solver for articulated robots and rigid bodies.
+It is integrated into Newton as <a class="reference internal" href="../api/_generated/newton.solvers.SolverSteel.html#newton.solvers.SolverSteel" title="newton.solvers.SolverSteel"><code class="xref py py-class docutils literal notranslate"><span class="pre">SolverSteel</span></code></a>. The
+solver works in generalized coordinates, uses semi-implicit integration with
+implicit joint drives, and solves contacts, joint limits and the other
+constraint rows with a matrix-free projected Gauss-Seidel sweep that runs on
+CPU and CUDA.</p>
+<div class="experimental admonition">
+<p class="admonition-title">Experimental</p>
+<p><a class="reference internal" href="../api/_generated/newton.solvers.SolverSteel.html#newton.solvers.SolverSteel" title="newton.solvers.SolverSteel"><code class="xref py py-class docutils literal notranslate"><span class="pre">SolverSteel</span></code></a>’s public API and behavior may change
+without prior notice. Its matrix-free solve runs on CPU and CUDA; contact
+torsion, contact compliance, joint friction, the non-default
+<code class="docutils literal notranslate"><span class="pre">friction_mode</span></code> values and sleeping with <code class="docutils literal notranslate"><span class="pre">solve_mode=&quot;colored&quot;</span></code> require
+CUDA, and <code class="docutils literal notranslate"><span class="pre">solve_mode=&quot;colored&quot;</span></code> runs the serial propagation sweep on CPU.</p>
+</div>
+<p>Within the Newton documentation, the <a class="reference internal" href="../api/_generated/newton.solvers.SolverSteel.html#newton.solvers.SolverSteel" title="newton.solvers.SolverSteel"><code class="xref py py-class docutils literal notranslate"><span class="pre">SolverSteel</span></code></a> API
+reference describes construction, supported features and the constructor
+options, the Steel rows of the <a class="reference internal" href="../concepts/simulation_tuning_solvers.html#tuning-solver-reference"><span class="std std-ref">Solver Tuning Reference</span></a> cover its tuning
+knobs, and <a class="reference internal" href="../concepts/determinism.html"><span class="doc">Deterministic Simulation</span></a> covers its run-to-run determinism.</p>
+<section id="large-single-worlds">
+<h2>Large single worlds<a class="headerlink" href="#large-single-worlds" title="Link to this heading">#</a></h2>
+<p>For a CUDA scene with many free objects and some robots, start with
+<code class="docutils literal notranslate"><span class="pre">solve_mode=&quot;colored&quot;</span></code> and <code class="docutils literal notranslate"><span class="pre">articulated_contact_response=&quot;propagation&quot;</span></code>.
+Budget contacts separately from joint rows. Call
+<a class="reference internal" href="../api/_generated/newton.solvers.SolverSteel.html#newton.solvers.SolverSteel.check_constraint_capacity" title="newton.solvers.SolverSteel.check_constraint_capacity"><code class="xref py py-meth docutils literal notranslate"><span class="pre">check_constraint_capacity()</span></code></a> after a trial
+run. A full contact buffer can also indicate truncation in collision detection.</p>
+<p>Enable <code class="docutils literal notranslate"><span class="pre">enable_joint_limits=True</span></code> for mechanical stops. A finite
+<code class="docutils literal notranslate"><span class="pre">joint_limit_activation_gap</span></code> avoids reserving rows for distant stops.
+Choose a gap that covers the fastest joint travel in one step, in radians
+or metres as appropriate. Joint velocity limits are a separate option
+(<code class="docutils literal notranslate"><span class="pre">enable_joint_velocity_limits</span></code>).</p>
+<p>For a large single world with objects travelling across the scene, try
+<code class="docutils literal notranslate"><span class="pre">CollisionPipeline(model,</span> <span class="pre">broad_phase=&quot;tree&quot;)</span></code>. It rebuilds the spatial
+hierarchy on each collision pass and respects collision group changes when
+reusing body slots. Measure collision and solver time together at
+representative loads.</p>
+<p>A world with at least 64 free bodies can keep their velocities outside the
+dense response. The propagation solver projects rigid-body speed limits
+per body in world axes, including for rotated free roots. These limits
+use no slots in <code class="docutils literal notranslate"><span class="pre">free_body_constraint_max</span></code> on this path. Wide colors
+use multiple CUDA blocks in large worlds. By default a single block
+processes the remaining colors in sequence.
+For very large single worlds, deterministic parallel matching distributes
+coloring across the GPU. With the experimental
+<code class="docutils literal notranslate"><span class="pre">propagation_grouped_pairs=True</span></code>, in dense scenes with fixed-normal
+friction and no torsion, a thread can solve all contacts of an ordered
+body pair in contact index order. The scheduler prioritizes longer
+groups. All rows are retained. Changing the order of updates can change
+the trajectory: dense piles sweep faster, but tall stacks can need more
+iterations to stay upright.
+When grouped pairs use friction anchors and standalone joints, the first
+two colors run across the grid. The remaining pairs form independent
+contact islands. Each island visits its colors in order within one block.
+If an island holds more than 1,024 grouped pairs, every island uses the
+global colors for that step instead. The islands apply only during a contact sweep. Tree propagation and joint
+updates can couple them again before the next sweep.</p>
+<p>For dense stacks, try the experimental <code class="docutils literal notranslate"><span class="pre">propagation_color_order=&quot;compact&quot;</span></code>
+to move independent pairs into earlier colors. On a single CUDA world
+with grouped free-body contacts, <code class="docutils literal notranslate"><span class="pre">propagation_color_order=&quot;split&quot;</span></code>
+processes nine compact colors in sequence and the remaining pairs in
+parallel. After nine rounds, matching varies the priority of equal-width pairs.
+Matching stops after 32 rounds. Pairs still waiting at that
+point join the parallel solve, even if a later round could have placed
+them in an earlier color. Each body divides its mass among the parallel
+pairs touching it. Atomic velocity updates can change results between
+runs. Check stack drift and settling at your target iteration count.
+Deterministic solves, articulated response, standalone joints, island
+scheduling, compliance and temporal iterations retain compact ordering.
+Steel warns at construction if a requested split, compact or parallel-row
+schedule is unavailable. Pair grouping requires
+<code class="docutils literal notranslate"><span class="pre">propagation_grouped_pairs=True</span></code> and colored CUDA propagation in one world with at least 1,024 bodies, 131,072 propagation rows, and
+at least 32,768 contact slots and four slots per body. Contact capacity
+cannot exceed the row budget. Use fixed-normal friction without torsion.
+Outside this path, compact and split use the ordinary contact order.
+Call <code class="docutils literal notranslate"><span class="pre">solver.check_constraint_capacity()</span></code> after a representative step
+outside graph capture to check for dropped rows.</p>
+<p>For large free-body worlds using <code class="docutils literal notranslate"><span class="pre">split</span></code> ordering without sleeping and
+with <code class="docutils literal notranslate"><span class="pre">update_mass_matrix_interval=1</span></code>, Steel can use each body’s inverse
+inertia for both unconstrained acceleration and contact response. It
+retains the angular Schur complement for the gyroscopic correction.
+This avoids a separate Cholesky factorization and can change roundoff.</p>
+<p>With <code class="docutils literal notranslate"><span class="pre">split</span></code> ordering, multiple substeps, <code class="docutils literal notranslate"><span class="pre">contact_hertz</span></code>, friction
+anchors and warm starts, a conditional CUDA graph can reuse the first
+substep’s contact Jacobians and mass response. Each substep measures
+the gap at the current contact points. If any contacting body rotates
+by more than about 0.01 radians, follows prescribed motion or has a
+contact with positive restitution, Steel rebuilds the response for the
+rest of the step. Sleeping, shared normal anchors and surface velocity
+buffers disable reuse. Eager execution always rebuilds the response,
+so results can differ slightly from graph replay.</p>
+<p>For a large stack of compound bodies, try the experimental
+<code class="docutils literal notranslate"><span class="pre">parallel_contact_rows=True</span></code> with <code class="docutils literal notranslate"><span class="pre">solve_mode=&quot;colored&quot;</span></code>,
+<code class="docutils literal notranslate"><span class="pre">articulated_contact_response=&quot;propagation&quot;</span></code> and <code class="docutils literal notranslate"><span class="pre">contact_hertz</span></code>.
+Keep patch friction enabled in every sweep and disable contact torsion.
+This selects the island schedule for grouped pairs even without standalone
+joints. Contacts between two responsive bodies share one group even if
+the collision pipeline reports the bodies in both orders. The original
+contact normal and tangent directions still define the reported impulses.</p>
+<p>In the first two colors, eight CUDA lanes share a body pair if it has at
+least 64 constraint rows. In later colors they share pairs in islands
+with at least 16 remaining pairs. Islands with 8 to 15 pairs also use
+parallel rows when the first pair has at least 16 rows. For example, when 18 objects
+rest on the same dynamic support with no other contacts, the first two
+colors each handle one pair. The remaining 16 pairs still run in order
+because they all update the support. Parallelism comes from sharing the
+rows of each pair. Below the cutoff, each pair uses sequential updates.</p>
+<p>The eight lanes compute updates from a common velocity and combine them
+before the next batch.
+The number of active normals sets the normal update weight. Each tangent
+pair uses the updated normal load of its patch.</p>
+<p>This changes convergence at a fixed iteration count. Check object drift
+under load and sliding speeds on moving surfaces before enabling it in
+production. Smaller scenes and schedules without grouped pairs retain
+their ordinary sweep.</p>
+<p>The schedule can be reused when the same contact IDs, endpoints and uniform
+row widths recur. Contact geometry and response are rebuilt every step.</p>
+<p>The island schedule exists only in captured CUDA graphs with conditional
+nodes: a captured step chooses on the device between the island tail and
+the global colors, the latter when one island is too large for a block.
+An uncaptured step always solves the remaining pairs with the global
+colors, so its results can differ from graph replay.</p>
+<section id="internal-substeps">
+<h3>Internal substeps<a class="headerlink" href="#internal-substeps" title="Link to this heading">#</a></h3>
+<p>With <code class="docutils literal notranslate"><span class="pre">substeps=4</span></code>, one call to <code class="docutils literal notranslate"><span class="pre">step(...,</span> <span class="pre">dt)</span></code> advances four times by
+<code class="docutils literal notranslate"><span class="pre">dt</span> <span class="pre">/</span> <span class="pre">4</span></code>. Each substep runs the requested number of iterations. Use
+distinct input and output states. External forces and controls remain
+constant. The <code class="docutils literal notranslate"><span class="pre">CONTACT_F</span></code> and <code class="docutils literal notranslate"><span class="pre">BODY_PARENT_F</span></code> observables report the
+final substep. The default is one substep.</p>
+<p>With an external collision pipeline, call <code class="docutils literal notranslate"><span class="pre">collide(...,</span> <span class="pre">dt=dt)</span></code> once
+before each step. When resetting a scene, call
+<a class="reference internal" href="../api/_generated/newton.CollisionPipeline.html#newton.CollisionPipeline.reset_contact_matching" title="newton.CollisionPipeline.reset_contact_matching"><code class="xref py py-meth docutils literal notranslate"><span class="pre">CollisionPipeline.reset_contact_matching()</span></code></a> with the same world mask
+as <a class="reference internal" href="../api/_generated/newton.solvers.SolverSteel.html#newton.solvers.SolverSteel.reset" title="newton.solvers.SolverSteel.reset"><code class="xref py py-meth docutils literal notranslate"><span class="pre">reset()</span></code></a>.</p>
+<p>To let Steel manage collision detection, construct it with
+<code class="docutils literal notranslate"><span class="pre">collision_pipeline=pipeline</span></code> and pass <code class="docutils literal notranslate"><span class="pre">contacts=None</span></code> to <code class="docutils literal notranslate"><span class="pre">step</span></code>.
+By default, Steel detects contacts once before the first substep and
+resets matching when you reset the solver. Read the resulting contacts
+from <code class="docutils literal notranslate"><span class="pre">solver.contacts</span></code>. Setting the rigid collision frequency to <code class="docutils literal notranslate"><span class="pre">NONE</span></code>
+leaves that buffer under your control. Fill or clear it before stepping.</p>
+<p>When all contacts use propagation, Steel can keep the row slots, graph
+colors, body maps and joint sharing counts for the duration of the
+step. It updates geometry, articulation responses, drives and limits at
+each substep. When substeps share rows, friction anchors track motion
+over the whole collision interval. Each substep starts with the preceding
+substep’s solved impulses when warm starting is enabled.
+For articulated self-contact use <code class="docutils literal notranslate"><span class="pre">propagation_same_articulation_rows=True</span></code>.
+Mixed dense contacts, compliance, torsion, cached tree responses, double
+buffering and active mesh recovery require preparation on every substep.
+With mesh recovery enabled, eligible compact CUDA graphs check for active
+recovery contacts on the device. When there are none, they reuse the
+schedule. Other execution modes rebuild it on every substep.
+An active <code class="docutils literal notranslate"><span class="pre">contact_gap_gate</span></code> or finite <code class="docutils literal notranslate"><span class="pre">contact_friction_gap_max</span></code> also
+requires rebuilding the rows because a contact can cross the gate between substeps.</p>
+<p>The mass update interval counts integration substeps. For example,
+<code class="docutils literal notranslate"><span class="pre">substeps=4,</span> <span class="pre">update_mass_matrix_interval=4</span></code> factors the mass matrix
+once per call. In a single world with a shared contact schedule, Steel skips
+launching the intervening mass assembly and factorization kernels.
+The tree response and joint limits still update every substep. Compare
+against the default interval of one for rapidly changing poses.</p>
+<p>The contact set and friction anchors are fixed between collision calls.
+New pairs cannot enter during the step. Shorten the collision interval for
+rapidly rotating mechanisms and high-speed impacts.</p>
+</section>
+<section id="contact-frequency">
+<h3>Contact frequency<a class="headerlink" href="#contact-frequency" title="Link to this heading">#</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">contact_hertz</span></code> sets the target frequency for closed contact normals.
+The default <code class="docutils literal notranslate"><span class="pre">contact_damping_ratio=1.0</span></code> gives critical damping. Lower
+values allow oscillation. Higher values slow the return to equilibrium.
+Use the default fixed-normal friction and leave explicit regularization and
+compliance off. The solver limits the requested frequency for the timestep
+and sweep count. Internal substeps share one contact sample, so the
+frequency is also limited to twice the outer step rate. This additional
+limit can only matter above four substeps. For a single supported body
+well below the frequency cap,
+the expected compression under gravity is approximately
+<span class="math notranslate nohighlight">\(g / (2 \pi f)^2\)</span>. Smaller timesteps can improve convergence while
+keeping the requested frequency fixed. The default <code class="docutils literal notranslate"><span class="pre">None</span></code> preserves Steel’s
+existing contact law.</p>
+</section>
+<section id="temporal-contact-iterations">
+<h3>Temporal contact iterations<a class="headerlink" href="#temporal-contact-iterations" title="Link to this heading">#</a></h3>
+<p>For a tall stack, try <code class="docutils literal notranslate"><span class="pre">temporal_iterations=True</span></code> with <code class="docutils literal notranslate"><span class="pre">contact_hertz</span></code>
+and <code class="docutils literal notranslate"><span class="pre">articulated_contact_response=&quot;propagation&quot;</span></code>. With four iterations
+each biased sweep advances contact separation by a quarter of the
+substep. Steel divides the free-body load across the sweeps, including
+for a free root whose descendants all have fixed joints. It applies
+the preceding contact impulses as a warm start, and integrates the mean
+velocity. The final velocity includes any velocity-only relaxation.
+Contact forces account for all sweeps of the last substep.</p>
+<p>With multiple temporal sweeps, links sharing a joint split its contact
+response in proportion to their constraint row counts. This lets a
+heavily loaded base respond more quickly when a lightly loaded attachment
+also touches another body. The physical joint response stays unchanged.</p>
+<p>With sleeping enabled, set <code class="docutils literal notranslate"><span class="pre">temporal_iterations=True</span></code> and use at least
+two biased iterations to enable a velocity-only pass. For example,
+<code class="docutils literal notranslate"><span class="pre">iterations=3</span></code> and <code class="docutils literal notranslate"><span class="pre">velocity_iterations=1</span></code> advance contact gaps three
+times and then refine velocity without the penetration bias.</p>
+<p>The sweeps share collision geometry, joint factorization and Jacobians.
+Loads on trees with moving links and joint targets keep their substep timing. Keep enough
+substeps for moving mechanisms and check joint errors before reducing
+the count. Use <code class="docutils literal notranslate"><span class="pre">contact_matching=&quot;sticky&quot;</span></code> on the collision pipeline
+and <code class="docutils literal notranslate"><span class="pre">contact_warmstart=True</span></code> on the solver to carry contact history
+across collision samples. Neither setting is required within a substep.</p>
+<p>This experimental mode requires propagation for all contacts, interleaved
+rows, friction in every sweep and no contact torsion. Set
+<code class="docutils literal notranslate"><span class="pre">propagation_same_articulation_rows=True</span></code> for multi-link trees.
+One iteration keeps the ordinary solve. The default is off.</p>
+</section>
+<section id="moving-surfaces">
+<h3>Moving surfaces<a class="headerlink" href="#moving-surfaces" title="Link to this heading">#</a></h3>
+<p>By default, mesh surface velocities drive friction only. On a conveyor, a
+contact at a triangle edge can have a tilted normal even when the belt is
+flat. Set <code class="docutils literal notranslate"><span class="pre">contact_surface_normal_velocity=True</span></code> to measure approach and
+rebound relative to the moving surface along that normal too, on every
+articulated contact route. The option also applies to a caller-filled
+<code class="docutils literal notranslate"><span class="pre">contacts.rigid_contact_surface_velocity</span></code>. This changes the velocity targets
+without moving the collision geometry.</p>
+</section>
+<section id="speculative-contacts">
+<h3>Speculative contacts<a class="headerlink" href="#speculative-contacts" title="Link to this heading">#</a></h3>
+<p>To detect approaching bodies earlier, set <code class="docutils literal notranslate"><span class="pre">speculative_contact_gap_max</span></code> on
+the <a class="reference internal" href="../concepts/collisions.html#speculative-contacts"><span class="std std-ref">collision pipeline</span></a> and pass the time until
+the next collision update as <code class="docutils literal notranslate"><span class="pre">dt</span></code> to <code class="docutils literal notranslate"><span class="pre">collide()</span></code>. The cap applies only to
+the velocity-derived gap. Larger authored gaps still apply. Steel then
+filters the reported contacts with <code class="docutils literal notranslate"><span class="pre">contact_gap_gate</span></code>. A small fixed gate
+can discard contacts needed to stop fast bodies before impact.</p>
+<p>To keep normal response while reducing friction work on separated pairs,
+set <code class="docutils literal notranslate"><span class="pre">contact_friction_gap_max</span></code>. For example, with point friction and a limit
+of <code class="docutils literal notranslate"><span class="pre">0.002</span></code> m, contacts more than 2 mm apart get only a normal row. With
+a finite limit, Steel rebuilds rows each substep and checks the gap again.
+The default <code class="docutils literal notranslate"><span class="pre">None</span></code> applies no distance limit to friction.</p>
+</section>
+<section id="standalone-and-temporary-joints">
+<h3>Standalone and temporary joints<a class="headerlink" href="#standalone-and-temporary-joints" title="Link to this heading">#</a></h3>
+<p>Author a D6 joint after the owning trees. Leave it out of
+<code class="docutils literal notranslate"><span class="pre">add_articulation</span></code> and pass <code class="docutils literal notranslate"><span class="pre">local_d6=&quot;ordered&quot;</span></code> with propagation enabled.
+Both endpoints must be dynamic: anchor a fixed link to the world (parent -1);
+kinematic endpoints are not supported.
+Empty axis lists lock both frames. Add an angular axis for a hinge
+or a linear axis for a slider. Set the joint’s entry in <code class="docutils literal notranslate"><span class="pre">model.joint_enabled</span></code>
+on the device before stepping to attach or release it during graph replay.
+Use <code class="docutils literal notranslate"><span class="pre">collision_filter_parent=False</span></code> if the bodies must collide after release.
+The enabled flag does not edit builder collision exclusions.</p>
+<p>This option also routes unowned revolute joints through the local solve.
+Local constraints use the tree response at each endpoint and a factorization
+of at most six rows per joint. Tree joints keep their generalized coordinates.
+Use the same world for both links. World anchors use parent index -1.
+For an enabled joint with one angular axis, initialize its coordinate in
+<code class="docutils literal notranslate"><span class="pre">state.joint_q</span></code> to select the turn count. Keep motion below half a turn per
+step. Multi-axis rotations follow the principal inverse-kinematics branch.</p>
+<p>For many attachments to articulated mechanisms, try <code class="docutils literal notranslate"><span class="pre">local_d6=&quot;islands&quot;</span></code>.
+Steel keeps the first color of attachments parallel. In later colors it
+groups joints that share links and propagates their combined impulses
+through each tree once per batch. A joint sees changes on its own link
+immediately. Changes on other links of the same tree arrive at the end
+of the batch, so each joint sees such a tree with its mass divided among
+the links that the batch reaches. Heavy loads stay stable, but tightly
+coupled mechanisms can converge more slowly. Check convergence there and
+use <code class="docutils literal notranslate"><span class="pre">local_d6=&quot;ordered&quot;</span></code> for propagation after each ordinary color.
+Pure free-body groups retain their existing schedule.</p>
+<p>For loaded chains, try <code class="docutils literal notranslate"><span class="pre">local_d6_warmstart_decay=0.5</span></code> with
+<code class="docutils literal notranslate"><span class="pre">contact_warmstart=True</span></code>. This reuses half the previous reaction on
+locked axes, scaled for the timestep. The solver applies the impulse
+through the current joint frames and the existing contact warm start
+propagation pass. Free-axis stops, drives and closures within one tree
+start cold. Rebinding or disabling a joint clears its reaction. Call
+<a class="reference internal" href="../api/_generated/newton.solvers.SolverSteel.html#newton.solvers.SolverSteel.reset" title="newton.solvers.SolverSteel.reset"><code class="xref py py-meth docutils literal notranslate"><span class="pre">reset()</span></code></a> after teleporting a payload.
+The default is zero. Larger values can cause oscillations in long chains.
+This option uses atomic accumulation and requires unordered rows.</p>
+<p>For a flexible chain, give each segment its own free root with
+<a class="reference internal" href="../api/_generated/newton.ModelBuilder.html#newton.ModelBuilder.add_body" title="newton.ModelBuilder.add_body"><code class="xref py py-meth docutils literal notranslate"><span class="pre">add_body()</span></code></a>. Connect adjacent segments <strong>after</strong>
+building the bodies. This keeps the chain out of the tree factorization
+without changing the coordinates of a robot holding one end. For example,
+these segments have three driven angular axes and coincident end frames
+at rest.</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">builder</span> <span class="o">=</span> <span class="n">newton</span><span class="o">.</span><span class="n">ModelBuilder</span><span class="p">()</span>
+<span class="n">segments</span> <span class="o">=</span> <span class="p">[]</span>
+<span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="mi">12</span><span class="p">):</span>
+    <span class="n">pose</span> <span class="o">=</span> <span class="n">wp</span><span class="o">.</span><span class="n">transform</span><span class="p">(</span><span class="n">wp</span><span class="o">.</span><span class="n">vec3</span><span class="p">(</span><span class="mf">0.2</span> <span class="o">*</span> <span class="n">i</span><span class="p">,</span> <span class="mf">0.0</span><span class="p">,</span> <span class="mf">1.0</span><span class="p">),</span> <span class="n">wp</span><span class="o">.</span><span class="n">quat_identity</span><span class="p">())</span>
+    <span class="n">body</span> <span class="o">=</span> <span class="n">builder</span><span class="o">.</span><span class="n">add_body</span><span class="p">(</span><span class="n">xform</span><span class="o">=</span><span class="n">pose</span><span class="p">)</span>
+    <span class="n">builder</span><span class="o">.</span><span class="n">add_shape_box</span><span class="p">(</span><span class="n">body</span><span class="p">,</span> <span class="n">hx</span><span class="o">=</span><span class="mf">0.1</span><span class="p">,</span> <span class="n">hy</span><span class="o">=</span><span class="mf">0.02</span><span class="p">,</span> <span class="n">hz</span><span class="o">=</span><span class="mf">0.02</span><span class="p">)</span>
+    <span class="n">segments</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">body</span><span class="p">)</span>
+
+<span class="n">axes</span> <span class="o">=</span> <span class="p">[</span>
+    <span class="n">builder</span><span class="o">.</span><span class="n">JointDofConfig</span><span class="p">(</span><span class="n">axis</span><span class="o">=</span><span class="n">axis</span><span class="p">,</span> <span class="n">target_ke</span><span class="o">=</span><span class="mf">2.0</span><span class="p">,</span> <span class="n">target_kd</span><span class="o">=</span><span class="mf">0.1</span><span class="p">)</span>
+    <span class="k">for</span> <span class="n">axis</span> <span class="ow">in</span> <span class="p">(</span><span class="n">newton</span><span class="o">.</span><span class="n">Axis</span><span class="o">.</span><span class="n">X</span><span class="p">,</span> <span class="n">newton</span><span class="o">.</span><span class="n">Axis</span><span class="o">.</span><span class="n">Y</span><span class="p">,</span> <span class="n">newton</span><span class="o">.</span><span class="n">Axis</span><span class="o">.</span><span class="n">Z</span><span class="p">)</span>
+<span class="p">]</span>
+<span class="k">for</span> <span class="n">parent</span><span class="p">,</span> <span class="n">child</span> <span class="ow">in</span> <span class="nb">zip</span><span class="p">(</span><span class="n">segments</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">],</span> <span class="n">segments</span><span class="p">[</span><span class="mi">1</span><span class="p">:],</span> <span class="n">strict</span><span class="o">=</span><span class="kc">True</span><span class="p">):</span>
+    <span class="n">builder</span><span class="o">.</span><span class="n">add_joint_d6</span><span class="p">(</span>
+        <span class="n">parent</span><span class="p">,</span>
+        <span class="n">child</span><span class="p">,</span>
+        <span class="n">angular_axes</span><span class="o">=</span><span class="n">axes</span><span class="p">,</span>
+        <span class="n">parent_xform</span><span class="o">=</span><span class="n">wp</span><span class="o">.</span><span class="n">transform</span><span class="p">(</span><span class="n">wp</span><span class="o">.</span><span class="n">vec3</span><span class="p">(</span><span class="mf">0.1</span><span class="p">,</span> <span class="mf">0.0</span><span class="p">,</span> <span class="mf">0.0</span><span class="p">),</span> <span class="n">wp</span><span class="o">.</span><span class="n">quat_identity</span><span class="p">()),</span>
+        <span class="n">child_xform</span><span class="o">=</span><span class="n">wp</span><span class="o">.</span><span class="n">transform</span><span class="p">(</span><span class="n">wp</span><span class="o">.</span><span class="n">vec3</span><span class="p">(</span><span class="o">-</span><span class="mf">0.1</span><span class="p">,</span> <span class="mf">0.0</span><span class="p">,</span> <span class="mf">0.0</span><span class="p">),</span> <span class="n">wp</span><span class="o">.</span><span class="n">quat_identity</span><span class="p">()),</span>
+    <span class="p">)</span>
+<span class="n">solver</span> <span class="o">=</span> <span class="n">newton</span><span class="o">.</span><span class="n">solvers</span><span class="o">.</span><span class="n">SolverSteel</span><span class="p">(</span>
+    <span class="n">builder</span><span class="o">.</span><span class="n">finalize</span><span class="p">(),</span> <span class="n">articulated_contact_response</span><span class="o">=</span><span class="s2">"propagation"</span><span class="p">,</span> <span class="n">local_d6</span><span class="o">=</span><span class="s2">"ordered"</span>
+<span class="p">)</span>
+</pre></div>
+</div>
+<p>The iterative solve can leave a gap between the two anchors under load.
+Measure that gap at the intended time step and loading. Keep joints in
+the tree when exact kinematic closure along the chain is essential.</p>
+<p>When requesting <code class="docutils literal notranslate"><span class="pre">BODY_PARENT_F</span></code>, the reported wrench belongs to the body’s
+inbound tree joint. A standalone joint contributes an external load to each
+tree. For example, if a gripper holds a free payload, the arm carries its
+weight while the payload’s free root reports zero force at equilibrium.</p>
+<p>To reuse a gripper with a different product, call
+<a class="reference internal" href="../api/_generated/newton.solvers.SolverSteel.html#newton.solvers.SolverSteel.set_local_joint_endpoints" title="newton.solvers.SolverSteel.set_local_joint_endpoints"><code class="xref py py-meth docutils literal notranslate"><span class="pre">set_local_joint_endpoints()</span></code></a> after membership
+edits and before collision. Supply a device array of parent and child pairs
+(<code class="docutils literal notranslate"><span class="pre">wp.vec2i</span></code>) indexed by model joint. The returned mask identifies accepted
+standalone joints. A free endpoint can switch to another active free body
+in its world. A tree endpoint can move within that tree. World anchors stay
+fixed. A rejected assignment detaches that joint from this solver until a
+valid assignment succeeds. The authored <code class="docutils literal notranslate"><span class="pre">model.joint_enabled</span></code> flag
+must also be true for the joint to transmit forces.</p>
+<p>If a gripper picks up articulated products, reserve their articulation
+indices at construction. For example, a grasp authored against the first
+carton can also pick up a carton with hinged flaps in articulation 7
+by passing <code class="docutils literal notranslate"><span class="pre">local_d6_child_trees={grasp_joint:</span> <span class="pre">[7]}</span></code>. At runtime supply
+the desired child <strong>body</strong> index in the endpoint pair. The original child
+tree stays available. All choices must be in the same world and distinct
+from the parent tree. Use this option only for articulated children.
+The solver includes all reserved trees in coloring and propagation, so
+list only products the gripper can reach.</p>
+<p>Steel stores runtime endpoints privately. A second solver or viewer
+reading the model still sees the original bindings. Author movable joints
+with <code class="docutils literal notranslate"><span class="pre">collision_filter_parent=False</span></code> and initialize the endpoint schedule
+before capturing the solve or include the edits in the graph. The scheduler
+groups newly dependent joints within each existing color. Independent groups
+run in parallel. A long chain created within one color runs sequentially,
+so author permanent chains with their intended connections.</p>
+</section>
+<section id="template-activation">
+<h3>Template activation<a class="headerlink" href="#template-activation" title="Link to this heading">#</a></h3>
+<p>Build all shapes and trees before creating the collision pipeline.
+If a controller already knows which articulation to insert, it can set
+that entry in a model-wide boolean mask directly. For example, a carton
+dispenser can start with only the cartons on the line active. When it
+dispenses a carton, initialize the root and flap joint coordinates,
+velocities and controls, mark the tree active, then call
+<code class="docutils literal notranslate"><span class="pre">solver.set_articulation_activity(state,</span> <span class="pre">active)</span></code> before collision.
+Keep stock active if it needs to support loads or respond to impacts.</p>
+<p>Bind standalone joints after activating both endpoints. Steel rejects
+an inactive body even when its joint is disabled. Removing an endpoint
+detaches the joint. After insertion, submit a valid pair again with
+<code class="docutils literal notranslate"><span class="pre">set_local_joint_endpoints</span></code>. Template attachments require a local D6
+or revolute joint. Ordinary loop closures cannot be removed this way.</p>
+<p>For interchangeable instances, use a pool to allocate a free row.
+Each pool manages a contiguous range of identical articulations and
+updates only that range of the activity mask. The following example
+reserves the last eight instances. The first commit and activation call
+make them inactive. With an external collision pipeline, pass the returned
+per-body mask on each collision call. Steel forwards it automatically
+when it owns the pipeline.</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">newton.solvers.experimental</span><span class="w"> </span><span class="kn">import</span> <span class="n">slots</span>
+
+<span class="n">pool</span> <span class="o">=</span> <span class="n">slots</span><span class="o">.</span><span class="n">TemplatePool</span><span class="p">(</span><span class="n">model</span><span class="o">.</span><span class="n">articulation_count</span> <span class="o">-</span> <span class="mi">8</span><span class="p">,</span> <span class="mi">8</span><span class="p">,</span> <span class="n">model</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+<span class="n">active</span> <span class="o">=</span> <span class="n">wp</span><span class="o">.</span><span class="n">ones</span><span class="p">(</span><span class="n">model</span><span class="o">.</span><span class="n">articulation_count</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">wp</span><span class="o">.</span><span class="n">bool</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">model</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+<span class="n">pool</span><span class="o">.</span><span class="n">commit</span><span class="p">(</span><span class="n">active</span><span class="p">)</span>
+<span class="n">body_active</span> <span class="o">=</span> <span class="n">solver</span><span class="o">.</span><span class="n">set_articulation_activity</span><span class="p">(</span><span class="n">state</span><span class="p">,</span> <span class="n">active</span><span class="p">)</span>
+<span class="n">pipeline</span><span class="o">.</span><span class="n">collide</span><span class="p">(</span><span class="n">state</span><span class="p">,</span> <span class="n">contacts</span><span class="p">,</span> <span class="n">body_active</span><span class="o">=</span><span class="n">body_active</span><span class="p">)</span>
+</pre></div>
+</div>
+<p>Pass <code class="docutils literal notranslate"><span class="pre">pool.data</span></code> as the <code class="docutils literal notranslate"><span class="pre">pool</span></code> argument of a Warp kernel. Use
+<code class="docutils literal notranslate"><span class="pre">handle</span> <span class="pre">=</span> <span class="pre">slots.acquire(pool)</span></code> to allocate an instance. A negative
+<code class="docutils literal notranslate"><span class="pre">handle.row</span></code> means the pool is full.</p>
+<p>Initialize the selected joint coordinates, velocities and controls. Keep
+the handle with its original pool. Check <code class="docutils literal notranslate"><span class="pre">slots.is_live(pool,</span> <span class="pre">handle)</span></code>
+before using a retained row index. In a separate launch, remove an instance
+with <code class="docutils literal notranslate"><span class="pre">slots.release(pool,</span> <span class="pre">handle)</span></code>. Duplicate and stale releases return
+false. Commit the pool and apply the activity mask before the next
+collision pass. Explicit pairs also respect the activity mask. Released rows
+are reusable after that boundary. Enable new attachments explicitly.</p>
+<p>Apply the first mask before capturing a solver step or include the edit in
+the graph. The mask updates in place and leaves model collision groups
+unchanged. On removal Steel discards the body’s contact warm starts and
+friction anchors. Reinsertion publishes the new pose. The reinserted tree starts a fresh mass update
+interval, just as it would on its first step. Other articulations retain
+their history and refresh schedule, even in the same world. Inactive slots
+retain their allocated storage. Connect and mimic constraints are excluded.</p>
+<p>With <code class="docutils literal notranslate"><span class="pre">enable_sleeping=True</span></code>, Steel normally checks linear and angular
+speeds to decide whether a body is quiet. A positive <code class="docutils literal notranslate"><span class="pre">sleep_motion_threshold</span></code>
+instead limits the root-mean-square displacement of each dynamic body’s
+material from its pose at the start of the quiet interval, in metres.
+This can help stacks settle despite small velocity oscillations.</p>
+<p>With experimental sleeping enabled, attaching a local joint wakes both
+endpoint islands before the dynamics solve. Enabled local joints keep
+their endpoints awake. Detached objects may sleep after the usual quiet
+interval. Removing a sleeping object disables its local joints. Inserting
+a slot wakes its articulation even when its initial pose is unchanged.
+Sleeping requires distinct input and output states. With
+<code class="docutils literal notranslate"><span class="pre">contact_warmstart=True</span></code>, awake contacts retain their usual matching
+history. When sleeping skips a contact’s rows, its next solve starts
+without a carried impulse. This does not clear the stored friction anchors.</p>
+</section>
+</section>
+<section id="external-resources">
+<h2>External resources<a class="headerlink" href="#external-resources" title="Link to this heading">#</a></h2>
+<p>Skild maintains additional Steel documentation on its own site.</p>
+<ul class="simple">
+<li><p><a class="reference external" href="https://steel.skild.ai/">Steel documentation</a>: the documentation site,
+with concepts, guides, reference pages and examples.</p></li>
+<li><p><a class="reference external" href="https://steel.skild.ai/start/quick-start/">Quick start</a>: a first Steel
+simulation, then many worlds under a CUDA graph.</p></li>
+<li><p><a class="reference external" href="https://steel.skild.ai/guides/tuning/">Tuning</a>: how to get a scene right
+and check a setting, when to add substeps or iterations, and recipes for
+common scenes.</p></li>
+<li><p><a class="reference external" href="https://steel.skild.ai/guides/porting-from-physx/">Porting from PhysX</a>:
+the guide for moving a PhysX or Isaac Lab scene to Steel. It covers
+attribute mapping, solver option equivalents, what differs, and a migration
+procedure.</p></li>
+<li><p><a class="reference external" href="https://steel.skild.ai/concepts/step-pipeline/">The step pipeline</a>: the
+two halves of a Steel step, the per-articulation dynamics and the per-world
+constraint solve.</p></li>
+<li><p><a class="reference external" href="https://steel.skild.ai/reference/options/">Constructor options</a>: every
+keyword of the <a class="reference internal" href="../api/_generated/newton.solvers.SolverSteel.html#newton.solvers.SolverSteel" title="newton.solvers.SolverSteel"><code class="xref py py-class docutils literal notranslate"><span class="pre">SolverSteel</span></code></a> constructor, generated
+from the solver’s source, with guidance on when to change it.</p></li>
+<li><p><a class="reference external" href="https://steel.skild.ai/examples/">Examples</a>: the example scenes, grouped
+by topic, each with the command that runs it.</p></li>
+<li><p><a class="reference external" href="https://github.com/skild-ai/steel">skild-ai/steel on GitHub</a>: the
+repository behind the documentation site, with runnable example scenes
+and step-by-step agent workflows for tuning, debugging, validating, and
+porting from PhysX.</p></li>
+<li><p><a class="reference external" href="https://www.skild.ai/blogs/steel">Launch write-up</a>: Skild’s announcement
+of Steel.</p></li>
+</ul>
+</section>
+</section>
+
+
+                </article>
+              
+              
+              
+              
+              
+            </div>
+            
+            
+              
+                <dialog id="pst-secondary-sidebar-modal" tabindex="-1"></dialog>
+                <div id="pst-secondary-sidebar" class="bd-sidebar-secondary bd-toc"><div class="sidebar-secondary-items sidebar-secondary__inner">
+
+
+  <div class="sidebar-secondary-item">
+<div
+    id="pst-page-navigation-heading-2"
+    class="page-toc tocsection onthispage">
+    <i class="fa-solid fa-list"></i> On this page
+  </div>
+  <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
+    <ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#large-single-worlds">Large single worlds</a><ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#internal-substeps">Internal substeps</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#contact-frequency">Contact frequency</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#temporal-contact-iterations">Temporal contact iterations</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#moving-surfaces">Moving surfaces</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#speculative-contacts">Speculative contacts</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#standalone-and-temporary-joints">Standalone and temporary joints</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#template-activation">Template activation</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#external-resources">External resources</a></li>
+</ul>
+  </nav></div>
+
+</div></div>
+              
+            
+          </div>
+          <footer class="bd-footer-content">
+            
+          </footer>
+        
+      </main>
+    </div>
+  </div>
+  
+  <!-- Scripts loaded after <body> so the DOM is not blocked -->
+  <script defer src="../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8"></script>
+<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8"></script>
+
+  <footer class="bd-footer">
+<div class="bd-footer__inner bd-page-width">
+  
+    <div class="footer-items__start">
+      
+        <div class="footer-item">
+
+  <p class="copyright">
+    
+      © Copyright 2026, The Newton Developers. Documentation licensed under CC-BY-4.0.
+      <br/>
+    
+  </p>
+</div>
+      
+    </div>
+  
+  
+  
+    <div class="footer-items__end">
+      
+        <div class="footer-item">
+<p class="theme-version">
+  <!-- # L10n: Setting the PST URL as an argument as this does not need to be localized -->
+  Built with the <a href="https://pydata-sphinx-theme.readthedocs.io/en/stable/index.html">PyData Sphinx Theme</a> 0.24.0.
+</p></div>
+      
+    </div>
+  
+</div>
+
+  </footer>
+  </body>
+</html>

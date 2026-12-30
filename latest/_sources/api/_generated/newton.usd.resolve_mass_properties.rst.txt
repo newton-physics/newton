@@ -1,0 +1,6 @@
+﻿newton.usd.resolve\_mass\_properties
+====================================
+
+.. currentmodule:: newton.usd
+
+.. autofunction:: resolve_mass_properties

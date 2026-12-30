@@ -1,0 +1,8 @@
+﻿newton.actuators.TransmissionDirect
+===================================
+
+.. autoclass:: newton.actuators.TransmissionDirect
+   :members:
+   :undoc-members:
+   :show-inheritance:
+   :member-order: groupwise
