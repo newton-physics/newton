@@ -12255,7 +12255,9 @@ class TestActuatorDefaultKpKv(unittest.TestCase):
 class TestMjcfGeomFluid(unittest.TestCase):
     """Ellipsoid fluid settings on MJCF geoms reach SolverMuJoCo."""
 
+    @requires(*MUJOCO_MODULES)
     def test_geom_fluid_matches_mujoco(self):
+        """Compile the same fluid coefficients as native MuJoCo."""
         mjcf = """
 <mujoco>
     <option density="1000" viscosity="0.001"/>
@@ -12277,6 +12279,23 @@ class TestMjcfGeomFluid(unittest.TestCase):
 
         np.testing.assert_allclose(solver.mj_model.geom_fluid, native.geom_fluid, rtol=1e-6)
         np.testing.assert_allclose(solver.mjw_model.geom_fluid.numpy()[0], native.geom_fluid, rtol=1e-5)
+
+    @requires(*MUJOCO_MODULES)
+    def test_geom_fluid_must_match_across_worlds(self):
+        """Reject worlds with different fluid settings, which share one MuJoCo geom."""
+        builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        for coefficient in (0.5, 0.9):
+            world = newton.ModelBuilder()
+            SolverMuJoCo.register_custom_attributes(world)
+            world.add_mjcf(f'''
+<mujoco><worldbody><body>
+    <freejoint/><geom size="0.1" fluidshape="ellipsoid" fluidcoef="{coefficient}"/>
+</body></worldbody></mujoco>
+''')
+            builder.add_world(world)
+        with self.assertRaisesRegex(ValueError, "geom_fluidcoef"):
+            SolverMuJoCo(builder.finalize())
 
     def test_unknown_fluidshape_raises(self):
         mjcf = """

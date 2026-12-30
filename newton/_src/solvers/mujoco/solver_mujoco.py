@@ -13455,6 +13455,22 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         if world_count <= 1:
             return
 
+        fluid_shape = getattr(mujoco_attrs, "geom_fluidshape", None)
+        if fluid_shape is not None and np.any(fluid_shape.numpy()):
+            # One MuJoCo geom serves every world, so fluid settings cannot differ between them.
+            shape_world = model.shape_world.numpy()
+            rows = np.flatnonzero((shape_world >= 0) & (shape_world < world_count))
+            row_counts = np.bincount(shape_world[rows], minlength=world_count)
+            if np.any(row_counts != row_counts[0]):
+                raise ValueError("SolverMuJoCo requires matching shape layouts across worlds with fluid geoms.")
+            rows = rows[np.argsort(shape_world[rows], kind="stable")].reshape(world_count, row_counts[0])
+            enabled = fluid_shape.numpy()[rows]
+            coefficients = np.where(enabled[..., None] != 0, mujoco_attrs.geom_fluidcoef.numpy()[rows], 0.0)
+            if np.any(enabled != enabled[0]) or np.any(coefficients != coefficients[0]):
+                raise ValueError(
+                    "SolverMuJoCo requires identical mujoco:geom_fluidshape and mujoco:geom_fluidcoef across worlds."
+                )
+
         actuator_world_attribute = getattr(mujoco_attrs, "actuator_world", None)
         if actuator_world_attribute is not None:
             # Group once in actuator order; these fields are not batched by MuJoCo-Warp.
