@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -16,8 +16,9 @@ import warp as wp
 from ..core._warnings import _external_warning_stacklevel
 from ..core.types import MAXVAL
 from ..exceptions import NewtonWarning
+from ..sim.articulation import invert_2d_rotational_dofs, invert_3d_rotational_dofs, wrap_hinge_angle
 from ..sim.builder import ModelBuilder
-from ..sim.enums import JointTargetMode
+from ..sim.enums import JointTargetMode, JointType
 from ..sim.model import Model
 from . import utils as usd
 from ._resolution_policy import (
@@ -38,6 +39,58 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 AttributeFrequency = Model.AttributeFrequency
+
+
+def _set_initial_joint_positions(builder: ModelBuilder, joint: int, positions: Sequence[float | None] = ()) -> None:
+    """Apply authored state, deriving missing world-joint coordinates from the body pose."""
+    kind = builder.joint_type[joint]
+    parent = builder.joint_parent[joint]
+    child = builder.joint_child[joint]
+    if kind == JointType.DISTANCE:
+        # Distance joints use a full relative transform in FK.
+        builder._init_joint_q_from_body_poses(joint, parent, child)
+        return
+
+    start = builder.joint_q_start[joint]
+    q = builder.joint_q
+    if parent == -1 and (kind == JointType.BALL or any(pos is None for pos in positions)):
+        motion = wp.transform_inverse(builder.joint_X_p[joint]) * (builder.body_q[child] * builder.joint_X_c[joint])
+        if kind == JointType.BALL:
+            q[start : start + 4] = list(wp.normalize(motion.q))
+            return
+
+        axis_start = builder.joint_qd_start[joint]
+        linear_count, angular_count = builder.joint_dof_dim[joint]
+        # Match the coordinate counts evaluated by FK.
+        active_linear = min(linear_count, 3)
+        if any(positions[i] is None for i in range(active_linear)):
+            axes = builder.joint_axis[axis_start : axis_start + active_linear]
+            if active_linear == 1:
+                linear = (wp.dot(axes[0], motion.p),)
+            else:
+                # Merged USD axes need not be orthogonal. Resolve their coefficients
+                # together before applying any explicit state overrides.
+                linear, *_ = np.linalg.lstsq(np.asarray(axes).T, np.asarray(motion.p), rcond=None)
+            q[start : start + active_linear] = list(linear)
+
+        if 0 < angular_count <= 3 and any(pos is None for pos in positions[linear_count:]):
+            axis_start += linear_count
+            axes = builder.joint_axis[axis_start : axis_start + angular_count]
+            if angular_count == 1:
+                angle = wp.quat_twist_angle_signed(axes[0], motion.q)
+                angular = (
+                    wrap_hinge_angle(
+                        angle, builder.joint_limit_lower[axis_start], builder.joint_limit_upper[axis_start]
+                    ),
+                )
+            else:
+                invert = invert_2d_rotational_dofs if angular_count == 2 else invert_3d_rotational_dofs
+                angular, _ = invert(*axes, wp.quat_identity(), motion.q, wp.vec3())
+            q[start + linear_count : start + linear_count + angular_count] = list(angular)
+
+    for i, pos in enumerate(positions):
+        if pos is not None:
+            q[start + i] = pos
 
 
 def _endpoints_swapped(joint_desc: UsdPhysics.JointDesc, body_index_map: dict[str, int]) -> bool:
@@ -242,7 +295,7 @@ def parse_joint(
     # axes restores it, so authored limits, targets, and state keep their meaning.
     endpoints_swapped = _endpoints_swapped(joint_desc, path_body_map)
 
-    if incoming_xform is not None:
+    if incoming_xform is not None and parent_id == -1:
         parent_tf = incoming_xform * parent_tf
 
     # Extract custom attributes for this joint
@@ -431,9 +484,10 @@ def parse_joint(
                 dof, joint_desc
             )
 
-            d6_initial_positions[axis_name] = R.get_value(
-                joint_prim, PrimType.JOINT, f"{axis_name}_position", default=None, verbose=verbose
+            pos, pos_resolver = R.get_value_with_resolver(
+                joint_prim, PrimType.JOINT, f"{axis_name}_position", verbose=verbose
             )
+            d6_initial_positions[axis_name] = pos if pos_resolver is not None or parent_id != -1 else None
             d6_initial_velocities[axis_name] = R.get_value(
                 joint_prim, PrimType.JOINT, f"{axis_name}_velocity", default=None, verbose=verbose
             )
@@ -571,8 +625,8 @@ def parse_joint(
     # Apply saved initial joint state after joint creation
     if key in (UsdPhysics.ObjectType.RevoluteJoint, UsdPhysics.ObjectType.PrismaticJoint):
         joint_type_str = "revolute" if key == UsdPhysics.ObjectType.RevoluteJoint else "prismatic"
+        _set_initial_joint_positions(builder, joint_index, (initial_position,))
         if initial_position is not None:
-            builder.joint_q[builder.joint_q_start[joint_index]] = initial_position
             if verbose:
                 unit = "rad" if key == UsdPhysics.ObjectType.RevoluteJoint else "m"
                 logger.info("Set %s joint %s position to %s (%s)", joint_type_str, joint_index, initial_position, unit)
@@ -582,38 +636,23 @@ def parse_joint(
                 unit = "rad/s" if key == UsdPhysics.ObjectType.RevoluteJoint else "m/s"
                 logger.info("Set %s joint %s velocity to %s %s", joint_type_str, joint_index, initial_velocity, unit)
     elif key == UsdPhysics.ObjectType.D6Joint:
-        # Apply D6 joint initial state
-        q_start = builder.joint_q_start[joint_index]
+        positions = []
         qd_start = builder.joint_qd_start[joint_index]
-
-        # Get joint coordinate and DOF ranges
-        if joint_index + 1 < len(builder.joint_q_start):
-            q_end = builder.joint_q_start[joint_index + 1]
-            qd_end = builder.joint_qd_start[joint_index + 1]
-        else:
-            q_end = len(builder.joint_q)
-            qd_end = len(builder.joint_qd)
-
-        # Apply initial values for each axis that was actually added as a DOF
         for dof_idx, axis_name in enumerate(d6_dof_axes):
-            if dof_idx >= (qd_end - qd_start):
-                break
-
             is_rot = axis_name.startswith("rot")
+            scale = DegreesToRadian if is_rot else 1.0
             pos = d6_initial_positions.get(axis_name)
             vel = d6_initial_velocities.get(axis_name)
+            positions.append(None if pos is None else pos * scale)
 
-            if pos is not None and q_start + dof_idx < q_end:
-                coord_val = pos * DegreesToRadian if is_rot else pos
-                builder.joint_q[q_start + dof_idx] = coord_val
+            if pos is not None:
                 if verbose:
                     logger.info(
                         "Set D6 joint %s %s position to %s (%s)", joint_index, axis_name, pos, "deg" if is_rot else "m"
                     )
 
-            if vel is not None and qd_start + dof_idx < qd_end:
-                vel_val = vel * DegreesToRadian if is_rot else vel
-                builder.joint_qd[qd_start + dof_idx] = vel_val
+            if vel is not None:
+                builder.joint_qd[qd_start + dof_idx] = vel * scale
                 if verbose:
                     logger.info(
                         "Set D6 joint %s %s velocity to %s (%s)",
@@ -622,6 +661,9 @@ def parse_joint(
                         vel,
                         "deg/s" if is_rot else "m/s",
                     )
+        _set_initial_joint_positions(builder, joint_index, positions)
+    elif key in (UsdPhysics.ObjectType.SphericalJoint, UsdPhysics.ObjectType.DistanceJoint):
+        _set_initial_joint_positions(builder, joint_index)
 
     return joint_index
 
@@ -665,8 +707,8 @@ def parse_merged_joints(
     Args:
         joint_paths: Prim paths of the joints to merge (all must share the
             same body pair).
-        incoming_xform: Optional world-space transform applied to the parent
-            frame of the first joint.
+        incoming_xform: Optional world-space transform applied to a world-connected
+            merged joint's parent frame.
 
     Returns:
         The builder joint index of the newly created D6 joint, or ``None`` if
@@ -704,8 +746,6 @@ def parse_merged_joints(
     parent_id, child_id, parent_tf, child_tf = resolve_joint_parent_child(  # pyright: ignore[reportAssignmentType]
         first_desc, path_body_map, get_transforms=True
     )
-    if incoming_xform is not None:
-        parent_tf = incoming_xform * parent_tf
 
     # Warn if any sibling joint has a different anchor position.
     # Different local rotations are expected (they encode different DOF axis directions)
@@ -904,6 +944,10 @@ def parse_merged_joints(
     collision_filter_parent = any(
         _joint_filters_parent(prim, desc, is_weld, scene_filter_parent) for prim, desc in sibling_descs
     )
+    # Keep comparisons and axis remapping in the shared source frame. Placement
+    # moves the resulting parent frame, not the relative axes between siblings.
+    if incoming_xform is not None and parent_id == -1:
+        parent_tf = incoming_xform * parent_tf
     joint_index = builder.add_joint_d6(
         parent=parent_id,
         child=child_id,
@@ -923,12 +967,9 @@ def parse_merged_joints(
     for dof_idx, dof_path in enumerate(dof_prim_paths):
         merged_dof_offset[dof_path] = dof_idx
 
-    # Apply initial positions/velocities
-    q_start = builder.joint_q_start[joint_index]
+    _set_initial_joint_positions(builder, joint_index, dof_initial_pos)
     qd_start = builder.joint_qd_start[joint_index]
-    for dof_idx, (pos, vel) in enumerate(zip(dof_initial_pos, dof_initial_vel, strict=True)):
-        if pos is not None:
-            builder.joint_q[q_start + dof_idx] = pos
+    for dof_idx, vel in enumerate(dof_initial_vel):
         if vel is not None:
             builder.joint_qd[qd_start + dof_idx] = vel
 

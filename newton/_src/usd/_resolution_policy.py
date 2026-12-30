@@ -286,9 +286,11 @@ class _UsdJointProperties:
             actuator_mode = JointTargetMode.NONE
 
         state_prefix = "angular" if is_revolute else "linear"
-        initial_position = self.resolver.get_value(
-            jp_prim, PrimType.JOINT, f"{state_prefix}_position", default=None, verbose=self.verbose
+        initial_position, position_resolver = self.resolver.get_value_with_resolver(
+            jp_prim, PrimType.JOINT, f"{state_prefix}_position", verbose=self.verbose
         )
+        if position_resolver is None:
+            initial_position = None
         initial_velocity = self.resolver.get_value(
             jp_prim, PrimType.JOINT, f"{state_prefix}_velocity", default=None, verbose=self.verbose
         )
