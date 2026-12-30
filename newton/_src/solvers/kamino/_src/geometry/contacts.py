@@ -362,6 +362,12 @@ class ContactsKaminoData:
     :class:`ContactsKamino` is constructed with ``remappable=True``.
     """
 
+    matched_slots: wp.array[wp.int32] | None = None
+    """
+    Previous solved slot per contact, or ``-1`` for no match. ``None`` selects Kamino positional matching.
+    Shape of ``(model_max_contacts_host,)``.
+    """
+
     def clear(self):
         """
         Clears the count of active contacts.
@@ -1629,7 +1635,10 @@ def convert_contacts_newton_to_kamino(
     """
     # Skip conversion if there are no contacts to convert or no allocated output.
     # NOTE: Output with zero capacity still counts the dropped contacts.
-    if contacts_out._data.world_max_contacts is None or contacts_in.rigid_contact_max == 0:
+    if contacts_out._data.world_max_contacts is None:
+        return
+    if contacts_in.rigid_contact_max == 0:
+        contacts_out.clear()
         return
 
     # Ensure that the model, state, contacts_in and
@@ -1655,8 +1664,6 @@ def convert_contacts_newton_to_kamino(
     # and enforces the per-world limits.
     max_converted_contacts = contacts_in.rigid_contact_max
 
-    # Clear the output contacts to reset the active contact
-    # counts and reset contact data to sentinel values.
     contacts_out.clear()
 
     def launch_conversion(slot_mode, contact_rank=None, world_model_start=None, sort_keys=None, sort_values=None):

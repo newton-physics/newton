@@ -11,7 +11,7 @@ the current step's constraints, improving solver convergence.
 
 The warm-starting process involves matching current constraints to cached ones using unique keys
 (e.g., joint-DoF index pairs for limits and geom-pair keys for contacts) and, for contacts,
-also considering contact point positions to ensure accurate matching.
+using the collision pipeline's point matches when available and a position search otherwise.
 
 For contacts, if a direct match based on position is not found, optional fallback mechanisms using
 the net force/wrench on the associated body CoMs are employed to estimate the warm-started reaction.
@@ -22,10 +22,12 @@ See the :class:`WarmstarterLimits` and :class:`WarmstarterContacts` classes for 
 from __future__ import annotations
 
 from enum import IntEnum
+from weakref import WeakKeyDictionary
 
 import warp as wp
 
 from .....core.types import override
+from .....sim.contacts import GENERATION_SENTINEL, Contacts
 from ..core.data import DataKamino
 from ..core.math import contact_wrench_matrix_from_points
 from ..core.model import ModelKamino
@@ -39,6 +41,7 @@ from ..solvers.padmm.math import project_to_coulomb_cone
 ###
 
 __all__ = [
+    "ContactMatchMap",
     "WarmstarterContacts",
     "WarmstarterLimits",
     "warmstart_contacts_by_matched_geom_pair_key_and_position",
@@ -179,8 +182,180 @@ def _count_current_contacts_by_cached_pair(
 
 
 @wp.kernel
+def _resolve_contact_matches(
+    count: wp.array[wp.int32],
+    source_index: wp.array[wp.int32],
+    match_index: wp.array[wp.int32],
+    generation: wp.array[wp.int32],
+    match_generation: wp.array[wp.int32],
+    stream: int,
+    previous_generation: wp.array[wp.int32],
+    previous_stream: wp.array[wp.int32],
+    previous_slots: wp.array[wp.int32],
+    matched_slots: wp.array[wp.int32],
+    solved_generation: wp.array[wp.int32],
+):
+    cid = wp.tid()
+    if cid == 0:
+        solved_generation[0] = generation[0]
+    matched_slots[cid] = -1
+    if cid >= count[0] or previous_stream[0] != stream:
+        return
+    source = source_index[cid]
+    previous = int(-1)
+    if generation[0] == previous_generation[0]:
+        previous = source
+    elif match_generation[0] == previous_generation[0]:
+        previous = match_index[source]
+    if previous >= 0 and previous < previous_slots.shape[0]:
+        matched_slots[cid] = previous_slots[previous]
+
+
+@wp.kernel
+def _record_contact_slots(
+    count: wp.array[wp.int32],
+    source_index: wp.array[wp.int32],
+    generation: wp.array[wp.int32],
+    stream: int,
+    previous_generation: wp.array[wp.int32],
+    previous_stream: wp.array[wp.int32],
+    previous_slots: wp.array[wp.int32],
+):
+    cid = wp.tid()
+    if cid == 0:
+        previous_generation[0] = generation[0]
+        previous_stream[0] = stream
+    if cid < count[0]:
+        previous_slots[source_index[cid]] = cid
+
+
+class ContactMatchMap:
+    """Translate pipeline contact indices into the previous compacted Kamino slots."""
+
+    def __init__(self, device: wp.DeviceLike, max_contacts: int, capacity: int = 0):
+        self._device = device
+        self._matched_slots = wp.empty(max_contacts, dtype=wp.int32, device=device)
+        self._streams: WeakKeyDictionary[Contacts, tuple[int, wp.array]] = WeakKeyDictionary()
+        self._next_stream = 1
+        self._solved_generation = wp.empty(1, dtype=wp.int32, device=device)
+        self._previous_generation = wp.full(1, GENERATION_SENTINEL, dtype=wp.int32, device=device)
+        self._previous_stream = wp.zeros(1, dtype=wp.int32, device=device)
+        # Sized up front for the model's contact buffers so CUDA graph capture does not allocate.
+        self._default_slots = wp.full(capacity, -1, dtype=wp.int32, device=device)
+        self._previous_slots = self._default_slots
+
+    def resolve(self, source: Contacts | None, contacts: ContactsKamino) -> int:
+        """Resolve pipeline matches into ``contacts.data.matched_slots``.
+
+        Returns:
+            The ID of the source buffer, or ``0`` when the source carries no matches.
+            In that case Kamino uses its own position search.
+        """
+        contacts.data.matched_slots = None
+        if (
+            source is None
+            or source.contact_matching_mode == "disabled"
+            or source.rigid_contact_match_index is None
+            or source.rigid_contact_max == 0
+        ):
+            return 0
+        contacts.data.matched_slots = self._matched_slots
+        # Keep the slot array stable for each source, including across CUDA graph replay
+        # interleaved with eager solves using a larger contact buffer.
+        if source not in self._streams:
+            slots = self._default_slots
+            if slots.size < source.rigid_contact_max:
+                slots = wp.full(source.rigid_contact_max, -1, dtype=wp.int32, device=self._device)
+            self._streams[source] = (self._next_stream, slots)
+            self._next_stream += 1
+        stream, self._previous_slots = self._streams[source]
+        wp.launch(
+            _resolve_contact_matches,
+            dim=contacts.model_max_contacts_host,
+            inputs=[
+                contacts.model_active_contacts,
+                contacts.remap,
+                source.rigid_contact_match_index,
+                source.contact_generation,
+                source.rigid_contact_match_generation,
+                stream,
+                self._previous_generation,
+                self._previous_stream,
+                self._previous_slots,
+                self._matched_slots,
+                self._solved_generation,
+            ],
+            device=self._device,
+        )
+        return stream
+
+    def update(self, contacts: ContactsKamino, stream: int) -> None:
+        """Record the source slots for the newly solved contact set, or invalidate them with stream zero."""
+        if stream == 0:
+            # A graph captured before the first matched solve can replay after it.
+            if self._next_stream > 1 or self._previous_stream.device.is_capturing:
+                self._previous_stream.zero_()
+            return
+        # Slots omitted by Kamino's conversion must remain unmapped for the next solve.
+        self._previous_slots.fill_(-1)
+        wp.launch(
+            _record_contact_slots,
+            dim=contacts.model_max_contacts_host,
+            inputs=[
+                contacts.model_active_contacts,
+                contacts.remap,
+                # A post-step callback may already have reused the source buffer.
+                self._solved_generation,
+                stream,
+                self._previous_generation,
+                self._previous_stream,
+                self._previous_slots,
+            ],
+            device=self._device,
+        )
+
+
+@wp.func
+def _find_contact_slot(
+    cid: int,
+    matched_slots: wp.array[wp.int32],
+    target_key: wp.uint64,
+    cached_keys: wp.array[wp.uint64],
+    start: int,
+    count: int,
+    sorted_keys: wp.array[wp.uint64],
+    sorted_to_source: wp.array[wp.int32],
+    positions: wp.array[wp.vec3f],
+    target: wp.vec3f,
+    r_B: wp.vec3f,
+    u_B: wp.spatial_vectorf,
+    dt: float,
+    tolerance: float,
+):
+    if matched_slots:
+        # A pipeline miss is authoritative. Only the configured pair fallback may fill it.
+        previous = matched_slots[cid]
+        if previous >= 0 and previous < count and cached_keys[previous] == target_key:
+            return previous
+        return -1
+
+    # Without pipeline matches, predict the previous contact position from body B's motion.
+    for i in range(start, count):
+        if sorted_keys[i] != target_key:
+            break
+        previous = sorted_to_source[i]
+        position = positions[previous]
+        jacobian = wp.transpose(contact_wrench_matrix_from_points(position, r_B))
+        if wp.length(position + dt * (jacobian @ u_B) - target) < tolerance:
+            return previous
+    return -1
+
+
+@wp.kernel
 def _warmstart_contacts_by_matched_geom_pair_key_and_position(
     # Inputs - Common:
+    matched_slots: wp.array[wp.int32],
+    cached_keys: wp.array[wp.uint64],
     tolerance: wp.float32,
     balance_tangential: wp.bool,
     time_dt: wp.array[wp.float32],
@@ -213,7 +388,7 @@ def _warmstart_contacts_by_matched_geom_pair_key_and_position(
 
     For each current contact, finds matching contact from previous step by:
     1. Binary search on sorted keys (O(log n))
-    2. Linear scan through matching keys to find matching contact point positions (O(m))
+    2. Use the pipeline match when supplied, otherwise search the pair by position.
     """
     # Retrieve the contact index as the thread index
     cid = wp.tid()
@@ -256,39 +431,27 @@ def _warmstart_contacts_by_matched_geom_pair_key_and_position(
     r_B = wp.transform_get_translation(body_q_i[bid_AB[1]])
     u_B = body_u_i[bid_AB[1]]
 
-    # Iterate through all old contacts with the same key and check if contacts match
-    # based on distance of contact points after accounting for associated body motion
-    # NOTE: For the comparison, new_idx -> cid, old_idx -> sorted_to_unsorted_map_old[start + k]
-    k = wp.int32(0)
-    old_key = sorted_contact_keys_old[start]
-    found_match = wp.bool(False)
-    while target_key == old_key:
-        # Retrieve the old contact index from the sorted->unsorted map
-        cid_old = sorted_to_unsorted_map_old[start + k]
-        r_k_B_old = contact_position_B_old[cid_old]
-        W_Bk_T = wp.transpose(contact_wrench_matrix_from_points(r_k_B_old, r_B))
-        r_B_candidate = r_k_B_old + dt * (W_Bk_T @ u_B)
-
-        # Compute and check the distance to the target contact positions
-        dr_B = wp.length(r_B_candidate - r_B_target)
-        if dr_B < tolerance:
-            # When a match is found, retrieve the contact reaction and velocity
-            # from the old contact and transform them to the new contact frame
-            q_k_old = contact_frame_old[cid_old]
-            lambda_k_old = contact_reaction_old[cid_old]
-            R_k_old = wp.quat_to_matrix(q_k_old)
-            v_k_old = contact_velocity_old[cid_old]
-            R_k_old_to_new = wp.transpose(R_k_target) @ R_k_old
-            target_reaction = R_k_old_to_new @ lambda_k_old
-            target_velocity = R_k_old_to_new @ v_k_old
-            found_match = wp.bool(True)
-            break
-
-        # Update the current old-key to check in the next iteration
-        k += 1
-        if start + k >= num_active_old:
-            break
-        old_key = sorted_contact_keys_old[start + k]
+    cid_old = _find_contact_slot(
+        cid,
+        matched_slots,
+        target_key,
+        cached_keys,
+        start,
+        num_active_old,
+        sorted_contact_keys_old,
+        sorted_to_unsorted_map_old,
+        contact_position_B_old,
+        r_B_target,
+        r_B,
+        u_B,
+        dt,
+        tolerance,
+    )
+    found_match = cid_old >= 0
+    if found_match:
+        R_k_old_to_new = wp.transpose(R_k_target) @ wp.quat_to_matrix(contact_frame_old[cid_old])
+        target_reaction = R_k_old_to_new @ contact_reaction_old[cid_old]
+        target_velocity = R_k_old_to_new @ contact_velocity_old[cid_old]
 
     pair_contact_count = pair_contact_counts_old[start]
     if balance_tangential and found_match and pair_contact_count > 0:
@@ -329,12 +492,11 @@ def _warmstart_contacts_from_geom_pair_net_force(
     contact_reaction_new: wp.array[wp.vec3f],
     contact_velocity_new: wp.array[wp.vec3f],
 ):
-    """
-    Match current contacts to previous timestep contacts using geom-pair keys and relative distance.
+    """Distribute each geometry pair's cached net force uniformly over its current contacts.
 
-    For each current contact, finds matching contact from previous step by:
-    1. Binary search on sorted keys (O(log n))
-    2. Linear scan through matching keys to find matching contact point positions (O(m))
+    Project each share into the current contact's friction cone and initialize
+    its velocity from the relative body motion. Pairs without cached contacts
+    start with zero reaction and velocity.
     """
     # Retrieve the contact index as the thread index
     cid = wp.tid()
@@ -440,6 +602,8 @@ def _warmstart_contacts_from_geom_pair_net_force(
 @wp.kernel
 def _warmstart_contacts_by_matched_geom_pair_key_and_position_with_net_force_backup(
     # Inputs - Common:
+    matched_slots: wp.array[wp.int32],
+    cached_keys: wp.array[wp.uint64],
     tolerance: wp.float32,
     balance_tangential: wp.bool,
     time_dt: wp.array[wp.float32],
@@ -473,7 +637,7 @@ def _warmstart_contacts_by_matched_geom_pair_key_and_position_with_net_force_bac
 
     For each current contact, finds matching contact from previous step by:
     1. Binary search on sorted keys (O(log n))
-    2. Linear scan through matching keys to find matching contact point positions (O(m))
+    2. Use the pipeline match when supplied, otherwise search the pair by position.
     """
     # Retrieve the contact index as the thread index
     cid = wp.tid()
@@ -516,42 +680,30 @@ def _warmstart_contacts_by_matched_geom_pair_key_and_position_with_net_force_bac
     r_B = wp.transform_get_translation(body_q_i[bid_AB[1]])
     u_B = body_u_i[bid_AB[1]]
 
-    # Iterate through all old contacts with the same key and check if contacts match
-    # based on distance of contact points after accounting for associated body motion
-    # NOTE: For the comparison, new_idx -> cid, old_idx -> sorted_to_unsorted_map_old[start + k]
-    k = wp.int32(0)
-    found_match = wp.int32(0)
-    old_key = sorted_contact_keys_old[start]
-    while target_key == old_key:
-        # Retrieve the old contact index from the sorted->unsorted map
-        cid_old = sorted_to_unsorted_map_old[start + k]
-        r_k_B_old = contact_position_B_old[cid_old]
-        W_Bk_T = wp.transpose(contact_wrench_matrix_from_points(r_k_B_old, r_B))
-        r_B_candidate = r_k_B_old + dt * (W_Bk_T @ u_B)
-
-        # Compute and check the distance to the target contact positions
-        dr_B = wp.length(r_B_candidate - r_Bk_target)
-        if dr_B < tolerance:
-            # When a match is found, retrieve the contact reaction and velocity
-            # from the old contact and transform them to the new contact frame
-            q_k_old = contact_frame_old[cid_old]
-            lambda_k_old = contact_reaction_old[cid_old]
-            v_k_old = contact_velocity_old[cid_old]
-            R_k_old = wp.quat_to_matrix(q_k_old)
-            R_k_old_to_new = wp.transpose(R_k_target) @ R_k_old
-            target_reaction = R_k_old_to_new @ lambda_k_old
-            target_velocity = R_k_old_to_new @ v_k_old
-            found_match = wp.int32(1)
-            break
-
-        # Update the current old-key to check in the next iteration
-        k += 1
-        if start + k >= num_active_old:
-            break
-        old_key = sorted_contact_keys_old[start + k]
+    cid_old = _find_contact_slot(
+        cid,
+        matched_slots,
+        target_key,
+        cached_keys,
+        start,
+        num_active_old,
+        sorted_contact_keys_old,
+        sorted_to_unsorted_map_old,
+        contact_position_B_old,
+        r_Bk_target,
+        r_B,
+        u_B,
+        dt,
+        tolerance,
+    )
+    found_match = cid_old >= 0
+    if found_match:
+        R_k_old_to_new = wp.transpose(R_k_target) @ wp.quat_to_matrix(contact_frame_old[cid_old])
+        target_reaction = R_k_old_to_new @ contact_reaction_old[cid_old]
+        target_velocity = R_k_old_to_new @ contact_velocity_old[cid_old]
 
     # If no matching contact found by position, fallback to net wrench approach
-    if found_match == 0:
+    if not found_match:
         # Retrieve the friction coefficient for the contact's associated material
         target_material = contact_material_new[cid]
         target_mu = target_material[0]
@@ -725,6 +877,8 @@ def warmstart_contacts_by_matched_geom_pair_key_and_position(
         dim=contacts.model_max_contacts_host,
         inputs=[
             # Inputs - Common:
+            contacts.matched_slots,
+            cache.key,
             tolerance,
             wp.bool(balance_tangential),
             model.time.dt,
@@ -886,6 +1040,8 @@ def warmstart_contacts_by_matched_geom_pair_key_and_position_with_net_force_back
         dim=contacts.model_max_contacts_host,
         inputs=[
             # Inputs - Common:
+            contacts.matched_slots,
+            cache.key,
             tolerance,
             wp.bool(balance_tangential),
             model.time.dt,

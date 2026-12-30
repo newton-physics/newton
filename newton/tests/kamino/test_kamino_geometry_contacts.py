@@ -514,7 +514,7 @@ class TestGeometryContacts(NewtonTestCase):
     def test_combined_warmstart_preserves_tangent_force_across_manifold_sizes(self):
         """Preserve cached net tangent force when manifold contact counts change."""
 
-        def run_case(old_count: int, current_count: int):
+        def run_case(old_count: int, current_count: int, matches: list[int] | None = None):
             capacity = max(old_count, current_count)
             key = wp.uint64(7)
             frame = wp.quat_identity()
@@ -535,6 +535,9 @@ class TestGeometryContacts(NewtonTestCase):
             )
             contacts = SimpleNamespace(
                 model_max_contacts_host=capacity,
+                matched_slots=wp.array(matches, dtype=wp.int32, device=self.default_device)
+                if matches is not None
+                else None,
                 model_active_contacts=wp.array([current_count], dtype=wp.int32, device=self.default_device),
                 key=wp.array([key] * capacity, dtype=wp.uint64, device=self.default_device),
                 wid=wp.zeros(capacity, dtype=wp.int32, device=self.default_device),
@@ -575,13 +578,18 @@ class TestGeometryContacts(NewtonTestCase):
 
             reactions = contacts.reaction.numpy()[:current_count]
             np.testing.assert_allclose(reactions[:, 0], 4.0 / current_count, rtol=1.0e-6)
-            np.testing.assert_allclose(reactions[:, 2], 10.0, rtol=1.0e-6)
+            # A pipeline miss must use the pair average, even when all positions coincide.
+            expected = (
+                10.0 if matches is None else [10.0 if i >= 0 else 10.0 * old_count / current_count for i in matches]
+            )
+            np.testing.assert_allclose(reactions[:, 2], expected, rtol=1.0e-6)
             self.assertAlmostEqual(float(reactions[:, 0].sum()), 4.0, places=6)
             self.assertEqual(int(cached_pair_counts.numpy()[0]), old_count)
             self.assertEqual(int(current_pair_counts.numpy()[0]), current_count)
 
         run_case(old_count=4, current_count=2)
         run_case(old_count=2, current_count=4)
+        run_case(old_count=2, current_count=4, matches=[1, -1, 0, -1])
 
     def test_single_default_allocation(self):
         contacts = ContactsKamino(capacity=0, device=self.default_device, remappable=True)

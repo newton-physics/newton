@@ -468,8 +468,18 @@ class TestSolverKaminoLOXContacts(NewtonTestCase):
                     solver.step(state_in, state_out, control, contacts, dt=0.01)
                     state_in, state_out = state_out, state_in
 
+                angular = solver._solver_kamino.solver_fd._problem.data.contact_rows.angular_warmstarter
+                if angular is not None:
+                    cached_world = angular.world.numpy()
+                    preserved = cached_world == 1
+                    self.assertTrue(np.any(preserved))
+                    cached_torque = angular.torque.numpy()[preserved].copy()
+                    self.assertGreater(np.linalg.norm(cached_torque), 0.0)
                 mask = wp.array([True, False, False], dtype=wp.bool, device=self.default_device)
                 solver.reset(state_in, world_mask=mask)
+                if angular is not None:
+                    np.testing.assert_array_equal(angular.world.numpy()[preserved], cached_world[preserved])
+                    np.testing.assert_array_equal(angular.torque.numpy()[preserved], cached_torque)
                 contacts = self._collide(model, state_in)
                 results = []
                 for candidate in (solver, self._solver(model)):

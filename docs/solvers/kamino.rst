@@ -25,6 +25,33 @@ See the :class:`~newton.solvers.SolverKamino` API reference for construction
 and configuration details. Runnable workflows are available in the
 `Kamino examples <https://github.com/newton-physics/newton/tree/main/newton/examples/kamino>`_.
 
+Contact matching and warm starts
+--------------------------------
+
+Enabling ``contact_matching="latest"`` or ``"sticky"`` on a Newton collision
+pipeline also changes Kamino's positional contact pairing, even when matching
+was enabled for another consumer such as contact reports. For container warm
+starts with a ``key_and_position`` strategy, Kamino uses the pipeline's matches
+instead of its own position search. This applies to both external contacts and
+solver-owned pipelines, including Moreau midpoint detection.
+
+To keep Kamino's existing position search while other consumers use pipeline
+matching, construct ``SolverKamino(model, use_pipeline_contact_matching=False)``.
+With pipeline matching disabled, Kamino also retains its own position search.
+The ``"none"`` and ``"internal"`` warm-start modes and the geometry-pair-only
+strategies do not use the pipeline match map.
+
+The configured ``contact_warmstart_method`` still controls force redistribution
+and the geometry-pair backup for unmatched points. With ``"key_and_position"``,
+a pipeline miss starts at zero reaction. Select ``"key_and_position_with_net_force_backup"``
+to initialize unmatched points from the pair's cached force when available.
+LOX angular warm starts continue to use their own matching.
+
+If moving contacts frequently lose their matches with ``"latest"``, try
+``"sticky"``. It accounts for body motion when comparing contact points and
+can reduce PADMM iterations. Compare both iteration counts and total step
+time on your workload, since sticky matching adds collision work.
+
 Body acceleration
 -----------------
 

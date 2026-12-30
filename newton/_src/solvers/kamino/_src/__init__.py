@@ -33,6 +33,7 @@ from .geometry.contacts import (
     rebase_contacts_newton,
 )
 from .solver_kamino_impl import SolverKaminoImpl
+from .solvers.warmstart import ContactMatchMap
 
 ###
 # Kamino API
@@ -41,6 +42,7 @@ from .solver_kamino_impl import SolverKaminoImpl
 __all__ = [
     "JOINT_QMAX",
     "JOINT_QMIN",
+    "ContactMatchMap",
     "ContactsKamino",
     "ControlKamino",
     "DofActuationPath",
