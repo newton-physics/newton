@@ -4621,6 +4621,15 @@ def parse_mjcf(
 
             # Parse tendon-level attributes using the standard custom attribute parsing
             tendon_attrs = parse_custom_attributes(merged_attrib, builder_custom_attr_tendon, parsing_mode="mjcf")
+            # The length of a spatial tendon is a path length, so its length-valued attributes follow
+            # the import scale. A spring length of -1 selects the length at the reference pose.
+            for attr_name in ("mujoco:tendon_range", "mujoco:tendon_margin"):
+                if attr_name in tendon_attrs:
+                    tendon_attrs[attr_name] *= scale
+            if "mujoco:tendon_springlength" in tendon_attrs:
+                tendon_attrs["mujoco:tendon_springlength"] = wp.vec2(
+                    *(value if value == -1.0 else value * scale for value in tendon_attrs["mujoco:tendon_springlength"])
+                )
 
             # Determine wrap array start index
             tendon_wrap_type_attr = builder.custom_attributes.get("mujoco:tendon_wrap_type")
