@@ -1,1 +1,1 @@
-Keep the MJCF actuator `group` and `<option actuatorgroupdisable>` in `SolverMuJoCo` so actuators in disabled groups apply no force.
+Keep the MJCF actuator `group` and `<option actuatorgroupdisable>` in `SolverMuJoCo` so actuators in disabled groups apply no force. `Model.mujoco.actuatorgroupdisable` is a bit mask with bit `n` set for disabled group `n`.

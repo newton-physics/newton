@@ -4784,6 +4784,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         lengthrange_arr = (
             mujoco_attrs.actuator_lengthrange.numpy() if hasattr(mujoco_attrs, "actuator_lengthrange") else None
         )
+        actuator_group = mujoco_attrs.actuator_group.numpy() if hasattr(mujoco_attrs, "actuator_group") else None
         for mujoco_act_idx in range(mujoco_actuator_count):
             # Skip JOINT_TARGET actuators - they're already added via joint_target_mode path
             if ctrl_source_arr is not None:
@@ -4963,8 +4964,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if lengthrange_arr is not None:
                 # MuJoCo keeps a valid authored range and only computes (0, 0) ranges for muscles.
                 general_args["lengthrange"] = tuple(lengthrange_arr[mujoco_act_idx])
-            if hasattr(mujoco_attrs, "actuator_group"):
-                general_args["group"] = int(mujoco_attrs.actuator_group.numpy()[mujoco_act_idx])
+            if actuator_group is not None:
+                general_args["group"] = int(actuator_group[mujoco_act_idx])
             if hasattr(mujoco_attrs, "actuator_actearly"):
                 actearly = mujoco_attrs.actuator_actearly.numpy()[mujoco_act_idx]
                 general_args["actearly"] = bool(actearly)
