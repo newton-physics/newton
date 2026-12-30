@@ -423,19 +423,24 @@ def test_graph_capture_resources_are_materialized_internally(test, device):
 
 
 def test_sparse_status_is_sticky_until_explicitly_cleared(test, device):
-    """Verify sparse status is sticky until explicitly cleared."""
+    """Report overflow after a captured reset of another world, a successful replay and a full reset."""
     _require_sparse_capture_prerequisites(test, device)
+    world = newton.ModelBuilder(up_axis=newton.Axis.Y, gravity=(0.0, 0.0, 0.0))
+    SolverImplicitMPM.register_custom_attributes(world)
+    world.add_particle((0.01, 0.01, 0.01), (0.0, 0.0, 0.0), mass=1.0)
+    world.add_particle((0.02, 0.02, 0.02), (0.0, 0.0, 0.0), mass=1.0)
     builder = newton.ModelBuilder(up_axis=newton.Axis.Y, gravity=(0.0, 0.0, 0.0))
     SolverImplicitMPM.register_custom_attributes(builder)
-    builder.add_particle((0.01, 0.01, 0.01), (0.0, 0.0, 0.0), mass=1.0)
-    builder.add_particle((0.02, 0.02, 0.02), (0.0, 0.0, 0.0), mass=1.0)
+    builder.add_world(world)
+    builder.add_world(world)
     model = builder.finalize(device=device)
     config = _make_sparse_capture_config()
-    config.max_active_cell_count = 1
-    config.collider_basis = "Q1"
+    config.max_active_cell_count = 2
+    config.preserve_sparse_status_on_reset = True
     solver = SolverImplicitMPM(model, config=config, enable_timers=False)
     state_in = model.state()
     state_out = model.state()
+    reset_other = wp.array((False, True, False), dtype=wp.bool, device=device)
 
     overflow_positions = state_in.particle_q.numpy()
     overflow_positions[1] = (1.01, 1.01, 1.01)
@@ -443,6 +448,7 @@ def test_sparse_status_is_sticky_until_explicitly_cleared(test, device):
 
     with wp.ScopedCapture(device=device, force_module_load=False) as capture:
         solver.step(state_in, state_out, control=None, contacts=None, dt=0.001)
+        solver.reset(state_out, world_mask=reset_other, flags=0)
 
     wp.capture_launch(capture.graph)
     success_positions = state_in.particle_q.numpy()
@@ -451,18 +457,22 @@ def test_sparse_status_is_sticky_until_explicitly_cleared(test, device):
     wp.capture_launch(capture.graph)
 
     test.assertEqual(int(solver._grid_status.numpy()[0]), wp.Volume.REBUILD_SUCCESS)
-    test.assertTrue(int(solver._grid_accumulated_status.numpy()[0]) & wp.Volume.REBUILD_VOXEL_CAPACITY_EXCEEDED)
+    with test.assertRaisesRegex(RuntimeError, "sparse grid rebuild capacity"):
+        solver.check_sparse_grid_rebuild_status()
+    solver.reset(state_out)
     with test.assertRaisesRegex(RuntimeError, "sparse grid rebuild capacity"):
         solver.check_sparse_grid_rebuild_status()
 
-    solver._clear_sparse_grid_rebuild_status()
+    solver.clear_sparse_grid_rebuild_status()
     test.assertEqual(int(solver._grid_status.numpy()[0]), wp.Volume.REBUILD_SUCCESS)
     test.assertEqual(int(solver._grid_accumulated_status.numpy()[0]), wp.Volume.REBUILD_SUCCESS)
     solver.check_sparse_grid_rebuild_status()
 
     with wp.ScopedCapture(device=device, force_module_load=False):
         with test.assertRaisesRegex(RuntimeError, "clear sparse grid rebuild status.*graph capture"):
-            solver._clear_sparse_grid_rebuild_status()
+            solver.clear_sparse_grid_rebuild_status()
+        with test.assertRaisesRegex(RuntimeError, "full implicit MPM reset.*graph capture"):
+            solver.reset(state_out)
 
 
 def _assign_nondefault_mpm_history(state):

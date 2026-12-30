@@ -259,6 +259,19 @@ def test_compact_particle_quadrature(test, device):
     compact.reset(state, flags=0)
     compact.check_sparse_grid_rebuild_status()
 
+    # An automatic reset must not acknowledge a skipped step before the host checks it.
+    activate([1, 4, 7])
+    retained = _make_sparse_solver(
+        model, 32, separate_worlds=separate, max_active_particle_count=3, preserve_sparse_status_on_reset=True
+    )
+    activate([0, 1, 4, 7])
+    advance(retained, state)
+    retained.reset(state)
+    with test.assertRaisesRegex(RuntimeError, "requires 4 slots"):
+        retained.check_sparse_grid_rebuild_status()
+    retained.clear_sparse_grid_rebuild_status()
+    retained.check_sparse_grid_rebuild_status()
+
 
 def test_rebuildable_sparse_grid_excludes_inactive_particles(test, device):
     """Exclude inactive particles from bounded and exact sparse-grid construction."""
@@ -557,7 +570,7 @@ def test_rebuildable_sparse_cuda_graph_reports_overflow(test, device):
         solver.check_sparse_grid_rebuild_status()
     status = int(solver._grid_accumulated_status.numpy()[0])
     test.assertTrue(status & wp.Volume.REBUILD_VOXEL_CAPACITY_EXCEEDED)
-    solver._clear_sparse_grid_rebuild_status()
+    solver.clear_sparse_grid_rebuild_status()
     solver.check_sparse_grid_rebuild_status()
 
 

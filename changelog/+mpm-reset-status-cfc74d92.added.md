@@ -1,0 +1,1 @@
+Add `SolverImplicitMPM.Config.preserve_sparse_status_on_reset` to retain sparse-grid and active-particle errors through automatic resets, and `SolverImplicitMPM.clear_sparse_grid_rebuild_status()` for explicit recovery after a failed rollout.
