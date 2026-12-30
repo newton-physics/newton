@@ -9,10 +9,13 @@ import numpy as np
 
 from ...geometry import GeoType, ShapeFlags
 from ...sim import Model
+from ...sim.shape_contact_pairs import _PAIR_CHUNK_SIZE
 from .collision_masks import (
     NEWTON_COLLISION_MASK_MAX_SHAPE_COUNT,
     CollisionGraphCompileResult,
+    _group_pair_allowed,
     compile_newton_collision_graph,
+    compile_newton_collision_groups,
 )
 from .condim import resolve_shape_condim
 
@@ -174,3 +177,176 @@ def compile_layout_collision_masks(model: Model, layout: ShapeLayout) -> Collisi
             "Simplify the collision filters or use use_mujoco_contacts=False."
         )
     return result
+
+
+def compile_static_collision_exceptions(model: Model, layout: ShapeLayout, *, reserve_flex_bit: bool = False):
+    """Represent selective world-geom filters using excludes and restored pairs.
+
+    Return ``None`` when no world-owned shape has an effective cross-body filter.
+    Shape indices in the result refer to the representative world. Reserve one
+    unused contype bit when flexes need their own collision mask.
+    """
+    static_slots = np.flatnonzero(layout.body_indices < 0)
+    if not len(static_slots):
+        return None
+
+    moving_slots = np.flatnonzero(layout.body_indices >= 0)
+    if not len(moving_slots):
+        return None
+    groups = model.shape_collision_group.numpy()
+    slot_groups = groups[layout.representative_shapes]
+    moving_groups = slot_groups[moving_slots]
+
+    # Probe only potentially effective static/body pairs, one static slot and
+    # world at a time. A colliding ground alone is not a static exception, and
+    # unpacking the global filter store here scales with every replica.
+    has_static_filter = False
+    for static_slot in static_slots:
+        group = int(slot_groups[static_slot])
+        if group > 0:
+            eligible = (moving_groups == group) | (moving_groups < 0)
+        elif group < 0:
+            eligible = (moving_groups != 0) & (moving_groups != group)
+        else:
+            continue
+        candidates = moving_slots[eligible]
+        if not len(candidates):
+            continue
+        for shapes in layout.world_shapes:
+            static_shape = shapes[static_slot]
+            if static_shape < 0:
+                continue
+            for start in range(0, len(candidates), _PAIR_CHUNK_SIZE):
+                moving_shapes = shapes[candidates[start : start + _PAIR_CHUNK_SIZE]]
+                if np.any(moving_shapes < 0):
+                    moving_shapes = moving_shapes[moving_shapes >= 0]
+                if not len(moving_shapes):
+                    continue
+                pairs = np.column_stack((np.full(len(moving_shapes), static_shape), moving_shapes))
+                if np.any(model.shape_collision_filter_mask(pairs)):
+                    has_static_filter = True
+                    break
+            if has_static_filter:
+                break
+        if has_static_filter:
+            break
+    if not has_static_filter:
+        return None
+
+    bodies = layout.body_indices
+    present = layout.world_shapes >= 0
+
+    if np.any(groups[layout.world_shapes[present]] != np.broadcast_to(slot_groups, present.shape)[present]):
+        raise ValueError("Native MuJoCo collision groups must match across corresponding geom slots.")
+    # Enumerate each moving body's slots against static slots and later bodies.
+    # This avoids static/static and same-body pairs and bounds query scratch.
+    excluded_chunks = []
+    moving_bodies = bodies[moving_slots]
+    for body in np.unique(moving_bodies):
+        first = moving_slots[moving_bodies == body]
+        second = np.flatnonzero((bodies < 0) | (bodies > body))
+        if not len(second):
+            continue
+        rows_per_chunk = max(1, _PAIR_CHUNK_SIZE // len(second))
+        for start in range(0, len(first), rows_per_chunk):
+            rows = first[start : start + rows_per_chunk]
+            for column_start in range(0, len(second), _PAIR_CHUNK_SIZE):
+                columns = second[column_start : column_start + _PAIR_CHUNK_SIZE]
+                filtered = np.zeros((len(rows), len(columns)), dtype=bool)
+                for shapes in layout.world_shapes:
+                    shape_rows, shape_columns = shapes[rows], shapes[columns]
+                    valid = None
+                    if np.any(shape_rows < 0) or np.any(shape_columns < 0):
+                        valid = (shape_rows[:, None] >= 0) & (shape_columns[None, :] >= 0)
+                        if not np.any(valid):
+                            continue
+                    world_pairs = np.empty((*filtered.shape, 2), dtype=layout.world_shapes.dtype)
+                    world_pairs[:, :, 0] = shape_rows[:, None]
+                    world_pairs[:, :, 1] = shape_columns
+                    if valid is None:
+                        filtered |= model.shape_collision_filter_mask(world_pairs.reshape(-1, 2)).reshape(
+                            filtered.shape
+                        )
+                    else:
+                        filtered[valid] |= model.shape_collision_filter_mask(world_pairs[valid])
+                row, column = np.nonzero(filtered)
+                if len(row):
+                    pairs = np.column_stack((rows[row], columns[column]))
+                    pairs.sort(axis=1)
+                    excluded_chunks.append(pairs)
+    if len(excluded_chunks) > 1:
+        excluded = np.concatenate(excluded_chunks)
+    elif excluded_chunks:
+        excluded = excluded_chunks[0]
+    else:
+        excluded = np.empty((0, 2), dtype=np.int32)
+    if len(excluded) > 1:
+        excluded = excluded[np.lexsort((excluded[:, 1], excluded[:, 0]))]
+    for world, shapes in enumerate(layout.world_shapes):
+        for start in range(0, len(excluded), _PAIR_CHUNK_SIZE):
+            world_pairs = shapes[excluded[start : start + _PAIR_CHUNK_SIZE]]
+            world_pairs = world_pairs[np.all(world_pairs >= 0, axis=1)]
+            if len(world_pairs) and not np.all(model.shape_collision_filter_mask(world_pairs)):
+                raise ValueError(
+                    f"SolverMuJoCo collision filters differ in world {world}; "
+                    "native MuJoCo requires shared exclusions for corresponding geom slots."
+                )
+
+    masks = compile_newton_collision_groups(slot_groups)
+    if (
+        masks is not None
+        and reserve_flex_bit
+        and np.bitwise_or.reduce(masks.collision_type, initial=np.uint32(0)) == np.uint32(0xFFFFFFFF)
+    ):
+        masks = None
+    if masks is None:
+        # Group graphs that use every available bit use excludes too.
+        contype = (slot_groups != 0).astype(np.uint32)
+        affinity = contype.copy()
+    else:
+        contype, affinity = masks.collision_type, masks.collision_affinity
+
+    owners = layout.body_indices.astype(np.int64, copy=True)
+    owners[owners < 0] = -1 - np.flatnonzero(owners < 0)
+    by_owner: dict[int, list[int]] = {}
+    by_group: dict[int, set[int]] = {}
+    for slot, (owner, group) in enumerate(zip(owners, slot_groups, strict=True)):
+        if group == 0:
+            continue
+        by_owner.setdefault(int(owner), []).append(slot)
+        by_group.setdefault(int(group), set()).add(int(owner))
+
+    excluded_set = {tuple(map(int, pair)) for pair in excluded}
+    owner_pairs: set[tuple[int, int]] = set()
+
+    def add_owners(a: int, b: int):
+        if a != b and not (a < 0 and b < 0):
+            owner_pairs.add((min(a, b), max(a, b)))
+
+    for a, b in excluded_set:
+        if (int(contype[a]) & int(affinity[b])) or (int(contype[b]) & int(affinity[a])):
+            add_owners(int(owners[a]), int(owners[b]))
+    if masks is None:
+        group_keys = sorted(by_group)
+        for i, group_a in enumerate(group_keys):
+            for group_b in group_keys[i:]:
+                if not _group_pair_allowed(group_a, group_b):
+                    for owner_a in by_group[group_a]:
+                        for owner_b in by_group[group_b]:
+                            add_owners(owner_a, owner_b)
+
+    body_filters: list[tuple[int, int]] = []
+    static_filters: list[tuple[int, int]] = []
+    restored: list[tuple[int, int]] = []
+    for owner_a, owner_b in sorted(owner_pairs):
+        if owner_a < 0:
+            static_filters.append((int(layout.representative_shapes[by_owner[owner_a][0]]), owner_b))
+        else:
+            body_filters.append((owner_a, owner_b))
+        for a in by_owner[owner_a]:
+            for b in by_owner[owner_b]:
+                if tuple(sorted((a, b))) not in excluded_set and _group_pair_allowed(
+                    int(slot_groups[a]), int(slot_groups[b])
+                ):
+                    restored.append((int(layout.representative_shapes[a]), int(layout.representative_shapes[b])))
+    return contype, affinity, body_filters, static_filters, restored
