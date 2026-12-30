@@ -159,6 +159,17 @@ def _copy_indexed_float_kernel(
 
 
 @wp.kernel(enable_backward=False)
+def _add_proxy_body_forces_kernel(
+    proxy_ids_global: wp.array[int],
+    src_ids: wp.array[int],
+    coupling_forces: wp.array[wp.spatial_vector],
+    body_forces: wp.array[wp.spatial_vector],
+):
+    i = wp.tid()
+    wp.atomic_add(body_forces, src_ids[i], coupling_forces[proxy_ids_global[i]])
+
+
+@wp.kernel(enable_backward=False)
 def _reset_aitken_state_kernel(
     initial_relaxation: float,
     relaxation: wp.array[float],
@@ -343,6 +354,7 @@ class SolverCoupledProxy(SolverCoupled):
         entry_joint_sets = {entry.name: {int(i) for i in entry.joints} for entry in entries}
 
         self._proxy_mappings = self._build_proxy_mappings(model, coupling, entry_body_sets)
+        self._coupling_body_wrenches: wp.array[wp.spatial_vector] | None = None
         self._proxy_particle_mappings = self._build_proxy_particle_mappings(
             model,
             coupling,
@@ -1042,6 +1054,34 @@ class SolverCoupledProxy(SolverCoupled):
         """Return the internally detected contacts for one proxy direction."""
         config = self._proxy_collision_configs.get((source, destination))
         return None if config is None else config.contacts
+
+    def get_coupling_body_wrenches(self) -> wp.array[wp.spatial_vector]:
+        """Return the proxy feedback wrench on each source body, summed over all proxy directions.
+
+        The wrenches are those the destination solvers' last step produced on the proxy bodies, after
+        relaxation. The coupled solver applies them to the source bodies on the source solver's next step.
+
+        Returns:
+            Wrenches ``(force, torque)`` [N, N·m] in world frame with the body's center of mass as
+            reference point, shape ``(body_count,)``, indexed by the model's body index, and zero for
+            bodies without a proxy and before the first step. The array is reused and overwritten by the
+            next call.
+        """
+        if self._coupling_body_wrenches is None:
+            self._coupling_body_wrenches = wp.zeros(
+                self.model.body_count, dtype=wp.spatial_vector, device=self.model.device
+            )
+        wrenches = self._coupling_body_wrenches
+        wrenches.zero_()
+        for mapping in self._proxy_mappings:
+            wp.launch(
+                _add_proxy_body_forces_kernel,
+                dim=mapping.src_ids.shape[0],
+                inputs=[mapping.proxy_ids_global, mapping.src_ids, mapping.coupling_forces],
+                outputs=[wrenches],
+                device=self.model.device,
+            )
+        return wrenches
 
     def get_proxy_collision_state(self) -> dict[tuple[str, str], int]:
         """Return host-side proxy collision cadence state for later restore."""

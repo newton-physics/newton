@@ -2937,6 +2937,22 @@ class SolverCoupled(SolverBase, CouplingInterface):
             return entry.state_1
         return entry.state_0
 
+    def get_coupling_body_wrenches(self) -> wp.array[wp.spatial_vector]:
+        """Return the wrench that the coupling put on each body in the last step.
+
+        This is the wrench a body received from the entries that do not own it: proxy feedback for
+        :class:`~newton.solvers.experimental.coupled.SolverCoupledProxy`, and the contacts between entries
+        for :class:`~newton.solvers.experimental.coupled.SolverCoupledADMM`. Contacts that an entry
+        resolves among its own bodies and shapes are not part of it.
+
+        Returns:
+            Wrenches ``(force, torque)`` [N, N·m] in world frame with the body's center of mass as
+            reference point, as in :attr:`State.body_f <newton.State.body_f>`. Shape ``(body_count,)``,
+            indexed by the model's body index and zero before the first step. The array is reused and
+            overwritten by the next call.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not report coupling wrenches.")
+
     def entry_contacts(self, name: str, contacts: Contacts | None) -> Contacts | None:
         """Return contacts filtered for a coupled entry's view, when possible.
 
