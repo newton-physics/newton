@@ -3,8 +3,10 @@
 
 import warp as wp
 
+from newton._src.geometry.kernels import triangle_closest_point
 from newton._src.sim import ShapeFrictionMode
 from newton._src.solvers.solver import contact_friction_mode
+from newton._src.solvers.style3d.collision.bvh.kernels import has_tet_vertex
 from newton._src.solvers.vbd.rigid_vbd_kernels import evaluate_body_particle_contact
 
 
@@ -30,6 +32,40 @@ def triangle_barycentric(A: wp.vec3, B: wp.vec3, C: wp.vec3, P: wp.vec3):
     u = (dot11 * dot02 - dot01 * dot12) * invDenom
     v = (dot00 * dot12 - dot01 * dot02) * invDenom
     return wp.vec3(u, v, 1.0 - u - v)
+
+
+@wp.func
+def _same_solid(component: wp.array[int], a: int, b: int, c: int, d: int):
+    root = component[a]
+    return root >= 0 and root == component[b] and root == component[c] and root == component[d]
+
+
+@wp.func
+def _owns_boundary_contact(
+    vid: int,
+    fid: int,
+    face: wp.vec3i,
+    bary: wp.vec3,
+    normal: wp.vec3,
+    pos: wp.array[wp.vec3],
+    triangles: wp.array2d[int],
+    candidates: wp.array2d[int],
+):
+    """Assign a shared edge or vertex to the lowest coplanar face ID, independent of BVH order."""
+    for j in range(candidates[0, vid]):
+        other = candidates[j + 1, vid]
+        if other >= fid:
+            continue
+        a, b, c = triangles[other, 0], triangles[other, 1], triangles[other, 2]
+        shared = bool(True)
+        for k in range(3):
+            if bary[k] > 1.0e-6 and face[k] != a and face[k] != b and face[k] != c:
+                shared = False
+        if shared:
+            other_normal = wp.normalize(wp.cross(pos[b] - pos[a], pos[c] - pos[a]))
+            if wp.length_sq(other_normal) > 0.0 and wp.length_sq(wp.cross(other_normal, normal)) <= 1.0e-12:
+                return False
+    return True
 
 
 @wp.kernel
@@ -128,6 +164,8 @@ def handle_vertex_triangle_contacts_kernel(
     thickness: float,
     stiff_factor: float,
     pos: wp.array[wp.vec3],
+    rest: wp.array[wp.vec3],
+    tet_component: wp.array[int],
     tri_indices: wp.array2d[int],
     broad_phase_vf: wp.array2d[int],
     static_diags: wp.array[float],
@@ -150,20 +188,45 @@ def handle_vertex_triangle_contacts_kernel(
         x1 = pos[face[0]]
         x2 = pos[face[1]]
         x3 = pos[face[2]]
-        tri_normal = triangle_normal(x1, x2, x3)
-        dist = wp.dot(x0 - x1, tri_normal)
-        p = x0 - tri_normal * dist
-        bary_coord = triangle_barycentric(x1, x2, x3, p)
-
-        if wp.abs(dist) > thickness:
-            continue
-        if bary_coord[0] < 0.0 or bary_coord[1] < 0.0 or bary_coord[2] < 0.0:
-            continue  # is outside triangle
+        limited_thickness = thickness
+        if has_tet_vertex(tet_component, vid, face[0], face[1], face[2]):
+            ab, ac, ap = x2 - x1, x3 - x1, x0 - x1
+            closest, bary_coord, _feature = triangle_closest_point(wp.vec3(0.0), ab, ac, ap)
+            dist = wp.length(ap - closest)
+            tri_normal = wp.normalize(wp.cross(ab, ac))
+            if dist >= thickness or wp.length_sq(tri_normal) == 0.0:
+                continue
+            if wp.min(bary_coord) <= 1.0e-6:
+                # An edge can also be closest when the plane projection is outside.
+                # Measure its tangential offset relative to the size of the face.
+                offset = wp.cross(ap - closest, tri_normal)
+                if wp.length_sq(offset) > 1.0e-12 * wp.max(wp.length_sq(ab), wp.length_sq(ac)):
+                    continue
+                if not _owns_boundary_contact(vid, fid, face, bary_coord, tri_normal, pos, tri_indices, broad_phase_vf):
+                    continue
+            if _same_solid(tet_component, vid, face[0], face[1], face[2]):
+                origin = rest[face[0]]
+                rest_ap = rest[vid] - origin
+                rest_point, _rest_bary, _rest_feature = triangle_closest_point(
+                    wp.vec3(0.0), rest[face[1]] - origin, rest[face[2]] - origin, rest_ap
+                )
+                limited_thickness = wp.min(thickness, wp.length(rest_ap - rest_point))
+                if dist >= limited_thickness:
+                    continue
+        else:
+            tri_normal = triangle_normal(x1, x2, x3)
+            signed_dist = wp.dot(x0 - x1, tri_normal)
+            dist = wp.abs(signed_dist)
+            bary_coord = triangle_barycentric(x1, x2, x3, x0 - tri_normal * signed_dist)
+            if dist > thickness or wp.min(bary_coord) < 0.0:
+                continue
 
         face_stiff = (static_diags[face[0]] + static_diags[face[1]] + static_diags[face[2]]) / 3.0
+        if vert_stiff + face_stiff <= 0.0:
+            continue
         stiff = stiff_factor * (vert_stiff * face_stiff) / (vert_stiff + face_stiff)
 
-        force = stiff * tri_normal * (thickness - wp.abs(dist)) * wp.sign(dist)
+        force = stiff * tri_normal * (limited_thickness - dist) * wp.sign(wp.dot(x0 - x1, tri_normal))
         hess = stiff * wp.outer(tri_normal, tri_normal)
 
         force0 += force
@@ -187,6 +250,8 @@ def handle_edge_edge_contacts_kernel(
     thickness: float,
     stiff_factor: float,
     pos: wp.array[wp.vec3],
+    rest: wp.array[wp.vec3],
+    tet_component: wp.array[int],
     edge_indices: wp.array2d[int],
     broad_phase_ee: wp.array2d[int],
     static_diags: wp.array[float],
@@ -212,9 +277,11 @@ def handle_edge_edge_contacts_kernel(
         idx = broad_phase_ee[i + 1, eid]
         edge1 = wp.vec4i(edge_indices[idx, 2], edge_indices[idx, 3], edge_indices[idx, 0], edge_indices[idx, 1])
         x2, x3 = pos[edge1[0]], pos[edge1[1]]
-        edge_edge_parallel_epsilon = wp.float32(1e-5)
-
-        st = wp.closest_point_edge_edge(x0, x1, x2, x3, edge_edge_parallel_epsilon)
+        # Warp compares epsilon with squared lengths. Keep small solid edges
+        # consistent with the BVH query and the undeformed geometry.
+        has_tet = has_tet_vertex(tet_component, edge0[0], edge0[1], edge1[0], edge1[1])
+        epsilon = 0.0 if has_tet else 1.0e-5
+        st = wp.closest_point_edge_edge(x0, x1, x2, x3, epsilon)
         s, t = st[0], st[1]
 
         if (s <= 0) or (s >= 1) or (t <= 0) or (t >= 1):
@@ -223,8 +290,13 @@ def handle_edge_edge_contacts_kernel(
         c1 = wp.lerp(x0, x1, s)
         c2 = wp.lerp(x2, x3, t)
         dir = c1 - c2
-        dist = wp.length(dir)
+        dist = st[2] if has_tet else wp.length(dir)
         limited_thickness = thickness
+        if has_tet and _same_solid(tet_component, edge0[0], edge0[1], edge1[0], edge1[1]):
+            rest_st = wp.closest_point_edge_edge(
+                rest[edge0[0]], rest[edge0[1]], rest[edge1[0]], rest[edge1[1]], epsilon
+            )
+            limited_thickness = wp.min(thickness, rest_st[2])
 
         len1 = wp.length(x2 - x3)
         avg_len = (len0 + len1) * 0.5
@@ -237,9 +309,13 @@ def handle_edge_edge_contacts_kernel(
         elif edge1[2] == edge0[1] or edge1[3] == edge0[1]:
             limited_thickness = wp.min(limited_thickness, avg_len * 0.5)
 
-        if 1e-6 < dist < limited_thickness:
+        min_dist = 1.0e-6 * avg_len if has_tet else 1.0e-6
+        if min_dist < dist < limited_thickness:
             stiff_1 = (static_diags[edge1[0]] + static_diags[edge1[1]]) / 2.0
-            stiff = stiff_factor * (stiff_0 * stiff_1) / (stiff_0 + stiff_1)
+            stiff_sum = stiff_0 + stiff_1
+            if stiff_sum <= 0.0:
+                continue
+            stiff = stiff_factor * (stiff_0 * stiff_1) / stiff_sum
 
             dir = wp.normalize(dir)
             force = stiff * dir * (limited_thickness - dist)

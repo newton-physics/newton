@@ -79,6 +79,48 @@ def add_bend_constraints_kernel(
 
 
 @wp.kernel
+def add_tet_constraints_kernel(
+    num_tet: int,
+    tet_indices: wp.array2d[int],
+    tet_stiffness: wp.array3d[float],
+    slots: wp.array3d[int],
+    # outputs
+    neighbors: wp.array2d[int],
+    neighbor_counts: wp.array[int],
+    nz_values: wp.array2d[float],
+    diags: wp.array[float],
+    overflow: wp.array[int],
+):
+    """Accumulate each tetrahedron's local stiffness into the sparse matrix."""
+    # Reserve the sparsity pattern before changing any values. Store the original
+    # row lengths on the diagonal of each local slot map for rollback.
+    for tet in range(num_tet):
+        for i in range(4):
+            row = tet_indices[tet, i]
+            slots[tet, i, i] = neighbor_counts[row]
+            for j in range(4):
+                if i != j:
+                    slots[tet, i, j] = add_connection(row, tet_indices[tet, j], neighbor_counts, neighbors, overflow)
+        if overflow[0] != 0:
+            for t in range(tet, -1, -1):
+                for k in range(3, -1, -1):
+                    row = tet_indices[t, k]
+                    start = slots[t, k, k]
+                    for slot in range(start, neighbor_counts[row]):
+                        neighbors[row, slot] = 0
+                    neighbor_counts[row] = start
+            return
+
+    for tet in range(num_tet):
+        for i in range(4):
+            row = tet_indices[tet, i]
+            diags[row] += tet_stiffness[tet, i, i]
+            for j in range(4):
+                if i != j:
+                    nz_values[row, slots[tet, i, j]] += tet_stiffness[tet, i, j]
+
+
+@wp.kernel
 def add_stretch_constraints_kernel(
     num_tri: int,
     tri_indices: wp.array2d[int],
@@ -143,22 +185,33 @@ def assemble_nz_ell_kernel(
 ########################################################################################################################
 
 
-def _compute_max_neighbors(num_verts, tri_indices, edge_indices):
-    """Count the unique target slots inserted by stretch and valid bending stencils."""
+def _stencil_connections(stencils, num_verts):
+    """Encode directed (row, column) pairs, excluding equal positions even if vertex IDs repeat."""
+    rows, cols = np.nonzero(~np.eye(stencils.shape[1], dtype=bool))
+    return (stencils[:, rows].astype(np.int64, copy=False) * num_verts + stencils[:, cols]).ravel()
+
+
+def _compute_max_neighbors(num_verts, tri_indices, edge_indices, tet_indices=None):
+    """Count the unique target slots inserted by surface and tetrahedral stencils."""
     pairs = []
-    for indices, width in ((tri_indices, 3), (edge_indices, 4)):
+    stencils_and_widths = [(tri_indices, 3), (edge_indices, 4)]
+    if tet_indices is not None:
+        stencils_and_widths.append((tet_indices, 4))
+    for indices, width in stencils_and_widths:
         stencils = np.asarray(indices, dtype=np.int64).reshape(-1, width)
-        if width == 4:
+        if indices is edge_indices:
             stencils = stencils[(stencils[:, 0] >= 0) & (stencils[:, 1] >= 0)]
         if len(stencils) == 0:
             continue
-        # Kernels exclude equal stencil positions, not equal vertex IDs.
-        rows, cols = np.nonzero(~np.eye(width, dtype=bool))
-        pairs.append((stencils[:, rows] * num_verts + stencils[:, cols]).ravel())
+        pairs.append(_stencil_connections(stencils, num_verts))
     if not pairs:
         return 0
     connections = np.unique(np.concatenate(pairs))
     return int(np.bincount(connections // num_verts).max(initial=0))
+
+
+class _PDMatrixOverflow(ValueError):
+    """Signal that assembly can be retried with more neighbor slots."""
 
 
 class PDMatrixBuilder:
@@ -173,11 +226,11 @@ class PDMatrixBuilder:
         self.neighbors = wp.zeros(shape=(num_verts, max_neighbor), dtype=wp.int32, device="cpu")
         self._overflow = wp.zeros(1, dtype=wp.int32, device="cpu")
 
-    def _check_overflow(self):
+    def _check_overflow(self, overflow=None):
         """Reject incomplete matrices instead of silently dropping connections."""
-        vertex = int(self._overflow.numpy()[0]) - 1
+        vertex = int((self._overflow if overflow is None else overflow).numpy()[0]) - 1
         if vertex >= 0:
-            raise ValueError(f"PD matrix capacity {self.max_neighbors} exceeded at vertex {vertex}.")
+            raise _PDMatrixOverflow(f"PD matrix capacity {self.max_neighbors} exceeded at vertex {vertex}.")
 
     def add_stretch_constraints(
         self,
@@ -225,9 +278,24 @@ class PDMatrixBuilder:
         edge_inds = np.array(edge_indices).reshape(-1, 4)
         edge_area = np.array(edge_rest_area)
         edge_prop = np.array(edge_bending_properties).reshape(-1, 2)
-        edge_stiff = edge_prop[:, 0] * (3.0 / edge_area)
-
         bend_cot = np.array(edge_bending_cot).reshape(-1, 4)
+        # Only interior edges with nonzero stiffness participate in the bending force.
+        active = (edge_inds[:, 0] >= 0) & (edge_inds[:, 1] >= 0) & (edge_prop[:, 0] != 0.0)
+        areas = edge_area[active]
+        cots = bend_cot[active]
+        if (
+            not np.all(np.isfinite(areas) & (areas > 0.0))
+            or not np.all(np.isfinite(cots))
+            or np.any(np.all(cots == 0.0, axis=1))
+        ):
+            raise ValueError(
+                "Style3D bending requires finite, positive edge_rest_area and valid edge_bending_cot data. "
+                "Use edge_ke=0.0 for soft meshes and grids without Style3D bending data."
+            )
+        edge_stiff = np.zeros(num_edge, dtype=np.float32)
+        edge_stiff[active] = edge_prop[active, 0] * (3.0 / areas)
+
+        bend_cot[~active] = 0.0
         bend_weight = np.zeros(shape=(num_edge, 4), dtype=np.float32)
 
         # Compute per-vertex weights using cotangent terms
@@ -255,6 +323,54 @@ class PDMatrixBuilder:
             device="cpu",
         )
         self._check_overflow()
+
+    def add_tet_constraints(self, tet_indices, tet_poses, tet_materials):
+        """Add the scalar operator of the projective tetrahedral energy.
+
+        Each spatial block is ``K_ij * I`` with
+        ``K_ij = V * (2 * mu + 3 * lambda) * grad(N_i).grad(N_j)``.
+        Consequently the existing float ELL matrix stores the complete operator.
+        The volume target has determinant one and matches the Lamé volume
+        response near rest.
+        """
+        indices = np.asarray(tet_indices, dtype=np.int32).reshape(-1, 4)
+        poses = np.asarray(tet_poses, dtype=np.float32).reshape(-1, 3, 3)
+        materials = np.asarray(tet_materials, dtype=np.float32).reshape(-1, 3)
+        num_tet = len(indices)
+        if not (num_tet == len(poses) == len(materials)):
+            raise ValueError("Tetrahedral indices, poses, and materials must have the same length.")
+        if num_tet == 0:
+            return
+
+        determinants = np.linalg.det(poses)
+        if np.any(~np.isfinite(determinants)) or np.any(determinants <= 0.0):
+            raise ValueError("Tetrahedral PD requires finite, positively oriented rest tetrahedra.")
+        if np.any(~np.isfinite(materials)) or np.any(materials < 0.0):
+            raise ValueError("Tetrahedral PD material coefficients must be finite and nonnegative.")
+        if np.any(indices < 0) or np.any(indices >= self.num_verts):
+            raise ValueError("Tetrahedral PD indices must reference existing particles.")
+
+        gradients = np.concatenate((-poses.sum(axis=1, keepdims=True), poses), axis=1)
+        volume = 1.0 / (6.0 * determinants)
+        weight = 2.0 * materials[:, 0] + 3.0 * materials[:, 1]
+        stiffness = (volume * weight)[:, None, None] * (gradients @ gradients.transpose(0, 2, 1))
+
+        # The kernel rolls back its reservations on overflow. Keep the error
+        # local so previously assembled entries remain usable after a failure.
+        overflow = wp.zeros(1, dtype=wp.int32, device="cpu")
+        wp.launch(
+            add_tet_constraints_kernel,
+            dim=1,
+            inputs=[
+                num_tet,
+                wp.array2d(indices, dtype=int, device="cpu"),
+                wp.array3d(stiffness, dtype=float, device="cpu"),
+                wp.empty((num_tet, 4, 4), dtype=int, device="cpu"),
+            ],
+            outputs=[self.neighbors, self.counts, self.values, self.diags, overflow],
+            device="cpu",
+        )
+        self._check_overflow(overflow)
 
     def finalize(self, device):
         """Assembles final sparse matrix in ELL format.

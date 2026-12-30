@@ -10,6 +10,13 @@ from newton._src.geometry.kernels import (
 
 
 @wp.func
+def has_tet_vertex(component: wp.array[int], a: int, b: int, c: int, d: int):
+    if not component:
+        return False
+    return component[a] >= 0 or component[b] >= 0 or component[c] >= 0 or component[d] >= 0
+
+
+@wp.func
 def line_intersects_aabb(v0: wp.vec3, v1: wp.vec3, lower: wp.vec3, upper: wp.vec3):
     # Slab method
     dir = v1 - v0
@@ -140,10 +147,14 @@ def triangle_vs_point_kernel(
     pos: wp.array[wp.vec3],
     tri_pos: wp.array[wp.vec3],
     tri_indices: wp.array2d[int],
+    excluded: wp.array[wp.bool],
     # outputs
     query_results: wp.array2d[int],
 ):
     vid = wp.tid()
+    if excluded and excluded[vid]:
+        query_results[0, vid] = 0
+        return
 
     x0 = pos[vid]
     lower = x0 - wp.vec3(query_radius)
@@ -182,6 +193,7 @@ def edge_vs_edge_kernel(
     test_edge_indices: wp.array2d[int],
     edge_pos: wp.array[wp.vec3],
     edge_indices: wp.array2d[int],
+    tet_component: wp.array[int],
     # outputs
     query_results: wp.array2d[int],
 ):
@@ -209,8 +221,8 @@ def edge_vs_edge_kernel(
             continue
 
         x2, x3 = edge_pos[v2], edge_pos[v3]
-        edge_edge_parallel_epsilon = wp.float32(1e-5)
-        st = wp.closest_point_edge_edge(x0, x1, x2, x3, edge_edge_parallel_epsilon)
+        epsilon = 0.0 if has_tet_vertex(tet_component, v0, v1, v2, v3) else 1.0e-5
+        st = wp.closest_point_edge_edge(x0, x1, x2, x3, epsilon)
         s = st[0]
         t = st[1]
         c1 = wp.lerp(x0, x1, s)
