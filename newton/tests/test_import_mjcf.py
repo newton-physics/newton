@@ -6071,6 +6071,35 @@ class TestImportMjcfSolverParams(unittest.TestCase):
                 solimplimit[joint3_qd_start, i], expected, places=4, msg=f"joint3 solimplimit[{i}] should be {expected}"
             )
 
+    def test_pgs_solver_name_imports(self):
+        """``solver="PGS"`` is MuJoCo's name for solver 0 and must not crash import."""
+        self.assertEqual(SolverMuJoCo._parse_solver("PGS"), 0)
+        self.assertEqual(SolverMuJoCo._parse_solver("pgs"), 0)
+        self.assertEqual(SolverMuJoCo._parse_solver("mjtSolver.mjSOL_PGS"), 0)
+        self.assertEqual(SolverMuJoCo._parse_solver("cg"), 1)
+        self.assertEqual(SolverMuJoCo._parse_solver("Newton"), 2)
+        self.assertEqual(SolverMuJoCo._parse_solver(0), 0)
+
+        mjcf = """
+        <mujoco>
+            <option solver="PGS"/>
+            <worldbody>
+                <body name="box" pos="0 0 1">
+                    <freejoint/>
+                    <geom type="box" size="0.1 0.1 0.1" mass="1"/>
+                </body>
+            </worldbody>
+        </mujoco>
+        """
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf)
+        model = builder.finalize()
+        self.assertEqual(int(model.mujoco.solver.numpy()[0]), 0)
+
+        numeric = newton.ModelBuilder()
+        numeric.add_mjcf(mjcf.replace('solver="PGS"', 'solver="0"'))
+        self.assertEqual(int(numeric.finalize().mujoco.solver.numpy()[0]), 0)
+
     def test_limit_margin_parsing(self):
         """Test importing limit_margin from MJCF."""
         mjcf = """
