@@ -2530,9 +2530,9 @@ class Model:
         )
         self.bvh_shape_count_enabled = int(num_enabled.numpy()[0])
         self.bvh_shape_world_transforms = wp.empty(shape_count, dtype=wp.transformf, device=device)
-        # Leaves of empty shapes stay in the BVH; ray queries read a copy masked per refit.
-        self._bvh_shape_active_leaves = wp.empty_like(self.bvh_shape_enabled)
         if self._has_variant_rows:
+            # Only variant rows need a separate leaf array to mask empty shapes on refit.
+            self._bvh_shape_active_leaves = wp.empty_like(self.bvh_shape_enabled)
             self._bvh_variant_bounds = wp.empty((self._variant_shape_count, 2), dtype=wp.vec3f, ndim=2, device=device)
             wp.launch_tiled(
                 kernel=compute_shape_local_bounds,
@@ -2546,6 +2546,8 @@ class Model:
                 ],
                 device=device,
             )
+        else:
+            self._bvh_shape_active_leaves = self.bvh_shape_enabled
 
         if self.bvh_shape_count_enabled == 0:
             # drop any BVH from a previous build, it would index stale shapes
@@ -2622,13 +2624,11 @@ class Model:
 
     def _mark_inactive_bvh_shapes(self) -> None:
         """Mark the BVH leaves of empty or transparent variant rows on the device, so it also works in CUDA graphs."""
+        if not self._has_variant_rows or self.bvh_shape_count_enabled == 0:
+            return
+
         from ..geometry.bvh import mark_inactive_bvh_shapes  # noqa: PLC0415
 
-        if self.bvh_shape_count_enabled == 0:
-            return
-        if not self._has_variant_rows:
-            wp.copy(self._bvh_shape_active_leaves, self.bvh_shape_enabled)
-            return
         wp.launch(
             mark_inactive_bvh_shapes,
             dim=self.bvh_shape_count_enabled,
