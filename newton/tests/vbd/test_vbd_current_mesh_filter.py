@@ -425,6 +425,8 @@ def test_body_candidate_overflow_preserves_reactions(test, device):
         solver._refresh_body_particle_contact_state(contacts, True)
     test.assertTrue(np.all(limited.body_particle_contact_counts.numpy() > 4))
     test.assertGreater(int(limited.body_particle_contact_overflow_max.numpy()[0]), 4)
+    # Lossless full-scan fallback is not a failure.
+    limited.check_failures(strict=True)
     full_buffers, limited_buffers = _buffers(model, contacts), _buffers(model, contacts)
     _evaluate(limited, state, contacts, True, limited_buffers)
     if device.is_cuda:

@@ -14,7 +14,7 @@ from ..utils.heightfield import (
 )
 from .contact_reduction import float_flip
 from .flags import ShapeFlags
-from .kernels import triangle_closest_point
+from .kernels import SoftContactOverflow, triangle_closest_point
 from .soft_contacts_sdf import _emit_soft_ef_contact, _shape_frames
 from .utils import WARP_DETERMINISM_OFF
 
@@ -164,6 +164,7 @@ def create_soft_heightfield_face_contacts(
     emit_large: bool,
     cells_per_task: int,
     soft_contact_max: wp.int32,
+    soft_contact_overflow: SoftContactOverflow,
     soft_contact_count: wp.array[wp.int32],
     soft_contact_tids: wp.array[wp.int32],
     soft_contact_particle: wp.array[wp.int32],
@@ -219,6 +220,7 @@ def create_soft_heightfield_face_contacts(
             tid,
             tid_base,
             soft_contact_max,
+            soft_contact_overflow,
             soft_contact_count,
             soft_contact_tids,
             soft_contact_particle,
@@ -305,7 +307,17 @@ def find_heightfield_task_contacts(
         task += wp.int64(grid_size)
 
 
-def launch_soft_heightfield_contacts(*, model, state, contacts, margin: float, device, face_pairs, tid_base: int):
+def launch_soft_heightfield_contacts(
+    *,
+    model,
+    state,
+    contacts,
+    margin: float,
+    device,
+    face_pairs,
+    tid_base: int,
+    soft_contact_overflow: SoftContactOverflow,
+):
     """Launch exact heightfield feature tests separately from the common SDF face kernel."""
     if len(face_pairs) == 0:
         return
@@ -341,7 +353,16 @@ def launch_soft_heightfield_contacts(*, model, state, contacts, margin: float, d
     wp.launch(
         create_soft_heightfield_face_contacts,
         dim=len(face_pairs),
-        inputs=[*inputs, tid_base, task_counts, winners, False, cells_per_task, contacts.soft_contact_max],
+        inputs=[
+            *inputs,
+            tid_base,
+            task_counts,
+            winners,
+            False,
+            cells_per_task,
+            contacts.soft_contact_max,
+            soft_contact_overflow,
+        ],
         outputs=outputs,
         device=device,
         block_dim=_HEIGHTFIELD_BLOCK_DIM,
@@ -363,7 +384,16 @@ def launch_soft_heightfield_contacts(*, model, state, contacts, margin: float, d
     wp.launch(
         create_soft_heightfield_face_contacts,
         dim=len(face_pairs),
-        inputs=[*inputs, tid_base, task_counts, winners, True, cells_per_task, contacts.soft_contact_max],
+        inputs=[
+            *inputs,
+            tid_base,
+            task_counts,
+            winners,
+            True,
+            cells_per_task,
+            contacts.soft_contact_max,
+            soft_contact_overflow,
+        ],
         outputs=outputs,
         device=device,
         block_dim=_HEIGHTFIELD_BLOCK_DIM,

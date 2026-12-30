@@ -3984,11 +3984,15 @@ def build_body_body_contact_lists(
     shape_body: wp.array[wp.int32],
     body_inv_mass_effective: wp.array[float],
     body_colors: wp.array[wp.int32],
+    body_world: wp.array[wp.int32],
+    world_count: int,
     body_contact_buffer_pre_alloc: int,
+    overflow_flag: wp.uint32,
     body_contact_counts: wp.array[wp.int32],
     body_contact_indices: wp.array[wp.int32],
     body_contact_bodies: wp.array[wp.vec3i],
     body_contact_overflow_max: wp.array[wp.int32],
+    failure_flags: wp.array[wp.uint32],
 ):
     """
     Build per-body contact lists for body-centric per-color contact evaluation.
@@ -3997,7 +4001,7 @@ def build_body_body_contact_lists(
     mass > 0); static/kinematic bodies are skipped since VBD never moves them.
     Each entry also stores the contact's two body indices and whether both are
     dynamic bodies of one color, so the per-body walk needs no shape or body lookup.
-    Overflow is tracked in body_contact_overflow_max for diagnostics.
+    Overflow is tracked in body_contact_overflow_max and per-world failure_flags.
     """
     t_id = wp.tid()
     if t_id >= rigid_contact_count[0]:
@@ -4022,6 +4026,9 @@ def build_body_body_contact_lists(
             body_contact_bodies[b0 * body_contact_buffer_pre_alloc + idx] = entry
         else:
             wp.atomic_max(body_contact_overflow_max, 0, idx + 1)
+            if failure_flags:
+                w0 = body_world[b0]
+                wp.atomic_or(failure_flags, wp.where(w0 < 0, world_count, w0), overflow_flag)
 
     if b1 >= 0 and body_inv_mass_effective[b1] > 0.0:
         idx = wp.atomic_add(body_contact_counts, b1, 1)
@@ -4030,6 +4037,9 @@ def build_body_body_contact_lists(
             body_contact_bodies[b1 * body_contact_buffer_pre_alloc + idx] = entry
         else:
             wp.atomic_max(body_contact_overflow_max, 0, idx + 1)
+            if failure_flags:
+                w1 = body_world[b1]
+                wp.atomic_or(failure_flags, wp.where(w1 < 0, world_count, w1), overflow_flag)
 
 
 @wp.kernel

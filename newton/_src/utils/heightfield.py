@@ -597,6 +597,7 @@ def heightfield_vs_convex_midphase(
         )
         padding = _CELL_REJECT_PADDING + _CELL_REJECT_ROUNDOFF * scale
         can_reject = wp.isfinite(aabb_lower[2]) and wp.isfinite(padding)
+    overflowed = bool(False)
     for r in range(row_min, row_max + 1):
         for c in range(col_min, col_max + 1):
             if can_reject and _heightfield_cell_below_query(aabb_lower[2], padding, hfd, elevation_data, r, c):
@@ -609,3 +610,6 @@ def heightfield_vs_convex_midphase(
                 if out_idx < triangle_pairs.shape[0]:
                     triangle_pairs[out_idx] = wp.vec3i(hfield_shape, other_shape, tri_idx)
                     triangle_pair_indices[out_idx] = pair_index
+                else:
+                    overflowed = True
+    return overflowed

@@ -24,7 +24,13 @@ import warp as wp
 from ..utils.mesh import MeshAdjacencyData, get_vertex_adjacent_face_id_order, get_vertex_num_adjacent_faces
 from .collision_core import transform_normal_with_scale
 from .flags import MeshSignMethod, ParticleFlags, ShapeFlags
-from .kernels import mesh_query_point_sign, resolve_mesh_sign_method, triangle_closest_point
+from .kernels import (
+    SoftContactOverflow,
+    mesh_query_point_sign,
+    record_soft_contact_overflow,
+    resolve_mesh_sign_method,
+    triangle_closest_point,
+)
 from .soft_contacts_sdf import _shape_frames
 from .tri_mesh_collision import TriMeshCollisionDetector
 from .types import GeoType
@@ -510,7 +516,9 @@ def _append_mesh_contact(
     soft_feature: wp.int32,
     rigid_shape: wp.int32,
     rigid_feature: wp.int32,
+    soft_particle: wp.int32,
     contact_max: wp.int32,
+    soft_contact_overflow: SoftContactOverflow,
     contact_count: wp.array[wp.int64],
     features: wp.array[wp.vec3i],
     contact_shapes: wp.array[int],
@@ -521,6 +529,7 @@ def _append_mesh_contact(
         features[index] = wp.vec3i(family, soft_feature, rigid_feature)
         contact_shapes[index] = rigid_shape
         return wp.int32(index)
+    record_soft_contact_overflow(soft_particle, rigid_shape, soft_contact_overflow)
     return -1
 
 
@@ -612,6 +621,7 @@ def _detect_mesh_vertex_contacts(
     shape_margin: wp.array[float],
     gap: float,
     contact_max: wp.int32,
+    soft_contact_overflow: SoftContactOverflow,
     contact_count: wp.array[wp.int64],
     features: wp.array[wp.vec3i],
     contact_shapes: wp.array[int],
@@ -665,7 +675,9 @@ def _detect_mesh_vertex_contacts(
             particle_index,
             shape_index,
             recovery_face,
+            particle_index,
             contact_max,
+            soft_contact_overflow,
             contact_count,
             features,
             contact_shapes,
@@ -687,7 +699,9 @@ def _detect_mesh_vertex_contacts(
                 particle_index,
                 shape_index,
                 face,
+                particle_index,
                 contact_max,
+                soft_contact_overflow,
                 contact_count,
                 features,
                 contact_shapes,
@@ -715,6 +729,7 @@ def _detect_mesh_face_contacts(
     gap: float,
     max_particle_radius: float,
     contact_max: wp.int32,
+    soft_contact_overflow: SoftContactOverflow,
     face_offsets: wp.array[int],
     vertex_spans: wp.array[wp.vec3i],
     edge_spans: wp.array[wp.vec3i],
@@ -798,7 +813,9 @@ def _detect_mesh_face_contacts(
                         tri_index,
                         shape_index,
                         tid,
+                        t0,
                         contact_max,
+                        soft_contact_overflow,
                         contact_count,
                         features,
                         contact_shapes,
@@ -826,6 +843,7 @@ def _detect_mesh_edge_contacts(
     gap: float,
     max_particle_radius: float,
     contact_max: wp.int32,
+    soft_contact_overflow: SoftContactOverflow,
     face_offsets: wp.array[int],
     vertex_spans: wp.array[wp.vec3i],
     edge_spans: wp.array[wp.vec3i],
@@ -913,7 +931,9 @@ def _detect_mesh_edge_contacts(
                         edge_index,
                         shape_index,
                         tid,
+                        sv0,
                         contact_max,
+                        soft_contact_overflow,
                         contact_count,
                         features,
                         contact_shapes,
@@ -938,6 +958,7 @@ def _detect_mesh_edge_penetrations(
     bvh_edges_group_roots: wp.array[wp.int32],
     world_count: wp.int32,
     contact_max: wp.int32,
+    soft_contact_overflow: SoftContactOverflow,
     face_offsets: wp.array[int],
     vertex_spans: wp.array[wp.vec3i],
     edge_spans: wp.array[wp.vec3i],
@@ -1028,7 +1049,9 @@ def _detect_mesh_edge_penetrations(
                         edge_index,
                         shape_index,
                         tid,
+                        sv0,
                         contact_max,
+                        soft_contact_overflow,
                         contact_count,
                         features,
                         contact_shapes,
@@ -1307,7 +1330,14 @@ class MeshContactSorter:
 
 
 def launch_soft_mesh_contacts(
-    *, model: Model, state: State, contacts: Contacts, gap: float, data, sorter: MeshContactSorter | None = None
+    *,
+    model: Model,
+    state: State,
+    contacts: Contacts,
+    gap: float,
+    data,
+    soft_contact_overflow: SoftContactOverflow,
+    sorter: MeshContactSorter | None = None,
 ):
     """Append mesh contacts and evaluate geometry in final slot order."""
     device = model.device
@@ -1385,6 +1415,7 @@ def launch_soft_mesh_contacts(
                 model.shape_margin,
                 gap,
                 contact_max,
+                soft_contact_overflow,
             ],
             outputs=[contact_count, features, contact_shapes],
             device=device,
@@ -1410,6 +1441,7 @@ def launch_soft_mesh_contacts(
                 gap,
                 max_particle_radius,
                 contact_max,
+                soft_contact_overflow,
                 *cone_args,
             ],
             outputs=[contact_count, features, contact_shapes],
@@ -1436,6 +1468,7 @@ def launch_soft_mesh_contacts(
                 gap,
                 max_particle_radius,
                 contact_max,
+                soft_contact_overflow,
                 *cone_args,
             ],
             outputs=[contact_count, features, contact_shapes],
@@ -1459,6 +1492,7 @@ def launch_soft_mesh_contacts(
                 detector.bvh_edges_group_roots,
                 model.world_count,
                 contact_max,
+                soft_contact_overflow,
                 *data.adjacency[:3],
             ],
             outputs=[contact_count, features, params, contact_shapes],

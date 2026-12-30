@@ -53,6 +53,7 @@ from .contact_reduction_global import (
     is_contact_already_exported,
     make_contact_key,
     make_contact_value,
+    record_reducer_overflow,
     reduction_update_slot,
     unpack_contact_id,
 )
@@ -320,6 +321,7 @@ def _register_voxel_contact(
         )
     else:
         wp.atomic_add(reducer_data.ht_insert_failures, 0, 1)
+        record_reducer_overflow(shape_a, shape_b, reducer_data)
 
 
 # =============================================================================
@@ -413,6 +415,7 @@ def _register_hydroelastic_normal_bins_kernel(
         reducer_data.contact_nbin_entry[contact_id] = entry_idx
         if entry_idx < 0:
             wp.atomic_add(reducer_data.ht_insert_failures, 0, 1)
+            record_reducer_overflow(pair[0], pair[1], reducer_data)
 
 
 def _create_unreduced_aggregate_kernel(mantissa_bits: int):
@@ -743,6 +746,7 @@ def get_reduce_hydroelastic_contacts_kernel(deterministic: bool = False, contact
                         wp.atomic_add(agg_moment_unreduced, entry_idx, area_i * p_i * lever)
             elif not wp.static(deterministic):
                 wp.atomic_add(reducer_data.ht_insert_failures, 0, 1)
+                record_reducer_overflow(shape_a, shape_b, reducer_data)
 
             # === Part 2: Voxel-based reduction ===
             voxel_res = shape_voxel_resolution[shape_b]

@@ -154,10 +154,8 @@ class SolverKaminoImpl(SolverBase):
                 f"Invalid solver config: Expected a `SolverKaminoImpl.Config` instance, but got {type(config)}."
             )
 
-        # First initialize the base solver
-        # NOTE: Although we pass the model here, we will re-assign it below
-        # since currently Kamino defines its own :class`ModelKamino` class.
-        super().__init__(model=model)
+        # SolverBase expects a newton.Model; Kamino's own model is kept in self._model.
+        super().__init__(model=model._model)
         self._model = model
 
         # If no explicit config is provided, attempt to create a config

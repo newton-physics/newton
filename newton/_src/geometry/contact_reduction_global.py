@@ -838,6 +838,31 @@ class GlobalContactReducerData:
     # non-deterministic contact_id.  The value is the contact_id width of
     # the deterministic packing (see deterministic_contact_id_bits).
     deterministic: int
+    # Per-world overflow attribution. Empty failure_flags disables recording.
+    shape_world: wp.array[int]
+    world_count: int
+    failure_flags: wp.array[wp.uint32]
+    reduction_overflow_flag: wp.uint32
+
+
+@wp.func
+def record_reducer_overflow(shape_a: int, shape_b: int, reducer_data: GlobalContactReducerData):
+    """Latch the contact-reduction overflow flag in the world slot(s) of a dropped shape pair."""
+    if reducer_data.failure_flags.shape[0] <= 0:
+        return
+    world_a = reducer_data.shape_world[shape_a]
+    world_b = reducer_data.shape_world[shape_b]
+    overflow_flag = reducer_data.reduction_overflow_flag
+    if world_a >= 0 and world_b >= 0:
+        wp.atomic_or(reducer_data.failure_flags, world_a, overflow_flag)
+        if world_b != world_a:
+            wp.atomic_or(reducer_data.failure_flags, world_b, overflow_flag)
+    elif world_a >= 0:
+        wp.atomic_or(reducer_data.failure_flags, world_a, overflow_flag)
+    elif world_b >= 0:
+        wp.atomic_or(reducer_data.failure_flags, world_b, overflow_flag)
+    else:
+        wp.atomic_or(reducer_data.failure_flags, reducer_data.world_count, overflow_flag)
 
 
 @wp.kernel(enable_backward=False)
@@ -1417,6 +1442,7 @@ def export_contact_to_buffer(
             # Undo the reservation because no buffer slot was available.
             wp.atomic_add(reducer_data.contact_count, 0, -1)
             wp.atomic_add(reducer_data.buffer_overflows, 0, 1)
+            record_reducer_overflow(shape_a, shape_b, reducer_data)
             return -1
         # A successful reuse is not a dropped contact.
         wp.atomic_add(reducer_data.contact_count, 0, -1)
@@ -1508,6 +1534,7 @@ def reduce_contact_in_hashtable(
         )
     else:
         wp.atomic_add(reducer_data.ht_insert_failures, 0, 1)
+        record_reducer_overflow(shape_a, shape_b, reducer_data)
 
     # === Part 2: Voxel-based reduction (deepest contact per voxel) ===
     # Transform contact position from world space to shape_a's local space
@@ -1536,6 +1563,7 @@ def reduce_contact_in_hashtable(
         reduction_update_slot(voxel_entry_idx, voxel_local_slot, voxel_value, reducer_data.ht_values, ht_capacity)
     else:
         wp.atomic_add(reducer_data.ht_insert_failures, 0, 1)
+        record_reducer_overflow(shape_a, shape_b, reducer_data)
 
 
 @wp.func
@@ -1693,6 +1721,7 @@ def export_and_reduce_contact_centered(
         )
     else:
         wp.atomic_add(reducer_data.ht_insert_failures, 0, 1)
+        record_reducer_overflow(shape_a, shape_b, reducer_data)
 
     # Deferred voxel entry lookup for contacts that won via normal bin
     if voxel_entry_idx < 0:
@@ -1702,6 +1731,7 @@ def export_and_reduce_contact_centered(
         reduction_update_slot(voxel_entry_idx, voxel_local_slot, voxel_value, reducer_data.ht_values, ht_capacity)
     else:
         wp.atomic_add(reducer_data.ht_insert_failures, 0, 1)
+        record_reducer_overflow(shape_a, shape_b, reducer_data)
 
     return contact_id
 
@@ -1790,6 +1820,7 @@ def _export_and_reduce_contact_centered_two_spatial_depths(
                 might_win = True
     else:
         wp.atomic_add(reducer_data.ht_insert_failures, 0, 1)
+        record_reducer_overflow(shape_a, shape_b, reducer_data)
         if voxel_entry_idx >= 0:
             if deterministic != 0:
                 voxel_probe = _make_preprune_probe_det(-depth, fingerprint, deterministic)
@@ -1965,6 +1996,7 @@ def _export_and_reduce_contact_centered_two_spatial_depths(
                 )
         else:
             wp.atomic_add(reducer_data.ht_insert_failures, 0, 1)
+            record_reducer_overflow(shape_a, shape_b, reducer_data)
             if voxel_only:
                 reclaim_contact_id(contact_id, reducer_data)
                 return -1
@@ -2073,6 +2105,7 @@ def export_and_reduce_predictive_contact(
     entry_idx = hashtable_find_or_insert(key, reducer_data.ht_keys, reducer_data.ht_active_slots)
     if entry_idx < 0:
         wp.atomic_add(reducer_data.ht_insert_failures, 0, 1)
+        record_reducer_overflow(shape_a, shape_b, reducer_data)
         return -1
 
     clearance_score = -clearance
@@ -2542,6 +2575,7 @@ def stage_contact_in_reducer(
         return
     if output_index >= reducer_data.capacity:
         wp.atomic_add(reducer_data.buffer_overflows, 0, 1)
+        record_reducer_overflow(contact_data.shape_a, contact_data.shape_b, reducer_data)
         return
     contact_id = output_index + 1  # ID zero is reserved.
     pos = contact_data.contact_point_center

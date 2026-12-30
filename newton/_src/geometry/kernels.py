@@ -811,6 +811,34 @@ def counter_increment_replay(
     return -1
 
 
+@wp.struct
+class SoftContactOverflow:
+    """Per-world soft-contact overflow attribution. Empty ``failure_flags`` disables recording."""
+
+    particle_world: wp.array[wp.int32]
+    shape_world: wp.array[wp.int32]
+    world_count: int
+    failure_flags: wp.array[wp.uint32]
+    flag: wp.uint32
+
+
+@wp.func
+def record_soft_contact_overflow(particle_index: int, shape_index: int, overflow: SoftContactOverflow):
+    """Latch the soft-contact overflow flag in the world slot of a dropped contact."""
+    if overflow.failure_flags.shape[0] <= 0:
+        return
+    world = overflow.particle_world[particle_index]
+    if world < 0:
+        world = overflow.shape_world[shape_index]
+    wp.atomic_or(overflow.failure_flags, wp.where(world < 0, overflow.world_count, world), overflow.flag)
+
+
+@wp.func_replay(record_soft_contact_overflow)
+def record_soft_contact_overflow_replay(particle_index: int, shape_index: int, overflow: SoftContactOverflow):
+    # Tape replay must not set flags again after they were cleared.
+    pass
+
+
 @wp.func
 def closest_point_heightfield(
     hfd: HeightfieldData,
@@ -877,6 +905,7 @@ def create_soft_contacts(
     heightfield_data: wp.array[HeightfieldData],
     heightfield_elevations: wp.array[wp.float32],
     exact_heightfield: bool,
+    soft_contact_overflow: SoftContactOverflow,
     # outputs
     soft_contact_count: wp.array[int],
     soft_contact_particle: wp.array[int],
@@ -1042,6 +1071,8 @@ def create_soft_contacts(
             soft_contact_indices[index] = wp.vec3i(particle_index, -1, -1)
             soft_contact_barycentric[index] = wp.vec3(1.0, 0.0, 0.0)
             soft_contact_normal[index] = world_normal
+        else:
+            record_soft_contact_overflow(particle_index, shape_index, soft_contact_overflow)
 
 
 # --------------------------------------
@@ -1185,6 +1216,7 @@ def vertex_triangle_collision_detection_kernel(
     vertex_triangle_filtering_list: wp.array[wp.int32],
     vertex_triangle_filtering_list_offsets: wp.array[wp.int32],
     min_distance_filtering_ref_pos: wp.array[wp.vec3],
+    self_contact_overflow_flag: wp.uint32,
     # outputs
     vertex_colliding_triangles: wp.array[wp.int32],
     vertex_colliding_triangles_count: wp.array[wp.int32],
@@ -1193,6 +1225,7 @@ def vertex_triangle_collision_detection_kernel(
     triangle_colliding_vertices_count: wp.array[wp.int32],
     triangle_colliding_vertices_min_dist: wp.array[float],
     resize_flags: wp.array[wp.int32],
+    failure_flags: wp.array[wp.uint32],
 ):
     """
     This function applies discrete collision detection between vertices and triangles. It uses pre-allocated spaces to
@@ -1320,6 +1353,9 @@ def vertex_triangle_collision_detection_kernel(
                         vertex_colliding_triangles[2 * (vertex_buffer_offset + vertex_num_collisions) + 1] = tri_index
                     else:
                         resize_flags[VERTEX_COLLISION_BUFFER_OVERFLOW_INDEX] = 1
+                        if failure_flags:
+                            vw = particle_world[v_index]
+                            wp.atomic_or(failure_flags, wp.where(vw < 0, world_count, vw), self_contact_overflow_flag)
 
                     vertex_num_collisions = vertex_num_collisions + 1
 
@@ -1334,6 +1370,11 @@ def vertex_triangle_collision_detection_kernel(
                             triangle_colliding_vertices[tri_buffer_offset + tri_num_collisions] = v_index
                         else:
                             resize_flags[TRI_COLLISION_BUFFER_OVERFLOW_INDEX] = 1
+                            if failure_flags:
+                                vw = particle_world[v_index]
+                                wp.atomic_or(
+                                    failure_flags, wp.where(vw < 0, world_count, vw), self_contact_overflow_flag
+                                )
 
     vertex_colliding_triangles_count[v_index] = vertex_num_collisions
     vertex_colliding_triangles_min_dist[v_index] = min_dis_to_tris
@@ -1355,11 +1396,13 @@ def edge_colliding_edges_detection_kernel(
     edge_filtering_list: wp.array[wp.int32],
     edge_filtering_list_offsets: wp.array[wp.int32],
     min_distance_filtering_ref_pos: wp.array[wp.vec3],
+    self_contact_overflow_flag: wp.uint32,
     # outputs
     edge_colliding_edges: wp.array[wp.int32],
     edge_colliding_edges_count: wp.array[wp.int32],
     edge_colliding_edges_min_dist: wp.array[float],
     resize_flags: wp.array[wp.int32],
+    failure_flags: wp.array[wp.uint32],
 ):
     """
     bvh_id: the bvh id you want to do collision detection on
@@ -1475,6 +1518,12 @@ def edge_colliding_edges_detection_kernel(
                         edge_colliding_edges[2 * (edge_buffer_offset + edge_num_collisions) + 1] = colliding_edge_index
                     else:
                         resize_flags[EDGE_COLLISION_BUFFER_OVERFLOW_INDEX] = 1
+                        if failure_flags:
+                            wp.atomic_or(
+                                failure_flags,
+                                wp.where(edge_world < 0, world_count, edge_world),
+                                self_contact_overflow_flag,
+                            )
 
                     edge_num_collisions = edge_num_collisions + 1
 

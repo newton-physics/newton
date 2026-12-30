@@ -373,9 +373,10 @@ class TestSolverObservableFields(unittest.TestCase):
     def test_empty_request_does_not_allocate(self):
         """Return an owned empty container without allocating arrays or requiring contacts."""
         solver = self.make_solver(self.model)
+        unsupported_solver = SolverBase(self.model)
         with patch("newton._src.solvers.solver.wp.zeros", side_effect=AssertionError("unexpected allocation")):
             observables = solver.observables(kinds=set())
-            unsupported = SolverBase(self.model).observables(kinds=set())
+            unsupported = unsupported_solver.observables(kinds=set())
         self.assertEqual(unsupported.kinds, frozenset())
         self.assertIs(unsupported.model, self.model)
         self.assertIs(observables.model, self.model)

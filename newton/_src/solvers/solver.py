@@ -16,6 +16,7 @@ from typing import Any, ClassVar
 import numpy as np
 import warp as wp
 
+from ..core.failure_flags import FailureFlagSpec, check_failure_flags, clear_failure_flags
 from ..core.reset import normalize_reset_world_mask
 from ..exceptions import NewtonWarning
 from ..geometry import ParticleFlags
@@ -754,6 +755,8 @@ class SolverBase:
     Query :attr:`supported_observables` for the capabilities of an instance.
     """
 
+    _FAILURE_FLAG_SPECS: ClassVar[tuple[FailureFlagSpec, ...]] = ()
+
     def __init__(
         self,
         model: Model,
@@ -777,6 +780,7 @@ class SolverBase:
                 slots retain their defaults.
         """
         self.model = model
+        self._failure_flags: wp.array[wp.uint32] = wp.zeros(model.world_count + 1, dtype=wp.uint32, device=model.device)
         self._particle_qd_force_work: wp.array[wp.vec3] | None = None
         self._module_options: dict[Any, dict[str, Any]] = {}
         self._applied_module_options_revision = -1
@@ -1158,6 +1162,59 @@ class SolverBase:
         )
 
     @property
+    def failure_flags(self) -> wp.array[wp.uint32]:
+        """Per-world latched runtime failure bitmask on the solver device, shape ``(world_count + 1,)``.
+
+        Local worlds occupy entries ``0 .. world_count - 1`` and global entities
+        (world ``-1``) occupy the final entry ``world_count``. Bits are OR-latched
+        across steps (including inside CUDA graphs) until cleared by :meth:`reset`,
+        :meth:`check_failures` with ``clear=True``, or ``failure_flags.zero_()``.
+        """
+        return self._failure_flags
+
+    def _clear_failure_flags(self, world_mask: wp.array[wp.bool] | None = None) -> None:
+        """Clear latched failure flags on this solver and any owned collision pipeline."""
+        clear_failure_flags(self._failure_flags, world_mask)
+        if self.collision_pipeline is not None:
+            clear_failure_flags(self.collision_pipeline._failure_flags, world_mask)
+
+    def check_failures(self, *, strict: bool = False, clear: bool = False) -> None:
+        """Warn or raise on the host if any failures were recorded in :attr:`failure_flags`.
+
+        When the solver owns a :attr:`collision_pipeline`, also checks the
+        pipeline's :attr:`~newton.CollisionPipeline.failure_flags`.
+        Synchronizes with the device and must be called outside graph capture.
+
+        Args:
+            strict: When ``True``, raise :class:`RuntimeError` for any set flag
+                instead of emitting :class:`~newton.NewtonWarning` for
+                warning-only flags.
+            clear: When ``True``, zero :attr:`failure_flags` (and any owned
+                pipeline's ``failure_flags``) after reading.
+
+        Raises:
+            RuntimeError: If called during graph capture, if a flag configured
+                to raise by default is set, or if ``strict=True`` and any flag
+                is set.
+        """
+        if self._failure_flags.device.is_capturing:
+            raise RuntimeError(f"{type(self).__name__}.check_failures() must run outside graph capture.")
+        if self.collision_pipeline is not None:
+            try:
+                self.collision_pipeline.check_failures(strict=strict, clear=clear)
+            except RuntimeError:
+                if clear:
+                    clear_failure_flags(self._failure_flags)
+                raise
+        check_failure_flags(
+            self._failure_flags,
+            type(self)._FAILURE_FLAG_SPECS,
+            owner_name=type(self).__name__,
+            strict=strict,
+            clear=clear,
+        )
+
+    @property
     def device(self) -> wp.Device:
         """
         Get the device used by the solver.
@@ -1423,7 +1480,8 @@ class SolverBase:
                 which state attributes need to be reset.  If ``None``, all
                 state attributes are reset.
         """
-        self._normalize_reset_world_mask(world_mask)
+        world_mask = self._normalize_reset_world_mask(world_mask)
+        self._clear_failure_flags(world_mask)
 
     supports_body_pair_reduced_contacts: bool = True
     """Whether this solver accepts the collision pipeline's body-pair-reduced contacts.

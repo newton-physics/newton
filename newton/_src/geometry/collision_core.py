@@ -645,9 +645,6 @@ def create_find_contacts(
                 directional seeds and vertex adjacency.
             writer_data: Data structure for contact writer
         """
-        if writer_data.contact_count[0] >= writer_data.contact_max:
-            return
-
         # Convert infinite planes to cube proxies for GJK/MPR compatibility
         # Use the OTHER object's radius to properly size the cube
         # Only convert if it's an infinite plane (finite planes can be handled normally)
@@ -979,7 +976,7 @@ def mesh_vs_convex_midphase_thread(
     non_mesh_center: wp.vec3,
     triangle_pairs: wp.array[wp.vec3i],
     triangle_pairs_count: wp.array[int],
-) -> bool:
+) -> int:
     """Find the triangles of :func:`mesh_vs_convex_midphase` with one thread per pair.
 
     Many queries that each overlap few triangles are bound by BVH traversal
@@ -990,7 +987,7 @@ def mesh_vs_convex_midphase_thread(
     The caller then runs the pair with :func:`mesh_vs_convex_midphase`.
 
     Returns:
-        Whether the pair was deferred without emitting triangles.
+        0 on success, 1 if the pair was deferred without emitting triangles, or 2 if ``triangle_pairs`` overflowed.
     """
     # The serial bounds equal the tiled ones (min and max are order independent).
     aabb_lower, aabb_upper, center_in_bvh = _compute_mesh_vs_convex_query_aabb(
@@ -1012,10 +1009,10 @@ def mesh_vs_convex_midphase_thread(
     while wp.mesh_query_aabb_next(query, tri_index):
         visited += 1
         if visited > MIDPHASE_THREAD_VISIT_LIMIT:
-            return True
+            return int(1)
         if _mesh_triangle_is_front_facing_local(mesh_id, center_in_bvh, tri_index):
             if found_count == wp.static(MIDPHASE_THREAD_TRIANGLE_LIMIT):
-                return True
+                return int(1)
             found[found_count] = tri_index
             found_count += 1
     if found_count > 0:
@@ -1023,7 +1020,9 @@ def mesh_vs_convex_midphase_thread(
         for k in range(found_count):
             if start + k < triangle_pairs.shape[0]:
                 triangle_pairs[start + k] = wp.vec3i(mesh_shape, non_mesh_shape, found[k])
-    return False
+        if start + found_count > triangle_pairs.shape[0]:
+            return int(2)
+    return int(0)
 
 
 @wp.func
@@ -1115,6 +1114,7 @@ def mesh_vs_convex_midphase(
     # Query mesh BVH for overlapping triangles in mesh local space using tiled version
     query = wp.tile_mesh_query_aabb(mesh_id, aabb_lower, aabb_upper)
 
+    overflowed = bool(False)
     while wp.tile_query_valid(query):
         result_tile = wp.tile_mesh_query_aabb_next(query)
         tri_index = wp.untile(result_tile)
@@ -1126,6 +1126,9 @@ def mesh_vs_convex_midphase(
             out_idx = wp.atomic_add(triangle_pairs_count, 0, 1)
             if out_idx < triangle_pairs.shape[0]:
                 triangle_pairs[out_idx] = wp.vec3i(mesh_shape, non_mesh_shape, tri_index)
+            else:
+                overflowed = True
+    return overflowed
 
 
 @wp.func

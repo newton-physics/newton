@@ -94,6 +94,8 @@ def test_pipeline_flags_dropped_reduction_candidates(test, device):
     test.assertEqual(int(reducer.ht_insert_failures.numpy()[0]), 0)
     test.assertEqual(int(reducer.buffer_overflows.numpy()[0]), 2)
     test.assertEqual(int(contacts._reduction_overflow.numpy()[0]), 1)
+    red_bit = int(newton.CollisionPipeline.FailureFlags.CONTACT_REDUCTION_CAPACITY)
+    np.testing.assert_array_equal(pipeline.failure_flags.numpy(), np.array([0, red_bit], dtype=np.uint32))
     # Which candidates are dropped depends on the order of the device's atomic allocations,
     # and the reduced set may or may not change, so the count is only bounded.
     count = int(contacts.rigid_contact_count.numpy()[0])
@@ -108,6 +110,11 @@ def test_pipeline_flags_dropped_reduction_candidates(test, device):
     pipeline.collide(separated, contacts)
     test.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 0)
     test.assertEqual(int(contacts._reduction_overflow.numpy()[0]), 0)
+    # failure_flags stays latched across the clean pass until cleared.
+    with test.assertRaises(RuntimeError) as exc:
+        pipeline.check_failures(strict=True, clear=True)
+    test.assertIn("CONTACT_REDUCTION_CAPACITY", str(exc.exception))
+    pipeline.check_failures(strict=True)
 
     # Contacts.clear() also resets the flag.
     pipeline.collide(state, contacts)
