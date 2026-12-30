@@ -9,6 +9,9 @@ for two-axis motion. The latch deflects on entry and locks
 the plug once fully inserted. Right-drag the latch down and back
 to unplug.
 
+In test mode, the first 100 frames exercise insertion and withdrawal
+with the latch first engaged and then pressed.
+
 Success criteria:
 - A cable-attached RJ45 plug and matching socket appear.
 - Drag the translation gizmo along the insertion axis: the latch deflects and the plug seats in the
@@ -409,6 +412,10 @@ class Example:
         self._pick_target = wp.zeros(1, dtype=wp.vec3, device=self.model.device)
         self._gravity = wp.vec3(*self.model.gravity.numpy()[-1])
 
+        # The null viewer has no mouse. Capture the same picking spring used by the interactive viewer.
+        self._test_picking = newton.viewer.Picking(self.model) if getattr(args, "test", False) else None
+        self._min_latch_angle = 0.0
+
         self.capture()
 
     def capture(self):
@@ -437,7 +444,10 @@ class Example:
                 ),
                 device=self.model.device,
             )
-            self.viewer.apply_forces(self.state_0)
+            if self._test_picking is not None:
+                self._test_picking.apply_force(self.state_0)
+            else:
+                self.viewer.apply_forces(self.state_0)
 
             # Teleport kinematic cable bodies to follow the plug before the
             # solver runs, so joint constraints at the boundary see the
@@ -476,7 +486,7 @@ class Example:
     def step(self):
         gp = wp.transform_get_translation(self.gizmo_tf)
 
-        picking = getattr(self.viewer, "picking", None)
+        picking = self._test_picking or getattr(self.viewer, "picking", None)
         picked_body = picking.pick_body if picking is not None else -1
 
         self._pick_body.assign([picked_body])
@@ -515,6 +525,48 @@ class Example:
         self.viewer.log_state(self.state_0)
         self.viewer.log_contacts(self.contacts, self.state_0)
         self.viewer.end_frame()
+
+    def test_post_step(self):
+        """Verify that the latch resists an axial pull until pressed."""
+        frame = round(self.sim_time / self.frame_dt)
+        if frame > 100:
+            return
+
+        body_q = self.state_0.body_q.numpy()
+        plug = body_q[self._plug_body]
+        latch = body_q[self._latch_body]
+        seat_y = self._rest_pos[1] - PLUG_Y_OFFSET
+        gap = seat_y - plug[1]
+        lateral = np.hypot(plug[0] - self._rest_pos[0], plug[2] - self._rest_pos[2])
+        assert lateral < 0.001, f"Plug moved {lateral * 1000:.2f} mm off axis at frame {frame}"
+        relative = wp.quat_inverse(wp.quat(*plug[3:])) * wp.quat(*latch[3:])
+        angle = wp.quat_twist_angle_signed(wp.vec3(-1.0, 0.0, 0.0), relative)
+
+        # Aim 5 mm past the seated pose to load the spring, then pull back to the starting position.
+        self.gizmo_tf[:] = wp.transform(self._rest_pos, wp.quat_identity())
+        if frame < 50:
+            self.gizmo_tf[1] = seat_y + 0.005
+            self._min_latch_angle = min(self._min_latch_angle, angle)
+        elif frame == 50:
+            assert self._min_latch_angle < -0.08, "Latch did not deflect on insertion"
+            assert abs(gap) < 0.001, f"Plug did not seat (gap {gap * 1000:.2f} mm)"
+        elif frame <= 60:
+            assert abs(gap) < 0.001, f"Plug slipped out with the latch engaged (gap {gap * 1000:.2f} mm)"
+
+        if frame == 60:
+            # Pick the exposed tip from above and press straight down. Only the gizmo pulls back.
+            origin = wp.vec3(*latch[:3]) + wp.vec3(0.0, -0.012, 0.020)
+            self._test_picking.pick(self.state_0, origin, wp.vec3(0.0, 0.0, -1.0))
+            assert self._test_picking.pick_body == self._latch_body, "Pick missed the latch"
+            self._test_picking.pick_target -= wp.vec3(0.0, 0.0, 0.015)
+        elif frame == 80:
+            # A gizmo disabled during picking can still withdraw the plug once the pick ends.
+            assert gap > 0.0015, f"Plug did not move while pressing the latch (gap {gap * 1000:.2f} mm)"
+            assert angle < -0.08, f"Latch did not depress (angle {angle:.3f} rad)"
+            self._test_picking.release()
+        elif frame == 100:
+            # The plug tip sits about 10 mm inside the socket when seated.
+            assert gap > 0.015, f"Plug did not clear the socket (gap {gap * 1000:.2f} mm)"
 
     def test_final(self):
         body_q = self.state_0.body_q.numpy()
