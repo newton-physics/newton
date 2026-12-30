@@ -94,7 +94,7 @@ _ACTUATOR_VECTORS = frozenset({"gear", "damping"})
 _MJCF_PARTIAL_VECTORS = {
     "geom": frozenset({"size", "friction", "solref", "solimp", "fluidcoef"}),
     "site": frozenset({"size"}),
-    "joint": _SOLVER_LIMIT_VECTORS,
+    "joint": _SOLVER_LIMIT_VECTORS | {"damping", "stiffness"},
     "tendon": _SOLVER_LIMIT_VECTORS,
     "pair": frozenset({"friction", "solref", "solreffriction", "solimp"}),
     "equality": frozenset({"solref", "solimp"}),
@@ -1766,6 +1766,9 @@ def parse_mjcf(
         if key in attrib:
             if key in ("kp", "kv", "dampratio", "inheritrange"):
                 return _parse_actuator_float(attrib[key])
+            if key in ("damping", "stiffness"):
+                # MuJoCo also accepts higher-order coefficients after the linear one.
+                return float(attrib[key].split()[0])
             return float(attrib[key])
         else:
             return default
