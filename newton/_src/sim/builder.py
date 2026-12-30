@@ -3288,7 +3288,7 @@ class ModelBuilder:
                 Keys can be "attr_name" or "namespace:attr_name". Values can be a single value or a list of values.
             expected_frequency: Expected frequency for these attributes.
         """
-        for attr_key, value in custom_attrs.items():
+        for attr_key in custom_attrs:
             # Parse namespace prefix if present (format: "namespace:attr_name" or "attr_name")
             full_key = attr_key
 
@@ -3306,6 +3306,10 @@ class ModelBuilder:
                     f"Custom attribute '{full_key}' has frequency {custom_attr.frequency}, "
                     f"but expected {expected_frequency} for this entity type"
                 )
+
+        # Assign only after every attribute is validated, so a rejected call stores nothing
+        for attr_key, value in custom_attrs.items():
+            custom_attr = self.custom_attributes[attr_key]
 
             # Set the value for this specific entity. The values container shape depends on
             # the attribute's frequency: string-frequency attributes use a dense ``list``
@@ -6164,6 +6168,8 @@ class ModelBuilder:
         Raises:
             RuntimeError: If called when already inside a world context
                 (:attr:`current_world` is not ``-1``).
+            AttributeError: If a name in ``attributes`` is not declared.
+            ValueError: If a custom attribute in ``attributes`` does not have ``WORLD`` frequency.
 
         Example::
 

@@ -2507,7 +2507,11 @@ class TestCustomFrequencyAttributes(unittest.TestCase):
         for payload in (5.0, 7.0):
             builder.begin_world(attributes={"payload": payload})
             builder.end_world()
-        np.testing.assert_array_equal(builder.finalize(device=self.device).payload.numpy(), [5.0, 7.0, 0.0])
+        with self.assertRaises(AttributeError):
+            builder.begin_world(attributes={"payload": 9.0, "missing": 1.0})
+        builder.begin_world()  # Must not inherit values from the rejected call
+        builder.end_world()
+        np.testing.assert_array_equal(builder.finalize(device=self.device).payload.numpy(), [5.0, 7.0, 0.0, 0.0])
 
     def test_world_frequency_merge_add_world(self):
         """Copy world rows, and write a global merge to the global-world entry instead of world 0."""
