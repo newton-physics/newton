@@ -43,6 +43,7 @@ from ..solvers.mujoco.solver_mujoco import SolverMuJoCo
 from ..solvers.mujoco.utils import (
     mjc_add_equality_loop_joint,
     mjc_parse_polycoef,
+    mjc_transform_equality_world_frames,
     solref_invalid_mask,
 )
 from .deprecation import warn_deprecation
@@ -3915,6 +3916,9 @@ def parse_mjcf(
 
                 body1_idx = body_name_to_idx.get(body1_name, -1) if body1_name else -1
                 body2_idx = body_name_to_idx.get(body2_name, -1) if body2_name else -1
+                anchor_vec, _ = mjc_transform_equality_world_frames(
+                    EqType.CONNECT, body1_idx, body2_idx, anchor_vec, None, xform
+                )
 
                 if convert_mjc_equality_constraints:
                     add_converted_loop_joint(
@@ -4008,9 +4012,12 @@ def parse_mjcf(
                 body2_idx = body_name_to_idx.get(body2_name, -1) if body2_name else -1
 
                 relpose_transform = parse_weld_relpose(relpose)
+                # A world-side anchor or relpose is in MJCF world coordinates, which the import xform places.
+                anchor_vec, relpose_transform = mjc_transform_equality_world_frames(
+                    EqType.WELD, body1_idx, body2_idx, anchor_vec, relpose_transform, xform
+                )
 
                 if convert_mjc_equality_constraints:
-                    # A world-side anchor or relpose is in MJCF world coordinates, which the import xform places.
                     add_converted_loop_joint(
                         EqType.WELD,
                         body1_idx,
@@ -4020,7 +4027,6 @@ def parse_mjcf(
                         torquescale,
                         common,
                         custom_attrs,
-                        world_xform=xform,
                     )
                 else:
                     _add_equality_constraint(
@@ -4047,10 +4053,19 @@ def parse_mjcf(
                     body1_idx, _ = site1_info
                     body2_idx, anchor_vec = site2_info
                     relpose_transform = parse_weld_relpose(relpose)
+                    # A world site's anchor is already in builder coordinates; a world-side relpose is not.
+                    anchor_vec, relpose_transform = mjc_transform_equality_world_frames(
+                        EqType.WELD,
+                        body1_idx,
+                        body2_idx,
+                        anchor_vec,
+                        relpose_transform,
+                        xform,
+                        transform_anchor=False,
+                    )
                     if verbose:
                         logger.info("Weld constraint (site-based): body %s to body %s", body1_idx, body2_idx)
                     if convert_mjc_equality_constraints:
-                        # A world site's anchor is already in builder coordinates; a world-side relpose is not.
                         add_converted_loop_joint(
                             EqType.WELD,
                             body1_idx,
@@ -4060,7 +4075,6 @@ def parse_mjcf(
                             torquescale,
                             common,
                             custom_attrs,
-                            world_xform=xform if body1_idx < 0 else None,
                         )
                     else:
                         _add_equality_constraint(
