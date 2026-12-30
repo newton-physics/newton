@@ -492,6 +492,62 @@ def _record_body_pair_fallback(group_fallback: wp.array[wp.int32], fallback: wp.
         fallback[0] = 1
 
 
+# Order matches the slots written by _record_buffer_watermarks.
+_BUFFER_NAMES = (
+    "broad_phase_pairs",
+    "triangle_pairs",
+    "contact_reduction",
+    "contact_reduction_hashtable",
+    "rigid_contacts",
+    "soft_contacts",
+    "hydroelastic_broad_phase_blocks",
+    "hydroelastic_iso_subblocks_0",
+    "hydroelastic_iso_subblocks_1",
+    "hydroelastic_iso_subblocks_2",
+    "hydroelastic_iso_voxels",
+    "hydroelastic_face_contacts",
+    "hydroelastic_contact_reduction_hashtable",
+)
+
+
+@wp.kernel(enable_backward=False)
+def _record_buffer_watermarks(
+    pairs: wp.array[int],
+    triangles: wp.array[int],
+    candidates: wp.array[int],
+    mesh_slots: wp.array[int],
+    rigid: wp.array[int],
+    soft: wp.array[int],
+    blocks: wp.array[int],
+    subblocks0: wp.array[int],
+    subblocks1: wp.array[int],
+    subblocks2: wp.array[int],
+    voxels: wp.array[int],
+    faces: wp.array[int],
+    face_slots: wp.array[int],
+    peaks: wp.array[int],
+):
+    """One thread samples the completed pass, including on CUDA graph replay."""
+    peaks[0] = wp.max(peaks[0], pairs[0])
+    if triangles:
+        peaks[1] = wp.max(peaks[1], triangles[0])
+    if candidates:
+        peaks[2] = wp.max(peaks[2], candidates[0])
+        # The last element of each active-slot array holds its count.
+        peaks[3] = wp.max(peaks[3], mesh_slots[mesh_slots.shape[0] - 1])
+    peaks[4] = wp.max(peaks[4], rigid[0])
+    peaks[5] = wp.max(peaks[5], soft[0])
+    if blocks:
+        peaks[6] = wp.max(peaks[6], blocks[0])
+        peaks[7] = wp.max(peaks[7], subblocks0[0])
+        peaks[8] = wp.max(peaks[8], subblocks1[0])
+        peaks[9] = wp.max(peaks[9], subblocks2[0])
+        peaks[10] = wp.max(peaks[10], voxels[0])
+        peaks[11] = wp.max(peaks[11], faces[0])
+        if face_slots:
+            peaks[12] = wp.max(peaks[12], face_slots[face_slots.shape[0] - 1])
+
+
 _EMPTY_AABB_EXTENT = wp.constant(1.0e30)
 _TETRAHEDRON_AABB_MIN_SHAPE_COUNT = 128
 
@@ -2385,13 +2441,9 @@ class CollisionPipeline:
                 / ``rigid_contact_broken_count`` on the :class:`Contacts`
                 container, populated each frame.  Requires a non-disabled
                 ``contact_matching`` mode.
-            verify_buffers: Run a ``dim=[1]`` diagnostic kernel at the end of
-                the narrow phase that prints warnings on any intermediate
-                candidate-pair or final rigid contact buffer overflow; see
-                :class:`NarrowPhase` for the full counter list.  Defaults to
-                ``True``.  Overhead is one extra kernel launch per collision
-                pass; disable in hot loops or CUDA graph capture once buffer
-                sizes are known to be adequate.
+            verify_buffers: Check for overflows in the narrow phase and record
+                :meth:`buffer_watermarks` after each collision pass. Defaults to
+                ``True``. Disable both diagnostic kernels once the buffers are sized.
             speculative_contact_gap_max: Cap on the velocity-derived rigid-contact
                 detection gap [m]. The effective gap is the larger of the authored
                 gap and the capped velocity-derived gap. Must be a non-negative
@@ -3352,6 +3404,11 @@ class CollisionPipeline:
         # _get_soft_self_contact_detector).
         self._soft_self_contact_detector: TriMeshCollisionDetector | None = None
 
+        self._buffer_watermarks = (
+            wp.zeros(len(_BUFFER_NAMES), dtype=wp.int32, device=device) if verify_buffers else None
+        )
+        self._watermark_command: tuple[wp.array, wp.array, wp.Launch] | None = None
+
         # Publish only after all construction succeeds.
         if publish_capacity:
             model.rigid_contact_max = rigid_contact_max
@@ -3365,6 +3422,58 @@ class CollisionPipeline:
         .. experimental::
         """
         return self._body_pair_reduction
+
+    def buffer_watermarks(self) -> dict[str, int]:
+        """Return peak buffer counts across all collision passes since construction.
+
+        Keys end in ``_high_water``. Counts cover broad-phase and triangle pairs,
+        mesh reduction candidates and active hash slots, rigid and soft contacts,
+        and hydroelastic blocks, subblocks, voxels, face contacts and active hash slots.
+        Unused buffers and pipelines built with ``verify_buffers=False`` report zeros.
+
+        Read outside CUDA graph capture. Reading the device counters synchronizes with
+        the host. An overflow can truncate counts, so size from an overflow-free run.
+        See :meth:`body_pair_reduction_stats` for body-pair staging.
+
+        .. experimental::
+        """
+        if self.device.is_capturing:
+            raise RuntimeError("buffer_watermarks() must run outside CUDA graph capture")
+        peaks = self._buffer_watermarks
+        values = peaks.numpy().tolist() if peaks is not None else [0] * len(_BUFFER_NAMES)
+        return {f"{name}_high_water": value for name, value in zip(_BUFFER_NAMES, values, strict=True)}
+
+    def _record_buffer_watermarks(self, contacts: Contacts) -> None:
+        # Cache the launch for repeated eager steps. A different Contacts object
+        # can point to different counters, even at the same capacity.
+        rigid, soft = contacts.rigid_contact_count, contacts.soft_contact_count
+        cached = self._watermark_command
+        if cached is None or cached[0] is not rigid or cached[1] is not soft:
+            reducer = self.narrow_phase.global_contact_reducer
+            hydro = self.hydroelastic_sdf
+            faces = hydro.contact_reduction.reducer if hydro is not None else None
+            command = wp.launch(
+                _record_buffer_watermarks,
+                dim=1,
+                inputs=[
+                    self.broad_phase_pair_count,
+                    self.narrow_phase.triangle_pairs_count,
+                    reducer.contact_count if reducer is not None else None,
+                    reducer.hashtable.active_slots if reducer is not None else None,
+                    rigid,
+                    soft,
+                    *(hydro.iso_buffer_counts if hydro is not None else [None] * 5),
+                    faces.contact_count if faces is not None else None,
+                    faces.hashtable.active_slots if hydro is not None and hydro.config.reduce_contacts else None,
+                ],
+                outputs=[self._buffer_watermarks],
+                device=self.device,
+                record_tape=False,
+                record_cmd=True,
+            )
+            cached = (rigid, soft, command)
+            self._watermark_command = cached
+        cached[2].launch()
 
     def body_pair_reduction_stats(self) -> dict | None:
         """Whole-run body-pair reduction telemetry, or ``None`` when body-pair reduction is disabled.
@@ -4412,3 +4521,6 @@ class CollisionPipeline:
         # contacts.soft_self_contact_data).
         if soft_self_contact:
             self._detect_soft_self_contact(state.particle_q, contacts)
+
+        if self._buffer_watermarks is not None:
+            self._record_buffer_watermarks(contacts)
