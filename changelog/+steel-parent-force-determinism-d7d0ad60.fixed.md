@@ -1,0 +1,1 @@
+Make `SolverSteel`'s `BODY_PARENT_F` observable bitwise repeatable under `deterministic=wp.DeterministicMode.RUN_TO_RUN`: each body's contact and loop-closure wrenches are summed in contact and closure order instead of with atomics. The default mode is unchanged.

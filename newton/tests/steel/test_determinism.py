@@ -4,6 +4,7 @@
 import contextlib
 import gc
 import hashlib
+import itertools
 import os
 import re
 import subprocess
@@ -78,6 +79,9 @@ PROPAGATION_RESPONSES = {
     "propagation": {"articulated_contact_response": "propagation"},
     "colored": {"solve_mode": "colored", "articulated_contact_response": "propagation"},
 }
+
+# Sleeping needs a cold start; a short quiet time lets the undriven arms fall asleep within the rollout.
+SLEEPING_OPTIONS = {"enable_sleeping": True, "sleep_quiet_time": 0.05, "iterations": 16, "enable_joint_limits": False}
 
 # Ants alone select the sparse mass factors and their one-warp joint-limit builder.
 SPARSE_OPTIONS = {
@@ -277,11 +281,14 @@ def _actuate(model, control):
     control.joint_f.assign(torques)
 
 
-def _sample(state):
-    """Hash of the state and whether every value in it is finite."""
+def _sample(state, observables=None):
+    """Hash of the state, and of ``BODY_PARENT_F`` when observed, and whether every value in them is finite."""
     digest = hashlib.sha256()
     finite = True
-    for array in (state.body_q, state.body_qd, state.joint_q, state.joint_qd):
+    arrays = [state.body_q, state.body_qd, state.joint_q, state.joint_qd]
+    if observables is not None:
+        arrays.append(observables.body_parent_f)
+    for array in arrays:
         values = np.ascontiguousarray(array.numpy())
         digest.update(values.tobytes())
         finite = finite and bool(np.isfinite(values).all())
@@ -296,11 +303,15 @@ def _make_pipeline(model, options):
     )
 
 
-def _run_hashes(model, options, steps, graph=False):
-    """Simulate with deterministic collision and solver; return (hash, finite) per step or per graph replay."""
+def _run_hashes(model, options, steps, graph=False, parent_f=False):
+    """Simulate with deterministic collision and solver; return (hash, finite) per step or per graph replay.
+
+    With ``parent_f`` the hash covers the ``BODY_PARENT_F`` observable as well.
+    """
     solver = SolverSteel(model, deterministic=RUN_TO_RUN, **options)
     pipeline = _make_pipeline(model, options)
     contacts = pipeline.contacts()
+    observables = solver.observables({SolverSteel.ObservableKind.BODY_PARENT_F}) if parent_f else None
     state_0, state_1, control = model.state(), model.state(), model.control()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
     _actuate(model, control)
@@ -308,7 +319,7 @@ def _run_hashes(model, options, steps, graph=False):
     def step(state_in, state_out):
         state_in.clear_forces()
         pipeline.collide(state_in, contacts)
-        solver.step(state_in, state_out, control, contacts, 0.005)
+        solver.step(state_in, state_out, control, contacts, 0.005, observables=observables)
 
     hashes = []
     if graph:
@@ -317,17 +328,20 @@ def _run_hashes(model, options, steps, graph=False):
             step(state_1, state_0)
         for _ in range(steps // 2):
             wp.capture_launch(capture.graph)
-            hashes.append(_sample(state_0))
+            hashes.append(_sample(state_0, observables))
         return hashes
     for _ in range(steps):
         step(state_0, state_1)
         state_0, state_1 = state_1, state_0
-        hashes.append(_sample(state_0))
+        hashes.append(_sample(state_0, observables))
     return hashes
 
 
 def test_deterministic_runs_are_bitwise_identical(test, device):
-    """Produce identical finite states in two runs at every eager step and every two-step CUDA graph boundary."""
+    """Produce identical finite states in two runs at every eager step and every two-step CUDA graph boundary.
+
+    Graph runs also compare ``BODY_PARENT_F``; the eager runs keep the step without observables covered.
+    """
     model = _build_contact_scene(device)
     torsion_model = _build_contact_scene(device, torsion_radius=0.02)
     friction_model = _build_contact_scene(device, joint_friction=0.4)
@@ -342,14 +356,17 @@ def test_deterministic_runs_are_bitwise_identical(test, device):
     ]
     for name, scene, options, graph in configurations:
         with test.subTest(name):
-            first = _run_hashes(scene, options, 60, graph=graph)
-            second = _run_hashes(scene, options, 60, graph=graph)
+            first = _run_hashes(scene, options, 60, graph=graph, parent_f=graph)
+            second = _run_hashes(scene, options, 60, graph=graph, parent_f=graph)
             test.assertEqual(first, second)
             test.assertTrue(all(finite for _, finite in first))
 
 
 def test_deterministic_propagation_runs_are_bitwise_identical(test, device):
-    """Repeat warm-started rollouts of both propagation responses bitwise over a moving kinematic tray."""
+    """Repeat warm-started rollouts of both propagation responses bitwise over a moving kinematic tray.
+
+    The tray loads every ant through many contacts, so the runs also compare ``BODY_PARENT_F``.
+    """
     model = _build_contact_scene(device, kinematic_tray=True)
     for response, response_options in PROPAGATION_RESPONSES.items():
         for cached, graph in ((True, False), (False, False), (True, True)):
@@ -361,10 +378,189 @@ def test_deterministic_propagation_runs_are_bitwise_identical(test, device):
             with test.subTest(response=response, cached=cached, graph=graph):
                 if not graph:
                     _check_propagation_coverage(test, model, options)
-                first = _run_hashes(model, options, 40, graph=graph)
-                second = _run_hashes(model, options, 40, graph=graph)
+                first = _run_hashes(model, options, 40, graph=graph, parent_f=True)
+                second = _run_hashes(model, options, 40, graph=graph, parent_f=True)
                 test.assertEqual(first, second)
                 test.assertTrue(all(finite for _, finite in first))
+
+
+def _parent_wrench_rollout(model, options, steps, graph=False):
+    """Step a RUN_TO_RUN solver that publishes BODY_PARENT_F; return it and one sample per step or graph replay.
+
+    A sample is the state hash, the parent-force bytes, the largest parent-force entry and the count of sleeping bodies.
+    """
+    solver = SolverSteel(model, deterministic=RUN_TO_RUN, **options)
+    pipeline = _make_pipeline(model, options)
+    contacts = pipeline.contacts()
+    kinds = {SolverSteel.ObservableKind.BODY_PARENT_F}
+    if options.get("enable_sleeping"):
+        kinds.add(SolverSteel.ObservableKind.BODY_AWAKE)
+    observables = solver.observables(kinds)
+    state_0, state_1, control = model.state(), model.state(), model.control()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+
+    def step(state_in, state_out):
+        state_in.clear_forces()
+        pipeline.collide(state_in, contacts)
+        solver.step(state_in, state_out, control, contacts, 0.005, observables=observables)
+
+    def sample():
+        parent_f = observables.body_parent_f.numpy()
+        asleep = 0
+        if observables.body_awake is not None:
+            asleep = int((observables.body_awake.numpy() == 0).sum())
+        return _sample(state_0)[0], parent_f.tobytes(), float(np.abs(parent_f).max()), asleep
+
+    samples = []
+    if graph:
+        with wp.ScopedCapture(device=model.device) as capture:
+            step(state_0, state_1)
+            step(state_1, state_0)
+        for _ in range(steps // 2):
+            wp.capture_launch(capture.graph)
+            samples.append(sample())
+        return solver, samples
+    for _ in range(steps):
+        step(state_0, state_1)
+        state_0, state_1 = state_1, state_0
+        samples.append(sample())
+    return solver, samples
+
+
+def _build_arm_scene(device, worlds=3, driven=True):
+    """Per world: a limited three-link arm on the ground and free boxes dropped on it, with contact torsion.
+
+    ``driven`` puts a position drive on each hinge; undriven arms can fall asleep.
+    """
+    env = newton.ModelBuilder()
+    SolverSteel.register_custom_attributes(env)
+    links = []
+    for index in range(3):
+        link = env.add_link(xform=wp.transform(wp.vec3(0.15 * index, 0.0, 0.06), wp.quat_identity()))
+        env.add_shape_box(link, hx=0.07, hy=0.04, hz=0.04, cfg=newton.ModelBuilder.ShapeConfig(density=400.0))
+        links.append(link)
+    joints = [env.add_joint_free(links[0])]
+    for parent, child in itertools.pairwise(links):
+        joints.append(
+            env.add_joint_revolute(
+                parent,
+                child,
+                axis=newton.Axis.Z,
+                parent_xform=wp.transform(wp.vec3(0.075, 0.0, 0.0), wp.quat_identity()),
+                child_xform=wp.transform(wp.vec3(-0.075, 0.0, 0.0), wp.quat_identity()),
+                limit_lower=-0.6,
+                limit_upper=0.6,
+                target_ke=20.0 if driven else 0.0,
+                target_kd=0.5 if driven else 0.0,
+            )
+        )
+    env.add_articulation(joints)
+    rng = np.random.default_rng(5)
+    for box in range(5):
+        body = env.add_body(
+            xform=wp.transform(
+                wp.vec3(0.1 * (box % 3) + 0.01 * rng.standard_normal(), 0.08 * (box // 3), 0.2 + 0.11 * box),
+                wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), float(rng.uniform(0.0, 3.0))),
+            )
+        )
+        env.add_shape_box(body, hx=0.04, hy=0.05, hz=0.04, cfg=newton.ModelBuilder.ShapeConfig(density=300.0, mu=0.7))
+    builder = newton.ModelBuilder()
+    SolverSteel.register_custom_attributes(builder)
+    builder.replicate(env, worlds)
+    builder.add_ground_plane()
+    model = builder.finalize(device=device)
+    model.joint_velocity_limit.fill_(8.0)
+    model.steel.min_torsional_patch_radius.fill_(0.02)
+    model.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING_TORSIONAL))
+    if not driven:
+        return model
+    joint_type = model.joint_type.numpy()
+    hinge_coord = np.repeat(joint_type, np.diff(model.joint_q_start.numpy())) == newton.JointType.REVOLUTE
+    hinge_dof = np.repeat(joint_type, np.diff(model.joint_qd_start.numpy())) == newton.JointType.REVOLUTE
+    model.joint_target_q.assign(np.where(hinge_coord, 0.5, model.joint_target_q.numpy()).astype(np.float32))
+    mode = np.where(hinge_dof, int(newton.JointTargetMode.POSITION), model.joint_target_mode.numpy())
+    model.joint_target_mode.assign(mode.astype(np.int32))
+    return model
+
+
+def _free_four_bars(device, worlds=4):
+    """Free four-bars with a ball, a revolute and a fixed loop closure dropped on the ground in every world."""
+    root = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    root.add_ground_plane()
+    for w in range(worlds):
+        world = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        for i, closure in enumerate(("ball", "revolute", "fixed")):
+            _add_free_four_bar(world, 0.4 * i, 0.1 + 0.07 * ((w + i) % 5), closure)
+        root.add_world(world)
+    return root.finalize(device=device)
+
+
+def _add_free_four_bar(builder, y, tilt, closure):
+    """Add a four-bar on a free base box with one loop closure of the given kind, tilted about x to land on a corner."""
+    rot = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), tilt)
+    base = builder.add_link(xform=wp.transform(wp.vec3(0.2, y, 0.35), rot))
+    builder.add_shape_box(base, hx=0.25, hy=0.03, hz=0.02)
+    joints = [builder.add_joint_free(base)]
+    links = {}
+    for name, x, z, hx, hz in (
+        ("crank", 0.0, 0.25, 0.02, 0.1),
+        ("coupler", 0.2, 0.15, 0.2, 0.02),
+        ("rocker", 0.4, 0.25, 0.02, 0.1),
+    ):
+        links[name] = builder.add_link(xform=wp.transform(wp.vec3(x, y, z), rot))
+        builder.add_shape_box(links[name], hx=hx, hy=0.02, hz=hz)
+    axis = wp.vec3(0.0, 1.0, 0.0)
+    for parent, child, at_parent, at_child in (
+        (base, links["crank"], (-0.2, 0.0, 0.0), (0.0, 0.0, 0.1)),
+        (links["crank"], links["coupler"], (0.0, 0.0, -0.1), (-0.2, 0.0, 0.0)),
+        (base, links["rocker"], (0.2, 0.0, 0.0), (0.0, 0.0, 0.1)),
+    ):
+        joints.append(
+            builder.add_joint_revolute(
+                parent=parent,
+                child=child,
+                axis=axis,
+                parent_xform=wp.transform(wp.vec3(*at_parent), wp.quat_identity()),
+                child_xform=wp.transform(wp.vec3(*at_child), wp.quat_identity()),
+            )
+        )
+    builder.add_articulation(joints)
+    anchors = {
+        "parent": links["coupler"],
+        "child": links["rocker"],
+        "parent_xform": wp.transform(wp.vec3(0.2, 0.0, 0.0), wp.quat_identity()),
+        "child_xform": wp.transform(wp.vec3(0.0, 0.0, -0.1), wp.quat_identity()),
+    }
+    if closure == "ball":
+        builder.add_joint_ball(**anchors)
+    elif closure == "revolute":
+        builder.add_joint_revolute(axis=axis, **anchors)
+    else:
+        builder.add_joint_fixed(**anchors)
+
+
+def test_deterministic_parent_wrenches_are_bitwise_identical(test, device):
+    """Repeat BODY_PARENT_F bitwise in two fresh runs over contacts, spin rows, loop closures and sleeping bodies."""
+    arms = _build_arm_scene(device)
+    # Name, model, options, steps, graph capture, and the solver routes the run must take.
+    configurations = [
+        ("torsion", arms, TORSION_OPTIONS, 60, False, ("_contact_torsion_enabled", "_free_rigid_angular_rows")),
+        ("torsion_colored_graph", arms, TORSION_COLORED_OPTIONS, 60, True, ("_propagation_torsion_rows",)),
+        ("closures", _free_four_bars(device), MATRIX_FREE_OPTIONS, 60, False, ("_connect_count",)),
+        ("sleeping", _build_arm_scene(device, driven=False), SLEEPING_OPTIONS, 200, False, ("_sleeping",)),
+    ]
+    for name, model, options, steps, graph, routes in configurations:
+        with test.subTest(name):
+            solver, first = _parent_wrench_rollout(model, options, steps, graph=graph)
+            for route in routes:
+                test.assertTrue(getattr(solver, route), route)
+            _, second = _parent_wrench_rollout(model, options, steps, graph=graph)
+            test.assertEqual([sample[0] for sample in first], [sample[0] for sample in second])
+            differing = [i for i, (a, b) in enumerate(zip(first, second, strict=True)) if a[1] != b[1]]
+            test.assertEqual(differing, [])
+            test.assertGreater(max(sample[2] for sample in first), 1.0)
+            if options.get("enable_sleeping"):
+                test.assertGreater(max(sample[3] for sample in first), 0)
 
 
 def test_deterministic_step_runs_under_an_external_capture(test, device):
@@ -941,6 +1137,7 @@ add_function_test(
 for _fn in (
     test_crba_fill_par_dof_is_batch_invariant,
     test_deterministic_runs_are_bitwise_identical,
+    test_deterministic_parent_wrenches_are_bitwise_identical,
     test_deterministic_step_runs_under_an_external_capture,
     test_warm_started_full_reset_matches_fresh_solver,
     test_deterministic_launches_replay_identically,
