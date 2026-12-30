@@ -6039,6 +6039,62 @@ class TestImportMjcfSolverParams(unittest.TestCase):
             np.testing.assert_allclose(getattr(solver.mj_model, name), getattr(native, name), rtol=1e-6, err_msg=name)
 
     @requires(*MUJOCO_MODULES)
+    def test_polynomial_tendon_damping_and_stiffness(self):
+        """Keep higher-order tendon damping and stiffness coefficients for both tendon types."""
+        import mujoco
+
+        mjcf = """
+        <mujoco>
+          <default><tendon damping="1 2 3" stiffness="4 5"/></default>
+          <worldbody>
+            <site name="a"/>
+            <body>
+              <joint name="j"/>
+              <geom size="0.1"/>
+              <site name="b" pos="1 0 0"/>
+            </body>
+          </worldbody>
+          <tendon>
+            <fixed name="f"><joint joint="j" coef="1"/></fixed>
+            <spatial name="s" damping="6 7" stiffness="8"><site site="a"/><site site="b"/></spatial>
+          </tendon>
+        </mujoco>
+        """
+        native = mujoco.MjModel.from_xml_string(mjcf)
+        builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        builder.add_mjcf(mjcf)
+        solver = SolverMuJoCo(builder.finalize())
+
+        for name in ("tendon_damping", "tendon_dampingpoly", "tendon_stiffness", "tendon_stiffnesspoly"):
+            np.testing.assert_allclose(getattr(solver.mj_model, name), getattr(native, name), rtol=1e-6, err_msg=name)
+
+    @requires(*MUJOCO_MODULES)
+    def test_polynomial_tendon_damping_must_match_across_worlds(self):
+        """Reject worlds that differ only in higher-order tendon damping."""
+
+        def make_world(damping):
+            world = newton.ModelBuilder()
+            SolverMuJoCo.register_custom_attributes(world)
+            world.add_mjcf(
+                f"""
+                <mujoco>
+                  <worldbody><body><joint name="j"/><geom size="0.1"/></body></worldbody>
+                  <tendon><fixed name="f" damping="{damping}"><joint joint="j" coef="1"/></fixed></tendon>
+                </mujoco>
+                """
+            )
+            return world
+
+        builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        builder.add_world(make_world("1 2"))
+        builder.add_world(make_world("1 3"))
+
+        with self.assertRaisesRegex(ValueError, "tendon_dampingpoly"):
+            SolverMuJoCo(builder.finalize())
+
+    @requires(*MUJOCO_MODULES)
     def test_polynomial_joint_damping_must_match_across_worlds(self):
         """Reject worlds that differ only in higher-order joint damping."""
 

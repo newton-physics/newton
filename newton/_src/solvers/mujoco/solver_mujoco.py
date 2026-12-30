@@ -3486,6 +3486,18 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             )
         )
 
+        for name, mjcf_name in (("tendon_dampingpoly", "damping"), ("tendon_stiffnesspoly", "stiffness")):
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name=name,
+                    frequency="mujoco:tendon",
+                    dtype=wp.vec2,
+                    default=wp.vec2(0.0, 0.0),
+                    namespace="mujoco",
+                    mjcf_attribute_name=mjcf_name,
+                    mjcf_value_transformer=parse_joint_poly,
+                )
+            )
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="tendon_stiffness",
@@ -3495,6 +3507,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 default=0.0,
                 namespace="mujoco",
                 mjcf_attribute_name="stiffness",
+                mjcf_value_transformer=parse_joint_linear,
                 usd_attribute_name="mjc:stiffness",
             )
         )
@@ -3507,6 +3520,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 default=0.0,
                 namespace="mujoco",
                 mjcf_attribute_name="damping",
+                mjcf_value_transformer=parse_joint_linear,
                 usd_attribute_name="mjc:damping",
             )
         )
@@ -4317,6 +4331,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         tendon_stiffness_np = tendon_stiffness.numpy() if tendon_stiffness is not None else None
         tendon_damping = getattr(mujoco_attrs, "tendon_damping", None)
         tendon_damping_np = tendon_damping.numpy() if tendon_damping is not None else None
+        tendon_dampingpoly = getattr(mujoco_attrs, "tendon_dampingpoly", None)
+        tendon_dampingpoly_np = tendon_dampingpoly.numpy() if tendon_dampingpoly is not None else None
+        tendon_stiffnesspoly = getattr(mujoco_attrs, "tendon_stiffnesspoly", None)
+        tendon_stiffnesspoly_np = tendon_stiffnesspoly.numpy() if tendon_stiffnesspoly is not None else None
         tendon_frictionloss = getattr(mujoco_attrs, "tendon_frictionloss", None)
         tendon_frictionloss_np = tendon_frictionloss.numpy() if tendon_frictionloss is not None else None
         tendon_limited = getattr(mujoco_attrs, "tendon_limited", None)
@@ -4574,6 +4592,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 t.stiffness[0] = tendon_stiffness_np[i]
             if tendon_damping_np is not None:
                 t.damping[0] = tendon_damping_np[i]
+            if tendon_stiffnesspoly_np is not None:
+                t.stiffness[1:3] = tendon_stiffnesspoly_np[i]
+            if tendon_dampingpoly_np is not None:
+                t.damping[1:3] = tendon_dampingpoly_np[i]
             if tendon_frictionloss_np is not None:
                 t.frictionloss = float(tendon_frictionloss_np[i])
             if tendon_limited_np is not None:
@@ -13591,6 +13613,17 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 values = attribute.numpy().reshape(world_count, -1, 2)
                 if not np.allclose(values, values[0]):
                     raise ValueError(f"SolverMuJoCo requires matching mujoco:{name} values across worlds.")
+
+            tendon_world = getattr(mujoco_attrs, "tendon_world", None) if mujoco_attrs is not None else None
+            if tendon_world is not None:
+                tendon_world = tendon_world.numpy()
+                for name in ("tendon_dampingpoly", "tendon_stiffnesspoly"):
+                    values = getattr(mujoco_attrs, name).numpy()
+                    first = values[tendon_world == 0]
+                    for world in range(1, world_count):
+                        other = values[tendon_world == world]
+                        if other.shape != first.shape or not np.allclose(other, first):
+                            raise ValueError(f"SolverMuJoCo requires matching mujoco:{name} values across worlds.")
 
             bodies_per_world = model.body_count // world_count
             for name in ("joint_parent", "joint_child"):

@@ -95,7 +95,7 @@ _MJCF_PARTIAL_VECTORS = {
     "geom": frozenset({"size", "friction", "solref", "solimp", "fluidcoef"}),
     "site": frozenset({"size"}),
     "joint": _SOLVER_LIMIT_VECTORS | {"damping", "stiffness"},
-    "tendon": _SOLVER_LIMIT_VECTORS,
+    "tendon": _SOLVER_LIMIT_VECTORS | {"damping", "stiffness"},
     "pair": frozenset({"friction", "solref", "solreffriction", "solimp"}),
     "equality": frozenset({"solref", "solimp"}),
     # An empty value keeps the inherited one, as MuJoCo reads an empty attribute as unset.
