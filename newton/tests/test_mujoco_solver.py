@@ -4304,6 +4304,98 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
 
 
 class TestMuJoCoSolverGeomProperties(unittest.TestCase):
+    @staticmethod
+    def _sliding_box(height):
+        builder = newton.ModelBuilder()
+        cfg = builder.ShapeConfig(mu=0.0)
+        builder.add_ground_plane(cfg=cfg)
+        body = builder.add_body(xform=wp.transform((0.0, 0.0, height), wp.quat_identity()))
+        builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05, cfg=cfg)
+        return builder
+
+    @requires(*MUJOCO_MODULES)
+    def test_zero_sliding_friction_drop(self):
+        """Settle a frictionless box with native and Warp collision detection."""
+        model = self._sliding_box(0.06).finalize(device="cpu")
+        for native in (True, False):
+            with self.subTest(native=native):
+                solver = SolverMuJoCo(model, use_mujoco_cpu=native)
+                state, out = model.state(), model.state()
+                heights = []
+                for _ in range(96):
+                    solver.step(state, out, None, None, 1.0 / 480)
+                    state, out = out, state
+                    heights.append(state.body_q.numpy()[0, 2])
+                self.assertTrue(np.isfinite(heights).all())
+                self.assertLess(max(heights), 0.07)
+                self.assertAlmostEqual(heights[-1], 0.05, delta=0.001)
+
+    @requires(*MUJOCO_MODULES)
+    def test_zero_sliding_friction_updates(self):
+        """Restore tangential resistance after publishing zero friction, including across shared geoms."""
+        for native, worlds in ((True, 1), (False, 1), (False, 2)):
+            with self.subTest(native=native, worlds=worlds):
+                builder = newton.ModelBuilder()
+                builder.replicate(self._sliding_box(0.049), worlds)
+                model = builder.finalize(device="cpu")
+                if worlds > 1:
+                    model.shape_material_mu.fill_(0.5)
+                solver = SolverMuJoCo(model, use_mujoco_cpu=native)
+                if worlds > 1:
+                    self.assertIsNone(solver.mjw_model.callback.contactfilter)
+                state, out = model.state(), model.state()
+                velocity = state.joint_qd.numpy()
+                velocity[::6] = 1.0
+                state.joint_qd.assign(velocity)
+                for mu in (0.5, 0.1, 0.0, 0.5):
+                    friction = np.array([mu, 0.5 - mu][:worlds], dtype=np.float32)
+                    model.shape_material_mu.assign(friction[model.shape_world.numpy()])
+                    solver.notify_model_changed(ModelFlags.SHAPE_PROPERTIES)
+                    if worlds > 1:
+                        self.assertEqual(solver.mjw_model.callback.contactfilter is not None, 0.0 in friction)
+                    if native:
+                        np.testing.assert_allclose(solver.mj_model.geom_friction[:, 0], mu)
+                    solver.step(state, out, None, None, 1.0 / 480)
+                    for world, coefficient in enumerate(friction):
+                        vx = out.body_qd.numpy()[world, 0]
+                        if coefficient == 0.0:
+                            self.assertAlmostEqual(vx, 1.0, places=6)
+                        else:
+                            self.assertLess(vx, 0.999)
+
+    @requires(*MUJOCO_MODULES)
+    def test_zero_sliding_friction_mjcf(self):
+        """Keep explicit geom and pair dimensions while reducing automatic sliding geoms."""
+        builder = newton.ModelBuilder()
+        builder.add_mjcf("""
+            <mujoco>
+                <default><geom friction="0"/></default>
+                <worldbody>
+                    <geom name="floor" type="plane" size="1 1 0.1"/>
+                    <body pos="0 0 0.049">
+                        <freejoint/>
+                        <geom name="ball" type="sphere" size="0.05"/>
+                        <geom name="authored" type="sphere" size="0.05" pos="0 0 1" condim="3"/>
+                    </body>
+                </worldbody>
+                <contact><pair geom1="floor" geom2="ball" condim="3" friction="0.5 0.5"/></contact>
+            </mujoco>""")
+        batch = newton.ModelBuilder()
+        batch.replicate(builder, 2)
+        model = batch.finalize(device="cpu")
+        self.assertFalse(hasattr(model.mujoco, "condim_authored"))
+        self.assertNotIn("mujoco:condim_authored", model.attribute_specs)
+        self.assertNotIn("mujoco:_condim_authored", model.attribute_specs)
+        solver = SolverMuJoCo(model)
+        shapes = solver.mjc_geom_to_newton_shape.numpy()[0]
+        expected = [3 if model.shape_label[i].endswith("/authored") else 1 for i in shapes]
+        np.testing.assert_array_equal(solver.mj_model.geom_condim, expected)
+        solver.step(model.state(), model.state(), None, None, 1.0 / 480)
+        data = solver.mjw_data
+        self.assertEqual(data.nacon.numpy()[0], 2)
+        np.testing.assert_array_equal(data.contact.dim.numpy()[:2], [3, 3])
+        np.testing.assert_array_equal(data.contact.friction.numpy()[:2, :2], 0.5)
+
     @requires(*MUJOCO_MODULES)
     def test_geom_properties_conversion_and_update(self):
         """Verify initial and updated geometry properties on the same model."""
@@ -9057,7 +9149,10 @@ class TestMuJoCoAttributes(unittest.TestCase):
 
     @requires("pxr.Usd", *MUJOCO_MODULES)
     def test_custom_attributes_from_usd(self):
+        """Preserve explicit contact dimensions with registered attributes or the Mjc resolver alone."""
         from pxr import Sdf, Usd, UsdGeom, UsdPhysics
+
+        from newton.usd import SchemaResolverMjc  # noqa: PLC0415
 
         stage = Usd.Stage.CreateInMemory()
         UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
@@ -9086,6 +9181,13 @@ class TestMuJoCoAttributes(unittest.TestCase):
             model.shape_material_friction_mode.numpy(), [newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING]
         )
         np.testing.assert_array_equal(solver.mjw_model.geom_condim.numpy(), [6])
+
+        prim.GetAttribute("mjc:condim").Set(3)
+        builder = newton.ModelBuilder()
+        builder.add_usd(stage, schema_resolvers=[SchemaResolverMjc()])
+        model = builder.finalize()
+        model.shape_material_mu.zero_()
+        np.testing.assert_array_equal(SolverMuJoCo(model).mjw_model.geom_condim.numpy(), [3])
 
     @requires("pxr.Usd")
     def test_collision_masks_ignore_mjc_usd_attributes(self):

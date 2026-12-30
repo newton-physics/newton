@@ -1,0 +1,1 @@
+Prevent zero-friction shapes from launching or producing NaNs with default sliding friction and MuJoCo contacts in `SolverMuJoCo`. Apply updated sliding friction on the native CPU backend after material changes.

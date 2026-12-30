@@ -1731,6 +1731,19 @@ that shape's mode does not enable torsional friction. To avoid this, set
 ``use_mujoco_contacts=False``, where a contact has torsional friction only if
 one of its shapes enables it.
 
+With ``use_mujoco_contacts=True``, a ``SLIDING`` shape with exactly zero
+``mu`` uses ``condim`` 1 to avoid ill-conditioned friction constraints.
+Any positive ``mu`` restores ``condim`` 3. After editing
+:attr:`~newton.Model.shape_material_mu`, call
+:meth:`~newton.solvers.SolverMuJoCo.notify_model_changed` with
+:attr:`~newton.ModelFlags.SHAPE_PROPERTIES`. If the edit happens outside a
+captured ``step()`` graph and changes ``mu`` to or from zero, capture the
+stepping graph again afterwards. MuJoCo Warp shares geom
+dimensions across worlds, so the solver applies this rule to each world's
+contacts using the usual geom and flex priorities. Explicit MJCF and USD geom dimensions and
+:ref:`contact pairs <mujoco-contact-pairs>` keep their authored dimensions
+even at zero friction.
+
 With ``use_mujoco_contacts=False``, the solver drops trailing friction rows
 for either cone and every ``solref_mode``. Zero rolling friction reduces
 ``condim`` from 6 to 4, zero torsional friction reduces 4 to 3, and zero

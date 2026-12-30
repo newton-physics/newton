@@ -3446,6 +3446,43 @@ def update_model_properties_kernel(
 
 
 @wp.kernel
+def resolve_world_contact_dim(
+    nacon: wp.array[int],
+    worldid: wp.array[int],
+    geom: wp.array[wp.vec2i],
+    flex: wp.array[wp.vec2i],
+    flex_priority: wp.array[int],
+    flex_condim: wp.array[int],
+    geom_condim: wp.array2d[int],
+    priority: wp.array[int],
+    nxn_pairid: wp.array[wp.vec2i],
+    dim: wp.array[int],
+):
+    """Apply per-world sliding dimensions after MJWarp collides shared geoms."""
+    cid = wp.tid()
+    if cid >= nacon[0] or dim[cid] != 3:
+        return
+    a, b = geom[cid][0], geom[cid][1]
+    world = worldid[cid]
+    if a == b:
+        return
+    if a < 0 or b < 0:
+        g = wp.max(a, b)
+        f = wp.max(flex[cid][0], flex[cid][1])
+        if f >= 0 and geom_condim[world, g] == 1:
+            if priority[g] > flex_priority[f] or (priority[g] == flex_priority[f] and flex_condim[f] == 1):
+                dim[cid] = 1
+        return
+    if nxn_pairid and nxn_pairid[upper_tri_index(priority.shape[0], wp.min(a, b), wp.max(a, b))][0] >= 0:
+        return
+    if priority[a] >= priority[b] and geom_condim[world, a] != 1:
+        return
+    if priority[b] >= priority[a] and geom_condim[world, b] != 1:
+        return
+    dim[cid] = 1
+
+
+@wp.kernel
 def update_geom_properties_kernel(
     shape_mu: wp.array[float],
     shape_ke: wp.array[float],
@@ -3473,7 +3510,9 @@ def update_geom_properties_kernel(
     shape_mjc_solref_mode: wp.array[wp.int32],
     shape_margin: wp.array[float],
     shape_gap: wp.array[float],
+    auto_sliding: wp.array[bool],
     # outputs
+    geom_condim: wp.array2d[int],
     geom_friction: wp.array2d[wp.vec3f],
     geom_solref: wp.array2d[wp.vec2f],
     geom_size: wp.array2d[wp.vec3f],
@@ -3512,6 +3551,8 @@ def update_geom_properties_kernel(
         if shape_material_friction_mode[shape_idx] == int(ShapeFrictionMode.SLIDING_ROLLING):
             torsional = MJ_MINMU
     geom_friction[world, geom_idx] = wp.vec3f(mu, torsional, rolling)
+    if auto_sliding and auto_sliding[shape_idx]:
+        geom_condim[world, geom_idx] = 1 if mu == 0.0 else 3
 
     # geom_solref per shape_mjc_solref_mode. See docs/solvers/mujoco.rst
     # > "Shape-material contact stiffness and damping". FORCE_SPACE and

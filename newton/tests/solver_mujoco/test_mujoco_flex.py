@@ -122,6 +122,7 @@ class TestMuJoCoFlex(unittest.TestCase):
         pinned = cloth.add_particle((0.5, 0.0, 0.5), (0.0, 0.0, 0.0), 0.0)
         builder = newton.ModelBuilder()
         builder.replicate(cloth, 2, spacing=(1.0, 0.0, 0.0))
+        SolverMuJoCo.register_custom_attributes(builder)
         builder.add_ground_plane()
         model = builder.finalize()
 
@@ -137,6 +138,22 @@ class TestMuJoCoFlex(unittest.TestCase):
         np.testing.assert_allclose(q[:, pinned], q0[:, pinned])
         np.testing.assert_allclose(q[:, :pinned, 2], 0.02, atol=5.0e-3)
         np.testing.assert_allclose(q[1, :, 0] - q[0, :, 0], 1.0, atol=1.0e-3)
+
+        # Reuse the settled cloths so both modes start with active contacts.
+        model.shape_material_mu.zero_()
+        for priority, mode, expected in (
+            (0, newton.ShapeFrictionMode.SLIDING, 3),
+            (1, newton.ShapeFrictionMode.NONE, 1),
+            (1, newton.ShapeFrictionMode.SLIDING, 1),
+        ):
+            model.mujoco.geom_priority.fill_(priority)
+            model.shape_material_friction_mode.fill_(int(mode))
+            solver = SolverMuJoCo(model)
+            solver.step(state_0, state_1, control, None, 2.0e-3)
+            data = solver.mjw_data
+            count = data.nacon.numpy()[0]
+            np.testing.assert_array_equal(np.unique(data.contact.worldid.numpy()[:count]), [0, 1])
+            np.testing.assert_array_equal(data.contact.dim.numpy()[:count], expected)
 
     def test_particle_forces_accelerate_flex_particles(self):
         """``State.particle_f`` and the gravity of global world ``-1`` accelerate global flex particles."""
