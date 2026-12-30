@@ -627,6 +627,15 @@ class TestCollisionPrimitives(unittest.TestCase):
             ([0.0, 0.0, 2.0], sphere_radius, capsule_center, capsule_axis, capsule_radius, capsule_half_length, 0.0),
             ([0.0, 0.0, 1.9], sphere_radius, capsule_center, capsule_axis, capsule_radius, capsule_half_length, -0.1),
             ([0.0, 0.0, 1.8], sphere_radius, capsule_center, capsule_axis, capsule_radius, capsule_half_length, -0.2),
+            # Identical midpoint contacts at meter and millimeter scales.
+            ([0.0, 0.15, 0.0], 0.1, capsule_center, capsule_axis, 0.1, 1.0, -0.05),
+            ([0.0, 1.5e-4, 0.0], 1e-4, capsule_center, capsule_axis, 1e-4, 1e-3, -5e-5),
+            # Check the shaft endpoint, the rounded cap and a separated pair at the small scale.
+            ([0.0, 1.5e-4, 1e-3], 1e-4, capsule_center, capsule_axis, 1e-4, 1e-3, -5e-5),
+            ([0.0, 1e-4, 1.1e-3], 1e-4, capsule_center, capsule_axis, 1e-4, 1e-3, (np.sqrt(2) - 2) * 1e-4),
+            ([0.0, 3e-4, 0.0], 1e-4, capsule_center, capsule_axis, 1e-4, 1e-3, 1e-4),
+            # A zero-length shaft reduces to a sphere.
+            ([0.0, 1.5e-4, 0.0], 1e-4, capsule_center, capsule_axis, 1e-4, 0.0, -5e-5),
         ]
 
         sphere_positions = wp.array([wp.vec3(tc[0][0], tc[0][1], tc[0][2]) for tc in test_cases], dtype=wp.vec3)
@@ -661,13 +670,12 @@ class TestCollisionPrimitives(unittest.TestCase):
         positions_np = contact_positions.numpy()
 
         # Verify expected distances with analytical validation
-        tolerance = 0.01  # Small tolerance for numerical precision
         for i, expected_dist in enumerate(expected_distances):
             self.assertAlmostEqual(
                 distances_np[i],
                 expected_dist,
-                delta=tolerance,
-                msg=f"Test case {i}: Expected distance {expected_dist:.4f}, got {distances_np[i]:.4f}",
+                delta=1e-4 * test_cases[i][4],
+                msg=f"Test case {i}: Expected distance {expected_dist:g}, got {distances_np[i]:g}",
             )
 
         # Check that normal points from geom 0 (sphere) into geom 1 (capsule)
