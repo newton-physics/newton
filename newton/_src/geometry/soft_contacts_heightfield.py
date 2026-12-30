@@ -124,7 +124,7 @@ def _closest_heightfield_feature(
                         elif rigid_edge == 2:
                             r = w
                             s = u
-                        st = wp.closest_point_edge_edge(p, q, r, s, 1.0e-6)
+                        st = wp.closest_point_edge_edge(p, q, r, s, 0.0)
                         x = p + st[0] * (q - p)
                         y = r + st[1] * (s - r)
                         distance, contact_normal = _signed_candidate(x, y, normal, best, hfd, elevations)

@@ -212,9 +212,7 @@ def handle_edge_edge_contacts_kernel(
         idx = broad_phase_ee[i + 1, eid]
         edge1 = wp.vec4i(edge_indices[idx, 2], edge_indices[idx, 3], edge_indices[idx, 0], edge_indices[idx, 1])
         x2, x3 = pos[edge1[0]], pos[edge1[1]]
-        edge_edge_parallel_epsilon = wp.float32(1e-5)
-
-        st = wp.closest_point_edge_edge(x0, x1, x2, x3, edge_edge_parallel_epsilon)
+        st = wp.closest_point_edge_edge(x0, x1, x2, x3, wp.float32(0.0))
         s, t = st[0], st[1]
 
         if (s <= 0) or (s >= 1) or (t <= 0) or (t >= 1):
@@ -239,7 +237,10 @@ def handle_edge_edge_contacts_kernel(
 
         if 1e-6 < dist < limited_thickness:
             stiff_1 = (static_diags[edge1[0]] + static_diags[edge1[1]]) / 2.0
-            stiff = stiff_factor * (stiff_0 * stiff_1) / (stiff_0 + stiff_1)
+            stiff_sum = stiff_0 + stiff_1
+            if stiff_sum <= 0.0:
+                continue
+            stiff = stiff_factor * (stiff_0 * stiff_1) / stiff_sum
 
             dir = wp.normalize(dir)
             force = stiff * dir * (limited_thickness - dist)
