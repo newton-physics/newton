@@ -1084,7 +1084,7 @@ class TestMuJoCoActuators(unittest.TestCase):
 
     @requires(*MUJOCO_MODULES)
     def test_ball_joint_target_ranges_applied_to_all_axes(self):
-        """Ball-joint axes share the actuator-range row stored at the joint's base DOF."""
+        """Each ball-joint axis actuator keeps its own authored ranges and runtime updates."""
         mjcf = """<?xml version="1.0" encoding="utf-8"?>
 <mujoco model="ball">
     <option gravity="0 0 0"/>
@@ -1095,11 +1095,25 @@ class TestMuJoCoActuators(unittest.TestCase):
         </body>
     </worldbody>
     <actuator>
-        <position name="p" joint="bj" kp="100" forcerange="-7 7" forcelimited="true" ctrlrange="-2 2" ctrllimited="true"/>
-        <velocity name="v" joint="bj" kv="10" forcerange="-3 3" forcelimited="true" ctrlrange="-5 5" ctrllimited="true"/>
+        <position name="px" joint="bj" gear="1 0 0" kp="100"
+                  forcerange="-7 7" forcelimited="true" ctrlrange="-2 2" ctrllimited="true"/>
+        <velocity name="vx" joint="bj" gear="1 0 0" kv="10"
+                  forcerange="-3 3" forcelimited="true" ctrlrange="-5 5" ctrllimited="true"/>
+        <position name="py" joint="bj" gear="0 1 0" kp="100"
+                  forcerange="-8 8" forcelimited="true" ctrlrange="-2.5 2.5" ctrllimited="true"/>
+        <velocity name="vy" joint="bj" gear="0 1 0" kv="10"
+                  forcerange="-3.5 3.5" forcelimited="true" ctrlrange="-5.5 5.5" ctrllimited="true"/>
+        <position name="pz" joint="bj" gear="0 0 1" kp="100"
+                  forcerange="-9 9" forcelimited="true" ctrlrange="-3 3" ctrllimited="true"/>
+        <velocity name="vz" joint="bj" gear="0 0 1" kv="10"
+                  forcerange="-4 4" forcelimited="true" ctrlrange="-6 6" ctrllimited="true"/>
     </actuator>
 </mujoco>
 """
+        initial_ctrl = [[-2.0, 2.0], [-5.0, 5.0], [-2.5, 2.5], [-5.5, 5.5], [-3.0, 3.0], [-6.0, 6.0]]
+        initial_force = [[-7.0, 7.0], [-3.0, 3.0], [-8.0, 8.0], [-3.5, 3.5], [-9.0, 9.0], [-4.0, 4.0]]
+        updated_ctrl = [[-4.0, 4.0], [-6.0, 6.0], [-4.5, 4.5], [-6.5, 6.5], [-5.0, 5.0], [-7.0, 7.0]]
+        updated_force = [[-1.0, 2.0], [-3.0, 4.0], [-1.5, 2.5], [-3.5, 4.5], [-2.0, 3.0], [-4.0, 5.0]]
         for use_mujoco_cpu in (False, True):
             with self.subTest(use_mujoco_cpu=use_mujoco_cpu):
                 builder = ModelBuilder()
@@ -1109,28 +1123,138 @@ class TestMuJoCoActuators(unittest.TestCase):
                 solver = SolverMuJoCo(model, iterations=1, disable_contacts=True, use_mujoco_cpu=use_mujoco_cpu)
                 mj_model = solver.mj_model
                 self.assertEqual(mj_model.nu, 6)
-                self.assertEqual([mj_model.actuator(i).name for i in range(6)], ["p", "v", "p_1", "v_1", "p_2", "v_2"])
-                mjc_to_newton = solver.mjc_actuator_to_newton_idx.numpy()
+                self.assertEqual([mj_model.actuator(i).name for i in range(6)], ["px", "vx", "py", "vy", "pz", "vz"])
                 for mj_idx in range(mj_model.nu):
-                    if mjc_to_newton[mj_idx] >= 0:
-                        np.testing.assert_allclose(mj_model.actuator_forcerange[mj_idx], [-7.0, 7.0], atol=1e-5)
-                        np.testing.assert_allclose(mj_model.actuator_ctrlrange[mj_idx], [-2.0, 2.0], atol=1e-5)
-                    else:
-                        np.testing.assert_allclose(mj_model.actuator_forcerange[mj_idx], [-3.0, 3.0], atol=1e-5)
-                        np.testing.assert_allclose(mj_model.actuator_ctrlrange[mj_idx], [-5.0, 5.0], atol=1e-5)
+                    np.testing.assert_allclose(mj_model.actuator_forcerange[mj_idx], initial_force[mj_idx], atol=1e-5)
+                    np.testing.assert_allclose(mj_model.actuator_ctrlrange[mj_idx], initial_ctrl[mj_idx], atol=1e-5)
                     self.assertTrue(bool(mj_model.actuator_forcelimited[mj_idx]))
                     self.assertTrue(bool(mj_model.actuator_ctrllimited[mj_idx]))
 
-                model.mujoco.actuator_ctrlrange.assign([[-4.0, 4.0], [-6.0, 6.0]])
-                model.mujoco.actuator_forcerange.assign([[-1.0, 2.0], [-3.0, 4.0]])
+                model.mujoco.actuator_ctrlrange.assign(updated_ctrl)
+                model.mujoco.actuator_forcerange.assign(updated_force)
                 solver.notify_model_changed(ModelFlags.ACTUATOR_PROPERTIES)
                 for mj_idx in range(mj_model.nu):
-                    expected = [-4.0, 4.0] if mjc_to_newton[mj_idx] >= 0 else [-6.0, 6.0]
-                    np.testing.assert_allclose(solver.mjw_model.actuator_ctrlrange.numpy()[0, mj_idx], expected)
-                    expected_force = [-1.0, 2.0] if mjc_to_newton[mj_idx] >= 0 else [-3.0, 4.0]
-                    np.testing.assert_allclose(solver.mjw_model.actuator_forcerange.numpy()[0, mj_idx], expected_force)
+                    np.testing.assert_allclose(
+                        solver.mjw_model.actuator_ctrlrange.numpy()[0, mj_idx], updated_ctrl[mj_idx]
+                    )
+                    np.testing.assert_allclose(
+                        solver.mjw_model.actuator_forcerange.numpy()[0, mj_idx], updated_force[mj_idx]
+                    )
                     if use_mujoco_cpu:
-                        np.testing.assert_allclose(mj_model.actuator_forcerange[mj_idx], expected_force)
+                        np.testing.assert_allclose(mj_model.actuator_forcerange[mj_idx], updated_force[mj_idx])
+
+    @requires(*MUJOCO_MODULES)
+    def test_ball_joint_single_and_multi_axis_gear_parity(self):
+        """Single-axis ball actuators drive only their geared DOF; multi-axis gears fold per axis or stay direct."""
+        mujoco, _ = SolverMuJoCo.import_mujoco()
+        template = """<mujoco>
+          <option gravity="0 0 0"/>
+          <worldbody>
+            <body>
+              <joint name="ball" type="ball"/>
+              <inertial pos="0 0 0" mass="1" diaginertia="0.02 0.03 0.04"/>
+            </body>
+          </worldbody>
+          <actuator>{actuators}</actuator>
+        </mujoco>"""
+        q_wxyz = np.array([0.9, 0.1, 0.25, 0.35])
+        q_wxyz /= np.linalg.norm(q_wxyz)
+        q_xyzw = np.array([q_wxyz[1], q_wxyz[2], q_wxyz[3], q_wxyz[0]], dtype=np.float32)
+
+        act_x_default = '<position joint="ball" kp="10"/>'
+        act_x, act_y, act_z = (
+            f'<position joint="ball" kp="10" gear="{gear}"/>' for gear in ("1 0 0", "0 1 0", "0 0 1")
+        )
+        pos_mode = int(JointTargetMode.POSITION)
+        none_mode = int(JointTargetMode.NONE)
+        for label, actuators, expected_modes in (
+            ("default_x", act_x_default, [pos_mode, none_mode, none_mode]),
+            ("explicit_x", act_x, [pos_mode, none_mode, none_mode]),
+            ("explicit_y", act_y, [none_mode, pos_mode, none_mode]),
+            ("mano_xyz", act_x + act_y + act_z, [pos_mode] * 3),
+        ):
+            with self.subTest(case=label):
+                mjcf = template.format(actuators=actuators)
+                native_model = mujoco.MjModel.from_xml_string(mjcf)
+                native_data = mujoco.MjData(native_model)
+                native_data.qpos[:] = q_wxyz
+                mujoco.mj_forward(native_model, native_data)
+
+                builder = ModelBuilder()
+                SolverMuJoCo.register_custom_attributes(builder)
+                builder.add_mjcf(mjcf)
+                model = builder.finalize()
+                self.assertEqual(model.joint_target_mode.numpy().tolist(), expected_modes)
+                np.testing.assert_array_equal(
+                    model.mujoco.ctrl_source.numpy(),
+                    [int(SolverMuJoCo.CtrlSource.JOINT_TARGET)] * native_model.nu,
+                )
+
+                solver = SolverMuJoCo(model, use_mujoco_cpu=True)
+                self.assertEqual(solver.mj_model.nu, native_model.nu)
+                newton_data = mujoco.MjData(solver.mj_model)
+                newton_data.qpos[:] = q_wxyz
+                mujoco.mj_forward(solver.mj_model, newton_data)
+                np.testing.assert_allclose(newton_data.qfrc_actuator, native_data.qfrc_actuator, atol=1e-5)
+
+        # Closed-loop step parity with scaled negative gear on Y and oblique CTRL_DIRECT gear.
+        geared_mjcf = template.format(
+            actuators=(
+                '<position name="py" joint="ball" kp="12" kv="1.5" gear="0 -2 0" '
+                'ctrlrange="-0.8 0.8" ctrllimited="true" forcerange="-5 15" forcelimited="true"/>'
+                '<position name="p_oblique" joint="ball" kp="8" gear="0.6 0.8 0"/>'
+            )
+        )
+        native_model = mujoco.MjModel.from_xml_string(geared_mjcf)
+        native_data = mujoco.MjData(native_model)
+        native_data.qpos[:] = q_wxyz
+        native_data.qvel[:] = [0.2, -0.3, 0.4]
+        native_data.ctrl[:] = [0.5, -0.3]
+        mujoco.mj_step(native_model, native_data)
+
+        builder = ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        builder.add_mjcf(geared_mjcf)
+        model = builder.finalize()
+        self.assertEqual(
+            model.joint_target_mode.numpy().tolist(),
+            [int(JointTargetMode.NONE), int(JointTargetMode.POSITION), int(JointTargetMode.NONE)],
+        )
+        np.testing.assert_array_equal(
+            model.mujoco.ctrl_source.numpy(),
+            [int(SolverMuJoCo.CtrlSource.JOINT_TARGET), int(SolverMuJoCo.CtrlSource.CTRL_DIRECT)],
+        )
+        np.testing.assert_allclose(model.mujoco.actuator_gear.numpy()[0], [0.0, 1.0, 0.0, 0.0, 0.0, 0.0])
+        np.testing.assert_allclose(model.mujoco.actuator_forcerange.numpy()[0], [-30.0, 10.0])
+        np.testing.assert_allclose(model.mujoco.actuator_ctrlrange.numpy()[0], [-0.4, 0.4])
+
+        for use_mujoco_cpu in (True, False):
+            with self.subTest(geared_step_cpu=use_mujoco_cpu):
+                solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu)
+                state_in = model.state()
+                state_out = model.state()
+                state_in.joint_q.assign(q_xyzw)
+                # Convert child-frame qvel to Newton parent-anchor joint_qd (r * w_child).
+                r = wp.quat(*q_xyzw.tolist())
+                w_parent = wp.quat_rotate(r, wp.vec3(0.2, -0.3, 0.4))
+                state_in.joint_qd.assign(np.array([w_parent[0], w_parent[1], w_parent[2]], dtype=np.float32))
+
+                control = model.control()
+                # Folded Y target in joint units: ctrl / (-2) = -0.25 rad about Y.
+                half_y = -0.125
+                control.joint_target_q.assign(np.array([0.0, np.sin(half_y), 0.0, np.cos(half_y)], dtype=np.float32))
+                # Direct control array follows MJCF actuator row order (row 1 is p_oblique).
+                control.mujoco.ctrl.assign(np.array([0.0, -0.3], dtype=np.float32))
+                solver.step(state_in, state_out, control, None, float(native_model.opt.timestep))
+
+                expected_xyzw = np.array(
+                    [native_data.qpos[1], native_data.qpos[2], native_data.qpos[3], native_data.qpos[0]],
+                    dtype=np.float32,
+                )
+                actual_xyzw = state_out.joint_q.numpy()
+                if np.dot(actual_xyzw, expected_xyzw) < 0.0:
+                    actual_xyzw = -actual_xyzw
+                np.testing.assert_allclose(actual_xyzw, expected_xyzw, atol=1e-5)
 
     @requires(*MUJOCO_MODULES)
     def test_parsing_ctrl_direct_true(self):
