@@ -173,6 +173,31 @@ def _row(data: JointMimicData, follower: int, component: int, body_q: wp.array[w
     return row
 
 
+@wp.kernel(module="unique", enable_backward=False)
+def accumulate_joint_mimic_contact_hessian(
+    data: JointMimicData,
+    body_q: wp.array[wp.transform],
+    body_hessian_ll: wp.array[wp.mat33],
+    body_hessian_al: wp.array[wp.mat33],
+    body_hessian_aa: wp.array[wp.mat33],
+):
+    """Add each mimic row's material stiffness to contact conditioning, merging shared-body gradients."""
+    follower = wp.tid()
+    if not _active(data, follower):
+        return
+    count = data.joint_dof_dim[follower, 0] + data.joint_dof_dim[follower, 1]
+    for component in range(count):
+        row = _row(data, follower, component, body_q)
+        for i in range(4):
+            body = row.bodies[i]
+            if body >= 0:
+                linear = wp.spatial_top(row.gradients[i])
+                angular = wp.spatial_bottom(row.gradients[i])
+                wp.atomic_add(body_hessian_ll, body, row.stiffness * wp.outer(linear, linear))
+                wp.atomic_add(body_hessian_al, body, row.stiffness * wp.outer(angular, linear))
+                wp.atomic_add(body_hessian_aa, body, row.stiffness * wp.outer(angular, angular))
+
+
 @wp.kernel
 def accumulate_joint_mimics(
     data: JointMimicData,
