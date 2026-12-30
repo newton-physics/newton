@@ -82,16 +82,96 @@ def test_mass_matrix_uses_child_bodies(test, device):
                 np.testing.assert_allclose(actual, expected, rtol=1e-5)
 
 
+def _build_chain(device, joint_types: tuple[str, ...], child_first: bool) -> tuple[newton.Model, list[int]]:
+    """Build a serial chain, and return its joints from the root to the tip whatever order they are created in."""
+    builder = newton.ModelBuilder()
+    links = [builder.add_link(mass=m, inertia=wp.mat33(np.eye(3) * 0.1 * m)) for m in range(1, len(joint_types) + 1)]
+    joints = [-1] * len(links)
+    order = range(len(links))
+    for i in reversed(order) if child_first else order:
+        parent = links[i - 1] if i else -1
+        parent_xform = wp.transform((0.5, 0.0, 0.0), wp.quat_identity())
+        child_xform = wp.transform((-0.5, 0.0, 0.0), wp.quat_identity())
+        if joint_types[i] == "free":
+            joints[i] = builder.add_joint_free(links[i], parent=parent, parent_xform=parent_xform)
+        else:
+            axis = (0.0, 1.0, 0.0) if i % 2 else (0.0, 0.0, 1.0)
+            joints[i] = builder.add_joint_revolute(
+                parent, links[i], axis=axis, parent_xform=parent_xform, child_xform=child_xform
+            )
+    builder.add_articulation(sorted(joints))
+    rng = np.random.default_rng(42)
+    for joint_type, joint in zip(joint_types, joints, strict=True):
+        dof = builder.joint_qd_start[joint]
+        dof_count = 6 if joint_type == "free" else 1
+        builder.joint_qd[dof : dof + dof_count] = rng.uniform(-2.0, 2.0, dof_count).tolist()
+        if joint_type == "revolute":
+            builder.joint_q[builder.joint_q_start[joint]] = rng.uniform(-0.5, 0.5)
+    return builder.finalize(device=device), joints
+
+
+def _by_joint(values: wp.array, model: newton.Model, joints: list[int]) -> np.ndarray:
+    """Return per-DOF values from the root to the tip of a chain."""
+    starts = model.joint_qd_start.numpy()
+    return np.concatenate([values.numpy()[starts[joint] : starts[joint + 1]] for joint in joints])
+
+
+JOINT_CHAINS = (
+    ("revolute", "revolute", "revolute"),
+    ("free", "revolute", "revolute"),
+    # The solver updates the poses again from the first free joint that has a parent
+    ("revolute", "free", "revolute", "revolute", "revolute"),
+)
+
+
+def test_step_is_independent_of_joint_order(test, device):
+    """Give the same motion when a child's joint is listed before its parent's."""
+    for joint_types in JOINT_CHAINS:
+        with test.subTest(joint_types=joint_types):
+            results = []
+            for child_first in (False, True):
+                model, joints = _build_chain(device, joint_types, child_first)
+                state_in, state_out = model.state(), model.state()
+                control = model.control()
+                solver = newton.solvers.SolverFeatherstone(model)
+                for _ in range(20):
+                    state_in.clear_forces()
+                    solver.step(state_in, state_out, control, None, 1.0e-2)
+                    state_in, state_out = state_out, state_in
+                results.append(
+                    (_by_joint(state_in.joint_qd, model, joints), state_in.body_q.numpy(), state_in.body_qd.numpy())
+                )
+            for actual, expected in zip(results[1], results[0], strict=True):
+                np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-4)
+
+
+def test_inverse_dynamics_is_independent_of_joint_order(test, device):
+    """Give the same gravity and Coriolis forces when a child's joint is listed before its parent's."""
+    for joint_types in JOINT_CHAINS:
+        with test.subTest(joint_types=joint_types):
+            results = []
+            for child_first in (False, True):
+                model, joints = _build_chain(device, joint_types, child_first)
+                state = model.state()
+                newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+                forces = [wp.zeros(model.joint_dof_count, dtype=float, device=device) for _ in range(2)]
+                newton.eval_inverse_dynamics_passive(model, state, gravity_force=forces[0], coriolis_force=forces[1])
+                results.append([_by_joint(force, model, joints) for force in forces])
+            for actual, expected in zip(results[1], results[0], strict=True):
+                test.assertGreater(np.abs(expected).max(), 0.1)
+                np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-4)
+
+
 class TestFeatherstoneBodyOrder(unittest.TestCase):
     pass
 
 
-add_function_test(
-    TestFeatherstoneBodyOrder,
-    "test_mass_matrix_uses_child_bodies",
+for _test in (
     test_mass_matrix_uses_child_bodies,
-    devices=get_test_devices(),
-)
+    test_step_is_independent_of_joint_order,
+    test_inverse_dynamics_is_independent_of_joint_order,
+):
+    add_function_test(TestFeatherstoneBodyOrder, _test.__name__, _test, devices=get_test_devices())
 
 
 if __name__ == "__main__":
