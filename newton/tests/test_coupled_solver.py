@@ -752,6 +752,63 @@ class TestModelView(unittest.TestCase):
 class TestSolverCoupledContactsAndMPM(unittest.TestCase):
     """Test coupled contact preparation and implicit MPM integration."""
 
+    def test_implicit_mpm_step_preserves_particle_history(self):
+        """Carry the MPM entry's updated particle history through consecutive coupled steps."""
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        SolverImplicitMPM.register_custom_attributes(builder)
+        for x in (-0.025, 0.025, 0.25):
+            builder.add_particle(pos=(x, 0.0, 0.0), vel=(-x, 0.0, 0.0), mass=0.1, radius=0.025)
+        model = builder.finalize(device="cpu")
+        model.mpm.young_modulus.fill_(1.0e4)
+        config = SolverImplicitMPM.Config(grid_type="dense", grid_padding=1, voxel_size=0.1, max_iterations=1)
+        coupled = SolverCoupled(
+            model,
+            entries=[
+                SolverCoupled.Entry(
+                    name="mpm",
+                    solver=lambda view: SolverImplicitMPM(view, config=config, enable_timers=False),
+                    particles=[0, 1],
+                )
+            ],
+        )
+        state_in, state_out = model.state(), model.state()
+        state_in.mpm.particle_Jp.assign([0.9, 0.8, 0.7])
+        coupled.step(state_in, state_out, None, None, 0.01)
+        output = coupled.entry_state("mpm", "output").mpm
+        history = {
+            name: getattr(output, name).numpy()[:2].copy()
+            for name in ("particle_qd_grad", "particle_stress", "particle_elastic_strain", "particle_Jp")
+        }
+        self.assertTrue(np.any(history["particle_qd_grad"]))
+        first_input = coupled.entry_state("mpm", "input").mpm
+        np.testing.assert_array_equal(first_input.particle_Jp.numpy()[:2], state_in.mpm.particle_Jp.numpy()[:2])
+        self.assertEqual(state_out.mpm.particle_Jp.numpy()[2], np.float32(0.7))
+        state_in.mpm.particle_Jp.zero_()
+        coupled.step(state_out, state_in, None, None, 0.01)
+        next_input = coupled.entry_state("mpm", "input").mpm
+        next_output = coupled.entry_state("mpm", "output").mpm
+
+        def check_owned_history():
+            for name, expected in history.items():
+                np.testing.assert_array_equal(getattr(next_input, name).numpy()[:2], expected, err_msg=name)
+                np.testing.assert_array_equal(getattr(state_out.mpm, name).numpy()[:2], expected, err_msg=name)
+                np.testing.assert_array_equal(
+                    getattr(state_in.mpm, name).numpy()[:2], getattr(next_output, name).numpy()[:2], err_msg=name
+                )
+
+        check_owned_history()
+        self.assertEqual(state_in.mpm.particle_Jp.numpy()[2], np.float32(0.7))
+
+        with wp.ScopedCapture(device="cpu", force_module_load=False) as capture:
+            coupled._distribute_state(state_out)
+            coupled._reconcile_state(state_in)
+        for name in history:
+            getattr(next_input, name).zero_()
+            getattr(state_in.mpm, name).zero_()
+        wp.capture_launch(capture.graph)
+        check_owned_history()
+        self.assertEqual(state_in.mpm.particle_Jp.numpy()[2], 0.0)
+
     def test_implicit_mpm_reset_syncs_namespaced_non_in_place_state(self):
         """Verify coupled reset mirrors MPM history into the non-in-place output state."""
         world_builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))

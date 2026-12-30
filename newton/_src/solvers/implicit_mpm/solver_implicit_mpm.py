@@ -1825,6 +1825,14 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             )
         )
 
+    _coupling_particle_state_attributes = (
+        "mpm:particle_qd_grad",
+        "mpm:particle_elastic_strain",
+        "mpm:particle_Jp",
+        "mpm:particle_stress",
+    )
+    """Particle history advanced by :meth:`step`. Rendering frames advance separately in :meth:`update_particle_frames`."""
+
     _rheology_acceleration = "nesterov"
     """Acceleration of the rheology iterations, ``"nesterov"`` or ``"none"``, see ``solve_rheology``."""
 

@@ -3803,6 +3803,8 @@ class SolverCoupledADMM(SolverCoupled):
         if buf.particle_q_n is not None:
             wp.copy(entry.state_0.particle_q, buf.particle_q_n)
             wp.copy(entry.state_0.particle_qd, buf.particle_qd_n)
+            if iteration_restart and entry.in_place:
+                self._distribute_particle_history(state_in, entry)
             flags |= StateFlags.PARTICLE
 
         if buf.joint_q_n is not None:
