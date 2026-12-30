@@ -1,0 +1,1 @@
+Fixes the unreleased custom attribute merge handler context from #5100 for self-merges.

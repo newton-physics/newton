@@ -32,7 +32,10 @@ KNOWN_FORWARD_ALL = {
     "newton.viewer": {"_viewer": "newton._src.viewer"},
 }
 KNOWN_LAZY_MAPS = {"newton._src.solvers": "_LAZY_IMPORTS", "newton._src.viewer": "_LAZY_IMPORTS"}
-VIRTUAL_MODULES = {"newton.solvers.experimental.coupled": "newton._src.solvers.coupled"}
+VIRTUAL_MODULES = {
+    "newton.solvers.experimental.coupled": "newton._src.solvers.coupled",
+    "newton.solvers.experimental.mpm_activity": "newton._src.solvers.implicit_mpm.mpm_activity",
+}
 
 MAX_FILES = 2_000
 MAX_FILE_BYTES = 2 * 1024 * 1024

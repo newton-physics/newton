@@ -285,6 +285,18 @@ an error if either case would create a chain. When importing URDF,
 :meth:`newton.ModelBuilder.add_urdf` composes chained ``<mimic>`` coefficients
 into direct references to independent joints.
 
+When importing USD, equivalent reciprocal mimic declarations are stored as a
+single relationship. This supports assets that declare both directions through
+Newton or PhysX mimic schemas. The importer retains the Newton-authored
+follower for a mixed-schema pair, regardless of joint order. For pairs using
+the same schema, the first joint in import order remains the follower. Newton
+also takes precedence when both schemas occur on the same joint. This
+selection does not reroot a reciprocal pair to accommodate
+additional followers: declarations that produce a chain raise an error. Conflicting
+reciprocal equations raise an error naming both joints and their coefficients.
+The equivalence check allows USD float-storage rounding; coarsely rounded decimal
+inverses such as 3 and 0.3333 remain conflicting equations.
+
 Call :func:`newton.eval_mimic` before :func:`newton.eval_fk` when
 maximal-coordinate body poses should reflect the mimic relationship.
 :class:`newton.solvers.SolverSemiImplicit` enforces these relationships with
@@ -1108,7 +1120,7 @@ Newton can evaluate the **manipulator equation** for an articulated rigid-body s
    * - :math:`M(q)`
      - Joint-space mass matrix, shape ``(articulation_count, max_dofs_per_articulation, max_dofs_per_articulation)``.
    * - :math:`g(q) = \partial U / \partial q`
-     - Gravity force, where :math:`U(q) = \sum_i -m_i\, \mathbf{g} \cdot \mathbf{x}_{\text{com},i}` is the system's gravitational potential energy (sum over bodies of mass × gravity-vector · CoM position). Equivalently, the feed-forward joint-space force a controller must apply to hold the articulation static under gravity.
+     - Gravity force, where :math:`U(q) = \sum_i -s_i\, m_i\, \mathbf{g} \cdot \mathbf{x}_{\text{com},i}` is the system's gravitational potential energy (sum over bodies of gravity scale × mass × gravity-vector · CoM position, with :math:`s_i` = :attr:`Model.body_gravity_scale` ``[i]``). Equivalently, the feed-forward joint-space force a controller must apply to hold the articulation static under gravity.
    * - :math:`C(q, \dot{q})\, \dot{q}`
      - Coriolis + centrifugal force.
 

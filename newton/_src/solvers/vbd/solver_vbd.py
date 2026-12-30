@@ -684,7 +684,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         rigid_joint_linear_kd: float | None = None,  # Absolute damping for non-rod linear joint constraints
         rigid_joint_angular_kd: float | None = None,  # Absolute damping for non-rod angular joint constraints
         # Tendons
-        tendon_max_sweeps: int = 256,
+        tendon_max_sweeps: int | None = None,
         tendon_settle_tol: float = 1.0e-3,
         tendon_settle_atol: float = 1.0e-6,
         tendon_activation_tol: float = 2.0e-3,
@@ -900,7 +900,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 solve, and the joint dual update with Warp's ``fast_math``
                 (approximate division and square root). Results change at the
                 floating-point rounding level. Ignored on CPU.
-            tendon_max_sweeps: Maximum capstan material-relaxation sweeps per VBD iteration.
+            tendon_max_sweeps: Maximum capstan material sweeps per solve. By default, up to 256,
+                or eight for provisional elastic-wrap solves with early-out. An explicit limit applies at every pose.
             tendon_settle_tol: Relative projected capstan-force residual tolerance [dimensionless].
                 Checked before float32 rest-length writeback; on stiff segments, stored forces can miss this tolerance.
                 Zero disables early-out; must be finite and nonnegative.
@@ -912,7 +913,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 .. experimental::
                     The direct material solver option may change.
 
-                Inextensible tendons and oversized routes use sweeps. If direct projection cannot
+                Inextensible tendons and rigid-wrap routes with more than 32 segments between anchors use sweeps.
+                Elastic wraps use an extended direct workspace. If direct projection cannot
                 settle a valid tendon, it retries with the configured sweep budget and tolerances.
                 Direct mode requires at least one iteration and internal rigid-body integration.
                 The direct solve is not differentiable.
@@ -1058,6 +1060,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             collision_frequency_type=collision_frequency_type,
         )
         self._empty_mesh_recovery = empty_mesh_recovery(model.device.alias)
+        # Bodies integrated by another solver get their gravity there.
+        self._validate_body_gravity_scale(applies_scale=not integrates_rigid_bodies)
         # The solver's warm-start setting is authoritative for an owned pipeline:
         # multiplier restores ride the pipeline's matched contact indices, so
         # history without matching silently cold-starts every refresh (k times per
@@ -1443,10 +1447,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         self.particle_hessians = wp.zeros(self.model.particle_count, dtype=wp.mat33, device=self.device)
 
         # Validation
-        if len(self.model.particle_color_groups) == 0:
+        if not any(group.size for group in model.particle_color_groups):
             raise ValueError(
-                "model.particle_color_groups is empty! When using the SolverVBD you must call ModelBuilder.color() "
-                "or ModelBuilder.set_coloring() before calling ModelBuilder.finalize()."
+                "SolverVBD requires at least one nonempty group in model.particle_color_groups. "
+                "Call ModelBuilder.color() or ModelBuilder.set_coloring() before ModelBuilder.finalize()."
             )
 
         self.pos_prev_collision_detection = wp.zeros_like(model.particle_q, device=self.device)
@@ -1788,6 +1792,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             flags: Bitmask of :class:`~newton.ModelFlags` or custom ``int`` bits
                 indicating which model properties changed.
         """
+        if self._integrates_rigid_bodies:
+            self._notify_body_gravity_scale(flags)
         self._apply_module_options()
         dof_changed = bool(flags & (ModelFlags.JOINT_DOF_PROPERTIES | ModelFlags.JOINT_DOF_FORCE_PROPERTIES))
         joints_changed = bool(flags & ModelFlags.JOINT_PROPERTIES)

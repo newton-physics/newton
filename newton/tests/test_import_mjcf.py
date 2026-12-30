@@ -10366,6 +10366,55 @@ class TestImportMjcfComposition(unittest.TestCase):
         # Should mention the body name
         self.assertIn("robot_link", error_msg)
 
+    def test_unsupported_composition_elements_warn(self):
+        """Log a warning when <attach>, <replicate> or <flexcomp> bodies are skipped instead of dropping them silently."""
+        palm = '<body name="palm"><freejoint/><geom type="box" size="0.05 0.05 0.01"/></body>'
+        cases = {
+            "<attach> (2)": """
+<mujoco>
+  <asset><model name="finger" file="finger.xml"/></asset>
+  <worldbody>
+    <body name="palm"><freejoint/><geom type="box" size="0.05 0.05 0.01"/>
+      <attach model="finger" body="finger" prefix="a_"/>
+      <attach model="finger" body="finger" prefix="b_"/>
+    </body>
+  </worldbody>
+</mujoco>""",
+            "<replicate> (1)": f"""
+<mujoco>
+  <worldbody>
+    {palm}
+    <replicate count="3" offset="0.3 0 0">
+      <body name="ball"><freejoint/><geom type="sphere" size="0.1"/></body>
+    </replicate>
+  </worldbody>
+</mujoco>""",
+            "<flexcomp> (1)": f"""
+<mujoco>
+  <worldbody>
+    {palm}
+    <flexcomp name="cloth" type="grid" count="3 3 1" spacing="0.1 0.1 0.1" radius="0.01" dim="2" mass="1"/>
+  </worldbody>
+</mujoco>""",
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with open(os.path.join(tmpdir, "finger.xml"), "w") as f:
+                f.write(
+                    '<mujoco><worldbody><body name="finger"><joint type="hinge"/>'
+                    '<geom type="capsule" size="0.01 0.05"/></body></worldbody></mujoco>'
+                )
+            for expected, mjcf in cases.items():
+                with self.subTest(element=expected):
+                    path = os.path.join(tmpdir, "scene.xml")
+                    with open(path, "w") as f:
+                        f.write(mjcf)
+                    builder = newton.ModelBuilder()
+                    with self.assertLogs("newton", level="WARNING") as logs:
+                        builder.add_mjcf(path)
+                    self.assertIn(expected, "\n".join(logs.output))
+                    # The supported part of the scene still imports.
+                    self.assertEqual(builder.body_count, 1)
+
 
 class TestMjcfInclude(unittest.TestCase):
     """Tests for MJCF <include> tag support."""
@@ -14899,12 +14948,17 @@ class TestImportMjcfMocapBodies(unittest.TestCase):
         # Explicitly keeping a converted loop-closing equality FIXED joint preserves it in joint_remap.
         keep_builder = newton.ModelBuilder()
         keep_builder.add_mjcf(weld_template.format(b1="target", b2="arm"), collapse_fixed_joints=False)
-        eq_jnt_idx = int(keep_builder._eq_attr("equality_constraint_target").values[0])
+        eq_jnt_idx = int(keep_builder.custom_attributes["mujoco:equality_constraint_target"].values[0])
         collapse_res = keep_builder.collapse_fixed_joints(joints_to_keep=[eq_jnt_idx])
         self.assertIn(eq_jnt_idx, collapse_res["joint_remap"])
         remapped_eq_jnt = collapse_res["joint_remap"][eq_jnt_idx]
-        self.assertEqual(int(keep_builder._eq_attr("equality_constraint_target").values[0]), remapped_eq_jnt)
-        self.assertEqual(int(keep_builder._eq_attr("equality_constraint_target_kind").values[0]), 1)
+        self.assertEqual(
+            int(keep_builder.custom_attributes["mujoco:equality_constraint_target"].values[0]), remapped_eq_jnt
+        )
+        self.assertEqual(
+            int(keep_builder.custom_attributes["mujoco:equality_constraint_target_kind"].values[0]),
+            int(MjcEqualityTargetKind.JOINT),
+        )
 
         # Equality weld between the roots of two separate articulations must not merge the dynamic body.
         standalone_builder = newton.ModelBuilder()

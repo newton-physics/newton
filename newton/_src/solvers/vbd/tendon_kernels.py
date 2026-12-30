@@ -12,7 +12,7 @@ from ..tendon_kernels import (
     tendon_damping_bounds,
     tendon_damping_tangent,
     tendon_damping_tension,
-    tendon_material_tension,
+    tendon_elongation,
     tendon_segment_length_rate_from_poses,
 )
 
@@ -132,10 +132,11 @@ def update_tendon_segment_diagnostics(
     length = wp.length(attachment_r - attachment_l)
     length_rate = (length - seg_length_prev[seg]) / dt
     compliance = wp.max(_segment_compliance(elasticity, seg, seg_rest_length[seg]), _MIN_TENDON_COMPLIANCE)
-    seg_material_tension[seg] = tendon_material_tension(length, seg_rest_length[seg], compliance)
+    elongation = tendon_elongation(elasticity, seg, length, seg_rest_length[seg])
+    seg_material_tension[seg] = wp.max(elongation, 0.0) / wp.max(compliance, 1.0e-30)
     damping = seg_active_damping[seg]
     seg_damping_tension[seg] = tendon_damping_tension(
-        length - seg_rest_length[seg],
+        elongation,
         extension_start[seg],
         tendon_damping_bounds(damping * length_rate, damping, other_rates[seg]),
         damping / dt,
@@ -192,7 +193,7 @@ def _tendon_span_tension(
         attachment_r,
     )
     stiffness = 1.0 / compliance
-    stretch = length - rest_length
+    stretch = tendon_elongation(elasticity, seg, length, rest_length)
     damping = seg_active_damping[seg]
     return wp.max(
         stiffness * stretch
@@ -390,7 +391,7 @@ def evaluate_tendon_force_hessians(
 
         stiffness = 1.0 / compliance
         damping = seg_active_damping[seg]
-        stretch = length - rest_length
+        stretch = tendon_elongation(elasticity, seg, length, rest_length)
         tension = stiffness * stretch + tendon_damping_tension(
             stretch,
             extension_start[seg],

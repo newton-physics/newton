@@ -7,6 +7,7 @@ import gc
 import math
 import unittest
 import weakref
+from unittest.mock import patch
 
 import numpy as np
 import warp as wp
@@ -261,6 +262,50 @@ def test_fixed_base_sibling_branches_use_diagonal_mass_path(test, device):
         np.testing.assert_allclose(diagonal[0], dense[0], rtol=0.0, atol=2.0e-6)
         np.testing.assert_allclose(diagonal[1], dense[1], rtol=0.0, atol=2.0e-6)
 
+    # Propagation keeps the tiled path above the small-group threshold.
+    options = {
+        "articulated_contact_response": "propagation",
+        "articulation_constraint_max": 64,
+        "enable_joint_limits": False,
+    }
+    test.assertFalse(SolverSteel(model, **options)._execution_plan.use_diagonal_mass(16))
+    model = _build_fixed_base_star_model(device, num_branches=8, ground=True, armature=0.05, with_chain=True)
+    optimized = SolverSteel(model, **options)
+    test.assertEqual(optimized._diagonal_mass_sizes, frozenset((8,)))
+    reference = _star_solver(model, _DENSE_LOOP_KERNELS, **options)
+    np.testing.assert_array_equal(
+        _run_star(model, optimized, 40, contacts=True), _run_star(model, reference, 40, contacts=True)
+    )
+
+
+def test_substep_factors(test, device):
+    """Reuse factors only within a step while branches enter contact and the chain moves."""
+    model = _build_fixed_base_star_model(
+        device, num_branches=3, num_worlds=1, ground=True, armature=0.05, with_chain=True
+    )
+    options = {
+        "articulated_contact_response": "propagation",
+        "articulation_constraint_max": 64,
+        "enable_joint_limits": True,
+        "propagation_cached_response": False,
+        "propagation_same_articulation_rows": True,
+        "solve_mode": "colored",
+        "substeps": 4,
+    }
+    reference = _run_star(model, SolverSteel(model, **options), 40, contacts=True)
+    solver = SolverSteel(model, update_mass_matrix_interval=4, **options)
+    with patch.object(solver, "_stage1_crba", wraps=solver._stage1_crba) as factor:
+        result = _run_star(model, solver, 40, contacts=True)
+        test.assertEqual(factor.call_count, 40)
+    np.testing.assert_allclose(result, reference, rtol=0.0, atol=2.0e-6)
+
+    if model.device.is_cuda:
+        tree = SolverSteel(model, parallel_tree=True, **options)
+        with patch.object(tree, "_stage7_update_kinematics", wraps=tree._stage7_update_kinematics) as publish:
+            result = _run_star(model, tree, 40, contacts=True)
+            test.assertEqual(publish.call_count, 40)
+        np.testing.assert_allclose(result, reference, rtol=0.0, atol=2.0e-6)
+
 
 def test_diagonal_mass_rows_match_dense_and_sparse_factors(test, device):
     """Match the dense loop kernels bitwise, and the sparse factors, with contact and limit rows."""
@@ -368,6 +413,7 @@ for _name, _func in (
         "test_diagonal_mass_rows_match_dense_and_sparse_factors",
         test_diagonal_mass_rows_match_dense_and_sparse_factors,
     ),
+    ("test_substep_factors", test_substep_factors),
     ("test_sleeping_diagonal_dynamics_skip_is_exact", test_sleeping_diagonal_dynamics_skip_is_exact),
 ):
     add_function_test(TestSteelDiagonalMass, _name, _func, devices=devices)
@@ -445,6 +491,32 @@ def _run_trajectory(model, solver, num_steps):
         state_0, state_1 = state_1, state_0
         history.append(state_0.joint_q.numpy().copy())
     return np.stack(history)
+
+
+def test_reinserted_tree_starts_fresh_interval(test, device):
+    """An inserted arm follows its first trajectory regardless of when the slot became available."""
+    model = _build_model(device, ground=False)
+    solver = SolverSteel(model, update_mass_matrix_interval=4)
+    initial = _make_initial_state(model)
+    control = model.control()
+    first, second = model.state(), model.state()
+    solver.step(initial, first, control, None, DT)
+    solver.step(first, second, control, None, DT)
+    width = len(INITIAL_JOINT_Q)
+    expected = second.joint_qd.numpy()[:width].copy()
+
+    active = wp.array([False, True], dtype=wp.bool, device=device)
+    solver.set_articulation_activity(second, active)
+    solver.step(second, first, control, None, DT)
+    wp.copy(first.joint_q, initial.joint_q, count=width)
+    wp.copy(first.joint_qd, initial.joint_qd, count=width)
+    active.fill_(True)
+    solver.set_articulation_activity(first, active)
+    solver.step(first, second, control, None, DT)
+    solver.step(second, first, control, None, DT)
+    np.testing.assert_array_equal(first.joint_qd.numpy()[:width], expected)
+    # Only the continuously active arm is due for its periodic refresh.
+    np.testing.assert_array_equal(solver._mass_update_mask.numpy(), [0, 1])
 
 
 def test_mass_refresh_cadence_follows_interval(test, device, solve_mode="serial"):
@@ -583,6 +655,7 @@ class TestSteelMassUpdateInterval(unittest.TestCase):
 
 
 for _name in (
+    "test_reinserted_tree_starts_fresh_interval",
     "test_mass_refresh_cadence_follows_interval",
     "test_stale_factorization_stays_close_to_interval_one",
     "test_model_change_request_refreshes_a_reuse_step",

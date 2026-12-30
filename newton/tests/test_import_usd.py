@@ -3803,6 +3803,29 @@ class TestImportSampleAssetsBasic(unittest.TestCase):
         )
         self.assertNotIn(gaussian.GetPath().pathString, result_no_visuals["path_shape_map"])
 
+    @requires("pxr.Usd")
+    def test_gaussian_under_mirrored_parent_keeps_its_transform(self):
+        """Leave Gaussian splats on the plain decomposition under a mirrored parent.
+
+        The builder drops the sign of a Gaussian's scale, so the axis flip that carries the mirror of
+        other visual shapes would only turn the cloud about its origin.
+        """
+        from pxr import Gf, Sdf, Usd, UsdGeom
+
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        mirrored = UsdGeom.Xform.Define(stage, "/World")
+        mirrored.AddScaleOp().Set(Gf.Vec3f(1.0, -1.0, 1.0))
+        gaussian = stage.DefinePrim("/World/Gaussian", "ParticleField3DGaussianSplat")
+        gaussian.CreateAttribute("positions", Sdf.ValueTypeNames.Point3fArray).Set([(1.0, 0.0, 0.0)])
+
+        builder = newton.ModelBuilder()
+        result = builder.add_usd(stage)
+        shape = result["path_shape_map"][gaussian.GetPath().pathString]
+
+        center = wp.transform_point(builder.shape_transform[shape], wp.vec3(1.0, 0.0, 0.0))
+        np.testing.assert_allclose(np.array(center), [1.0, 0.0, 0.0], atol=1.0e-6)
+
     @staticmethod
     def _define_gaussian_prim(
         stage,
@@ -4927,6 +4950,58 @@ def Xform "EmptyTensor" (
         # Use assertIn/list checking since order is not strictly guaranteed without path map
         self.assertTrue(np.any(np.isclose(gravcomp, 0.5)))
         self.assertTrue(np.any(np.isclose(gravcomp, 0.0)))
+
+    @requires("pxr.Usd")
+    def test_import_usd_gravity_scale(self):
+        """Import PhysX gravity exclusions as body gravity scales, leaving native gravcomp unchanged."""
+        from pxr import Sdf, Usd, UsdPhysics
+
+        stage = Usd.Stage.CreateInMemory()
+        UsdPhysics.Scene.Define(stage, "/physicsScene")
+        authored = {
+            "Disabled": {"physxRigidBody:disableGravity": True},
+            "Enabled": {"physxRigidBody:disableGravity": False},
+            "Gravcomp": {"physxRigidBody:disableGravity": True, "mjc:gravcomp": 0.5},
+            "Default": {},
+        }
+        for i, (name, attributes) in enumerate(authored.items()):
+            prim = stage.DefinePrim(f"/{name}", "Xform")
+            prim.CreateAttribute("xformOp:translate", Sdf.ValueTypeNames.Double3).Set((2.0 * i, 0.0, 0.0))
+            prim.CreateAttribute("xformOpOrder", Sdf.ValueTypeNames.TokenArray).Set(["xformOp:translate"])
+            UsdPhysics.RigidBodyAPI.Apply(prim)
+            mass = UsdPhysics.MassAPI.Apply(prim)
+            mass.CreateMassAttr(1.0)
+            mass.CreateDiagonalInertiaAttr((0.01, 0.01, 0.01))
+            for attribute, value in attributes.items():
+                value_type = Sdf.ValueTypeNames.Bool if isinstance(value, bool) else Sdf.ValueTypeNames.Float
+                prim.CreateAttribute(attribute, value_type).Set(value)
+
+        resolvers = {
+            "newton": (None, {}),
+            "newton_physx": (
+                [newton.usd.SchemaResolverNewton(), newton.usd.SchemaResolverPhysx()],
+                {"Disabled": 0.0, "Gravcomp": 0.0},
+            ),
+        }
+        for case, (schema_resolvers, expected) in resolvers.items():
+            with self.subTest(resolvers=case):
+                builder = newton.ModelBuilder()
+                SolverMuJoCo.register_custom_attributes(builder)
+                builder.add_usd(stage, schema_resolvers=schema_resolvers)
+                model = builder.finalize(device="cpu")
+                scales = dict(zip(model.body_label, model.body_gravity_scale.numpy(), strict=True))
+                gravcomp = dict(zip(model.body_label, model.mujoco.gravcomp.numpy(), strict=True))
+                for name in authored:
+                    self.assertEqual(scales[f"/{name}"], expected.get(name, 1.0), name)
+                    self.assertEqual(gravcomp[f"/{name}"], 0.5 if name == "Gravcomp" else 0.0, name)
+
+                # The imported scales reach the dynamics: one Featherstone step from rest.
+                state_0, state_1 = model.state(), model.state()
+                newton.solvers.SolverFeatherstone(model).step(state_0, state_1, None, None, 0.01)
+                gravity = model.gravity.numpy()[0]
+                for body, label in enumerate(model.body_label):
+                    expected_velocity = 0.01 * expected.get(label[1:], 1.0) * gravity
+                    np.testing.assert_allclose(state_1.body_qd.numpy()[body, :3], expected_velocity, atol=1.0e-5)
 
     def _make_joint_stiffness_damping_model(self):
         """Build the shared USD joint-gains fixture."""
@@ -13660,6 +13735,111 @@ def Xform "Body" (
 
 class TestImportUsdMimicJoint(unittest.TestCase):
     """Tests for PhysxMimicJointAPI parsing during USD import."""
+
+    @requires("pxr.Usd")
+    def test_reciprocal_mimic_schemas_preserve_one_relation(self):
+        """Deduplicate equivalent reciprocal declarations and reject conflicting cycles."""
+        from pxr import Sdf, Usd, UsdGeom, UsdPhysics
+
+        for schemas in (("Newton", "Physx"), ("Physx", "Newton"), ("Newton", "Newton"), ("Physx", "Physx")):
+            for offset, multiplier in ((0.0, 1.0), (0.125, -2.0), (0.15, 0.3), (0.0, 3.0)):
+                for conflict in (None, "offset", "multiplier", *(("rounded_multiplier",) if multiplier == 3.0 else ())):
+                    with self.subTest(schemas=schemas, offset=offset, multiplier=multiplier, conflict=conflict):
+                        stage = Usd.Stage.CreateInMemory()
+                        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+                        UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+                        UsdPhysics.SetStageKilogramsPerUnit(stage, 1.0)
+                        root = stage.DefinePrim("/Robot", "Xform")
+                        stage.SetDefaultPrim(root)
+                        UsdPhysics.ArticulationRootAPI.Apply(root)
+                        for name in ("base", "left", "right"):
+                            body = stage.DefinePrim(f"/Robot/{name}", "Cube")
+                            UsdPhysics.RigidBodyAPI.Apply(body)
+                            mass = UsdPhysics.MassAPI.Apply(body)
+                            mass.CreateMassAttr(1.0)
+                            mass.CreateDiagonalInertiaAttr((0.1, 0.1, 0.1))
+                        fixed = UsdPhysics.FixedJoint.Define(stage, "/Robot/fixed")
+                        fixed.CreateBody1Rel().SetTargets(["/Robot/base"])
+                        joints = []
+                        for name in ("left", "right"):
+                            joint = UsdPhysics.PrismaticJoint.Define(stage, f"/Robot/{name}_joint")
+                            joint.CreateAxisAttr("X")
+                            joint.CreateBody0Rel().SetTargets(["/Robot/base"])
+                            joint.CreateBody1Rel().SetTargets([f"/Robot/{name}"])
+                            joints.append(joint.GetPrim())
+                        reverse_offset = -offset / multiplier + (0.01 if conflict == "offset" else 0.0)
+                        reverse_multiplier = 1.0 / multiplier + (0.01 if conflict == "multiplier" else 0.0)
+                        if conflict == "rounded_multiplier":
+                            reverse_multiplier = 0.3333
+                        for i, (schema, coefficients) in enumerate(
+                            zip(schemas, ((reverse_offset, reverse_multiplier), (offset, multiplier)), strict=True)
+                        ):
+                            follower, leader = joints[i], joints[1 - i]
+                            coef0, coef1 = coefficients
+                            if schema == "Newton":
+                                follower.ApplyAPI("NewtonMimicAPI")
+                                follower.GetRelationship("newton:mimicJoint").SetTargets([leader.GetPath()])
+                                follower.GetAttribute("newton:mimicCoef0").Set(coef0)
+                                follower.GetAttribute("newton:mimicCoef1").Set(coef1)
+                            else:
+                                follower.SetMetadata(
+                                    "apiSchemas", Sdf.TokenListOp.Create(prependedItems=["PhysxMimicJointAPI:transX"])
+                                )
+                                follower.CreateRelationship("physxMimicJoint:transX:referenceJoint").SetTargets(
+                                    [leader.GetPath()]
+                                )
+                                follower.CreateAttribute("physxMimicJoint:transX:offset", Sdf.ValueTypeNames.Float).Set(
+                                    -coef0
+                                )
+                                follower.CreateAttribute(
+                                    "physxMimicJoint:transX:gearing", Sdf.ValueTypeNames.Float
+                                ).Set(-coef1)
+                        builder = newton.ModelBuilder()
+                        if conflict is not None:
+                            with self.assertRaisesRegex(
+                                ValueError, "Conflicting reciprocal USD mimic declarations.*left_joint.*right_joint"
+                            ):
+                                builder.add_usd(stage)
+                            continue
+                        result = builder.add_usd(stage)
+                        left, right = (result["path_joint_map"][str(joint.GetPath())] for joint in joints)
+                        followers = [i for i, reference in enumerate(builder.joint_mimic_joint) if reference >= 0]
+                        self.assertEqual(len(followers), 1)
+                        follower = followers[0]
+                        self.assertEqual(follower, right if schemas == ("Physx", "Newton") else left)
+                        leader = builder.joint_mimic_joint[follower]
+                        self.assertEqual({follower, leader}, {left, right})
+                        self.assertEqual(builder.joint_mimic_joint[leader], -1)
+                        expected = (
+                            (offset, multiplier) if follower == right else (-offset / multiplier, 1.0 / multiplier)
+                        )
+                        np.testing.assert_allclose(
+                            builder.joint_mimic_coeffs[follower], expected, rtol=0.0, atol=1.0e-7
+                        )
+                        for device in devices:
+                            with self.subTest(device=device):
+                                model = builder.finalize(device=device)
+                                self.assertEqual(model.joint_mimic_joint.numpy()[follower], leader)
+                                state = model.state()
+                                positions = np.linspace(0.2, 1.1, model.joint_coord_count, dtype=np.float32)
+                                velocities = np.linspace(-0.7, 0.8, model.joint_dof_count, dtype=np.float32)
+                                state.joint_q.assign(positions)
+                                state.joint_qd.assign(velocities)
+                                newton.eval_mimic(model, state)
+                                result_q, result_qd = state.joint_q.numpy(), state.joint_qd.numpy()
+                                follower_q, leader_q = builder.joint_q_start[follower], builder.joint_q_start[leader]
+                                follower_qd, leader_qd = (
+                                    builder.joint_qd_start[follower],
+                                    builder.joint_qd_start[leader],
+                                )
+                                self.assertAlmostEqual(
+                                    result_q[follower_q], expected[0] + expected[1] * positions[leader_q], places=6
+                                )
+                                self.assertAlmostEqual(
+                                    result_qd[follower_qd], expected[1] * velocities[leader_qd], places=6
+                                )
+                                self.assertEqual(result_q[leader_q], positions[leader_q])
+                                self.assertEqual(result_qd[leader_qd], velocities[leader_qd])
 
     @requires("pxr.Usd")
     def test_physx_mimic_joint_basic(self):

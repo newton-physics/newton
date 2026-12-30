@@ -1695,8 +1695,9 @@ def test_exact_surface_contact_is_regularized(test: unittest.TestCase, device):
     row_w = wp.zeros((1, 1), dtype=wp.float32, device=device)
     wp.launch(
         compute_world_contact_bias,
-        dim=1,
+        dim=(1, 1),
         inputs=[
+            1,
             wp.array([1], dtype=wp.int32, device=device),
             wp.zeros((1, 1), dtype=wp.float32, device=device),
             wp.full((1, 1), PGS_CONSTRAINT_TYPE_CONTACT, dtype=wp.int32, device=device),

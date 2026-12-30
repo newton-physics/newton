@@ -5,7 +5,8 @@ import warp as wp
 import warp.fem as fem
 import warp.sparse as sp
 
-wp.set_module_options({"enable_backward": False})
+# Contact iterations read their own updates, so Warp must not defer the writes.
+wp.set_module_options({"enable_backward": False, "deterministic": wp.DeterministicMode.NOT_GUARANTEED})
 
 
 @wp.struct

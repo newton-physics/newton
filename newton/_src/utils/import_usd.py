@@ -1226,7 +1226,22 @@ def parse_usd(
         else:
             rel_mat = prim_world_mat
 
+        # wp.transform_decompose() expects a proper rotation: from a mirrored transform it
+        # returns an unrelated rotation and drops the reflection. Flip one local axis first,
+        # chosen perpendicular to the axis of a gprim that has one so that the flip leaves
+        # axisymmetric gprims unchanged, and give it back to meshes as the sign of that scale
+        # component.
+        # Sites keep their frame until their mirrored convention is settled, and Gaussian splats
+        # theirs because the builder drops the sign of their scale: the flip alone would turn
+        # the cloud about its origin.
+        mirror = wp.vec3(1.0)
+        if not is_site and type_name != "particlefield3dgaussiansplat" and wp.determinant(rel_mat) < 0.0:
+            has_axis = type_name in {"capsule", "cone", "cylinder", "plane"}
+            mirror[1 if has_axis and usd.get_gprim_axis(prim) == Axis.X else 0] = -1.0
+            rel_mat = rel_mat @ wp.transform_compose(wp.vec3(), wp.quat_identity(), mirror)
         xform_pos, xform_rot, scale = wp.transform_decompose(rel_mat)
+        if type_name == "mesh":
+            scale = wp.cw_mul(scale, mirror)
         if is_site and body_xform is not None:
             # Subtracting the float32 world positions above loses small site offsets
             # far from the origin. Redo the subtraction in USD double precision and
@@ -1439,10 +1454,12 @@ def parse_usd(
             prim, builder_custom_attr_body, context={"builder": builder}
         )
 
+        gravity_enabled = R.get_value(prim, prim_type=PrimType.BODY, key="gravity_enabled", default=True)
         b = builder.add_link(
             xform=xform,
             label=label,
             is_kinematic=is_kinematic,
+            gravity_scale=1.0 if gravity_enabled else 0.0,
             custom_attributes=body_custom_attrs,
         )
         builder.body_qd[b] = body_qd
@@ -2877,6 +2894,82 @@ def parse_usd(
             verbose=verbose,
         )
 
+    def _set_imported_mimic(joint_idx: int, leader_idx: int, coef0: float, coef1: float) -> None:
+        """Keep one direction of equivalent reciprocal USD declarations."""
+        if builder.joint_mimic_joint[leader_idx] == joint_idx:
+            reverse_offset, reverse_multiplier = builder.joint_mimic_coeffs[leader_idx]
+            # USD float storage can round equivalent inverse coefficients.
+            if (
+                math.isfinite(coef0)
+                and math.isfinite(coef1)
+                and math.isclose(coef1 * reverse_multiplier, 1.0, rel_tol=1.0e-6)
+                and math.isclose(coef0, -coef1 * reverse_offset, rel_tol=1.0e-6, abs_tol=1.0e-8)
+            ):
+                return
+            declarations = sorted(
+                (
+                    (builder.joint_label[joint_idx], coef0, coef1),
+                    (builder.joint_label[leader_idx], reverse_offset, reverse_multiplier),
+                )
+            )
+            raise ValueError(
+                f"Conflicting reciprocal USD mimic declarations (joint, offset, multiplier): {declarations}"
+            )
+        builder.set_joint_mimic(joint=joint_idx, reference_joint=leader_idx, coeffs=(coef0, coef1))
+
+    # Process Newton first so its choice of follower wins on equivalent reciprocal pairs across schemas.
+    # Mimic constraints from NewtonMimicAPI (run after collapse so joint indices are final).
+    for joint_path, joint_idx in path_joint_map.items():
+        joint_prim = stage.GetPrimAtPath(joint_path)
+        if not joint_prim.IsValid() or not joint_prim.HasAPI("NewtonMimicAPI"):
+            continue
+        if _has_api_schema(joint_prim, "MjcEqualityJointAPI"):
+            continue
+        mimic_enabled = usd.get_attribute(joint_prim, "newton:mimicEnabled", default=True)
+        if not mimic_enabled:
+            continue
+        leader_path, coef0, coef1 = _resolve_newton_mimic(joint_prim)
+        if leader_path is None:
+            if verbose:
+                logger.info("NewtonMimicAPI on %s has no newton:mimicJoint target; skipping", joint_path)
+            continue
+        leader_path_str = str(leader_path)
+        if leader_path_str not in path_joint_map:
+            warnings.warn(
+                f"NewtonMimicAPI on {joint_path}: leader {leader_path_str} not in path_joint_map; skipping mimic constraint.",
+                NewtonWarning,
+                stacklevel=2,
+            )
+            continue
+        # Classify from the authored USD prim rather than builder.joint_type: several
+        # single-DOF prims sharing a body pair are merged into one D6 (see
+        # parse_merged_joints), which would otherwise misread an angular follower.
+        follower_is_revolute = joint_prim.IsA(UsdPhysics.RevoluteJoint)
+        follower_is_prismatic = joint_prim.IsA(UsdPhysics.PrismaticJoint)
+        if not follower_is_revolute and not follower_is_prismatic:
+            # Spherical and D6 followers hold more than one coordinate, and a ball
+            # joint's coordinates are a quaternion rather than a scalar angle, so a
+            # single offset has no defined unit. _resolve_newton_mimic passes the
+            # value through; say so here.
+            warnings.warn(
+                f"NewtonMimicAPI on {joint_path}: newton:mimicCoef0 has no defined unit for a "
+                f"{joint_prim.GetTypeName()} follower, which is not a single-DOF joint. Using the "
+                f"authored value unconverted; the offset is applied to every coordinate.",
+                NewtonWarning,
+                stacklevel=2,
+            )
+        # Independent of units: a single-DOF prim merged into a D6 is constrained on every
+        # axis of that joint, not only the one the API was authored on.
+        if (follower_is_revolute or follower_is_prismatic) and builder.joint_type[joint_idx] == JointType.D6:
+            warnings.warn(
+                f"NewtonMimicAPI on {joint_path}: follower was merged into a multi-DOF joint, so the "
+                f"mimic relationship applies to every coordinate of that joint, not only the authored axis.",
+                NewtonWarning,
+                stacklevel=2,
+            )
+        leader_idx = path_joint_map[leader_path_str]
+        _set_imported_mimic(joint_idx, leader_idx, coef0, coef1)
+
     # Mimic constraints from PhysxMimicJointAPI (run after collapse so joint indices are final).
     # PhysxMimicJointAPI is an instance-applied schema (e.g. PhysxMimicJointAPI:rotZ)
     # that couples a follower joint to a leader (reference) joint with a gearing ratio.
@@ -2951,7 +3044,7 @@ def parse_usd(
             leader_scale = 1.0 if leader_prim.IsA(UsdPhysics.PrismaticJoint) else DegreesToRadian
             coeffs = (-offset * follower_scale, -gearing * follower_scale / leader_scale)
 
-            builder.set_joint_mimic(joint=joint_idx, reference_joint=leader_idx, coeffs=coeffs)
+            _set_imported_mimic(joint_idx, leader_idx, *coeffs)
 
             if verbose:
                 logger.info(
@@ -2962,58 +3055,6 @@ def parse_usd(
                     offset,
                     axis_instance,
                 )
-
-    # Mimic constraints from NewtonMimicAPI (run after collapse so joint indices are final).
-    for joint_path, joint_idx in path_joint_map.items():
-        joint_prim = stage.GetPrimAtPath(joint_path)
-        if not joint_prim.IsValid() or not joint_prim.HasAPI("NewtonMimicAPI"):
-            continue
-        if _has_api_schema(joint_prim, "MjcEqualityJointAPI"):
-            continue
-        mimic_enabled = usd.get_attribute(joint_prim, "newton:mimicEnabled", default=True)
-        if not mimic_enabled:
-            continue
-        leader_path, coef0, coef1 = _resolve_newton_mimic(joint_prim)
-        if leader_path is None:
-            if verbose:
-                logger.info("NewtonMimicAPI on %s has no newton:mimicJoint target; skipping", joint_path)
-            continue
-        leader_path_str = str(leader_path)
-        if leader_path_str not in path_joint_map:
-            warnings.warn(
-                f"NewtonMimicAPI on {joint_path}: leader {leader_path_str} not in path_joint_map; skipping mimic constraint.",
-                NewtonWarning,
-                stacklevel=2,
-            )
-            continue
-        # Classify from the authored USD prim rather than builder.joint_type: several
-        # single-DOF prims sharing a body pair are merged into one D6 (see
-        # parse_merged_joints), which would otherwise misread an angular follower.
-        follower_is_revolute = joint_prim.IsA(UsdPhysics.RevoluteJoint)
-        follower_is_prismatic = joint_prim.IsA(UsdPhysics.PrismaticJoint)
-        if not follower_is_revolute and not follower_is_prismatic:
-            # Spherical and D6 followers hold more than one coordinate, and a ball
-            # joint's coordinates are a quaternion rather than a scalar angle, so a
-            # single offset has no defined unit. _resolve_newton_mimic passes the
-            # value through; say so here.
-            warnings.warn(
-                f"NewtonMimicAPI on {joint_path}: newton:mimicCoef0 has no defined unit for a "
-                f"{joint_prim.GetTypeName()} follower, which is not a single-DOF joint. Using the "
-                f"authored value unconverted; the offset is applied to every coordinate.",
-                NewtonWarning,
-                stacklevel=2,
-            )
-        # Independent of units: a single-DOF prim merged into a D6 is constrained on every
-        # axis of that joint, not only the one the API was authored on.
-        if (follower_is_revolute or follower_is_prismatic) and builder.joint_type[joint_idx] == JointType.D6:
-            warnings.warn(
-                f"NewtonMimicAPI on {joint_path}: follower was merged into a multi-DOF joint, so the "
-                f"mimic relationship applies to every coordinate of that joint, not only the authored axis.",
-                NewtonWarning,
-                stacklevel=2,
-            )
-        leader_idx = path_joint_map[leader_path_str]
-        builder.set_joint_mimic(joint=joint_idx, reference_joint=leader_idx, coeffs=(coef0, coef1))
 
     # Parse Newton actuator prims from the USD stage.
     from ..actuators.command_interfaces.base import CommandInterfaceBase  # noqa: PLC0415
