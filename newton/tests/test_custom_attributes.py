@@ -3335,6 +3335,28 @@ class TestCustomFrequencyAttributes(unittest.TestCase):
         np.testing.assert_array_equal(added["custom_frequency_starts"]["test:link"], [4])
         np.testing.assert_allclose(added["moved_xforms"], [[0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 1.0]])
 
+    def test_custom_attribute_merge_handler_self_merge(self):
+        """Give a self-merge's handler the source rows, so it places only the copies."""
+
+        def place_points(destination, context):
+            # A world-point placement handler, as documented for merge handlers.
+            points = destination.custom_attributes["test:link_point"].values
+            count = context["custom_frequency_counts"]["test:link"]
+            starts = context["custom_frequency_starts"]["test:link"][context["moved_copies"]]
+            for start, xform in zip(starts.tolist(), context["moved_xforms"], strict=True):
+                for row in range(start, start + count):
+                    points[row] = wp.transform_point(wp.transform(*xform), points[row])
+
+        builder = ModelBuilder()
+        self._add_link_frequency(builder, merge_handler=place_points)
+        builder.add_shape_sphere(-1, radius=0.1)
+        builder.add_custom_values(**{"test:link_point": wp.vec3(0.0, 0.0, 0.5)})
+
+        builder.add_builder(builder, xform=wp.transform((1.0, 0.0, 0.0), wp.quat_identity()))
+
+        points = builder.custom_attributes["test:link_point"].values
+        np.testing.assert_allclose([points[0], points[1]], [[0.0, 0.0, 0.5], [1.0, 0.0, 0.5]])
+
     def test_custom_attribute_collapse_fixed_joints_handler(self):
         """Pass original indices and merge transforms to the collapse handler before references are rewritten."""
         seen = []
@@ -3458,6 +3480,28 @@ class TestCustomFrequencyAttributes(unittest.TestCase):
         self.assertEqual(tuple(builder.custom_attributes["test:joint_pair"].values[0]), (1, -2))
         self.assertEqual(builder.custom_attributes["test:default_body"].values, {0: 0})
         self.assertEqual(builder.custom_attributes["test:default_body"].default, body_a)
+
+    def test_collapse_declared_world_loop_to_articulation_root(self):
+        """Remap a declared world loop through the fixed mount that places its child."""
+        builder = ModelBuilder()
+        self._add_link_frequency(builder, loop_joint_resolver=lambda b: b.custom_attributes["test:link_joint"].values)
+        # Visit the support before the base if the loop is mistaken for a tree joint.
+        support = builder.add_link(label="support", mass=1.0)
+        base = builder.add_link(label="base", mass=1.0)
+        link = builder.add_link(label="link", mass=1.0)
+        builder.add_articulation([builder.add_joint_free(base), builder.add_joint_revolute(support, link)])
+        offset = wp.transform((0.0, 0.0, 0.2), wp.quat_identity())
+        builder.add_joint_fixed(base, support, parent_xform=offset)
+        grip = builder.add_joint_ball(-1, support, label="grip")
+        builder.add_custom_values(**{"test:link_joint": grip})
+
+        builder.collapse_fixed_joints()
+
+        self.assertEqual(builder.body_label, ["base", "link"])
+        grip = builder.custom_attributes["test:link_joint"].values[0]
+        self.assertEqual(builder.joint_label[grip], "grip")
+        self.assertEqual(builder.joint_child[grip], 0)
+        np.testing.assert_allclose(builder.joint_X_c[grip], offset, atol=1e-6)
 
     def test_custom_attribute_loop_joint_resolver(self):
         """Declared loop joints are not reported as loops that collapsing opens."""
