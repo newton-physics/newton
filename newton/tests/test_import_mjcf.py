@@ -12266,6 +12266,7 @@ class TestMjcfGeomFluid(unittest.TestCase):
         <body>
             <freejoint/>
             <geom type="ellipsoid" size="0.3 0.2 0.1" fluidcoef="2"/>
+            <geom type="ellipsoid" size="0.2 0.1 0.1" pos="0 1 0" contype="0" conaffinity="0"/>
             <geom type="box" size="0.1 0.1 0.1" pos="1 0 0" fluidshape="none"/>
         </body>
     </worldbody>
@@ -12277,8 +12278,13 @@ class TestMjcfGeomFluid(unittest.TestCase):
         solver = SolverMuJoCo(builder.finalize())
         native = SolverMuJoCo.import_mujoco()[0].MjModel.from_xml_string(mjcf)
 
-        np.testing.assert_allclose(solver.mj_model.geom_fluid, native.geom_fluid, rtol=1e-6)
-        np.testing.assert_allclose(solver.mjw_model.geom_fluid.numpy()[0], native.geom_fluid, rtol=1e-5)
+        # Newton adds non-colliding geoms first, so compare the rows in a common order.
+        def ordered(rows):
+            return rows[np.lexsort(np.round(rows, 6).T)]
+
+        np.testing.assert_allclose(ordered(solver.mj_model.geom_fluid), ordered(native.geom_fluid), rtol=1e-6)
+        mjw_fluid = solver.mjw_model.geom_fluid.numpy().reshape(native.geom_fluid.shape)
+        np.testing.assert_allclose(ordered(mjw_fluid), ordered(native.geom_fluid), rtol=1e-5)
 
     @requires(*MUJOCO_MODULES)
     def test_geom_fluid_must_match_across_worlds(self):

@@ -9037,8 +9037,18 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         flex_collider_shapes: set[int] = set()
         if len(particle_world):
             flex_collider_shapes = set(np.flatnonzero(shape_flags & ShapeFlags.COLLIDE_PARTICLES).tolist())
+        # MuJoCo applies fluid forces to a geom even when it does not collide.
+        fluid_shapes: set[int] = set()
+        if hasattr(mujoco_attrs, "geom_fluidshape"):
+            enabled = np.flatnonzero(mujoco_attrs.geom_fluidshape.numpy())
+            fluid_shapes = {int(shape) for shape in enabled if int(shape) in selected_shapes_set}
+
         required_shapes = (
-            tendon_required_shapes | actuator_required_shapes | mujoco_pair_contact_shapes | flex_collider_shapes
+            fluid_shapes
+            | tendon_required_shapes
+            | actuator_required_shapes
+            | mujoco_pair_contact_shapes
+            | flex_collider_shapes
         )
 
         hfield_assets = {}
@@ -10591,10 +10601,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 eq.data[3] = 0.0
                 eq.data[4] = 0.0
 
-        # Count non-colliding geoms that were kept because spatial tendons or flexes require them
+        # Count non-colliding geoms that were kept because tendons, flexes or fluid forces require them
         tendon_extra_geoms = sum(
             1
-            for s in tendon_required_shapes | flex_collider_shapes
+            for s in tendon_required_shapes | flex_collider_shapes | fluid_shapes
             if s in selected_shapes_set
             and not (shape_flags[s] & ShapeFlags.SITE)
             and not (shape_flags[s] & ShapeFlags.COLLIDE_SHAPES)
