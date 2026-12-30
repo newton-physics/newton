@@ -1365,6 +1365,9 @@ class ArticulationView:
         self._unavailable_reasons = {f: validations[f][1] for f in frequencies if validations[f][1] is not None}
 
         root_ids = model_articulation_start[articulation_id_grid.ravel()]
+        end_ids = model_articulation_end[articulation_id_grid.ravel()]
+        self._eval_joint_count = int(np.max(end_ids - root_ids))
+        self._eval_dof_count = int(np.max(model_joint_qd_start[end_ids] - model_joint_qd_start[root_ids]))
         root_types = model_joint_type[root_ids]
         root_is_fixed = model_joint_qd_start[root_ids + 1] == model_joint_qd_start[root_ids]
         root_is_floating = np.isin(root_types, (JointType.FREE, JointType.DISTANCE))
@@ -1523,6 +1526,7 @@ class ArticulationView:
 
         # articulation ids grouped by world
         self.articulation_ids = wp.array(articulation_id_grid, dtype=int, device=self.device)
+        self._articulation_ids_flat = self.articulation_ids.reshape((-1,))
         #: Model world of each view world, or -1 for a view of global articulations.
         self.world_ids: wp.array[int] = wp.array(selected_world_ids, dtype=int, device=self.device)
         #: Whether the view skips model worlds that contain no matching articulation.
@@ -2281,7 +2285,21 @@ class ArticulationView:
         articulation_mask = self.get_model_articulation_mask(mask=mask)
         eval_fk(self.model, target.joint_q, target.joint_qd, target, mask=articulation_mask, joint_mask=joint_mask)
 
-    def eval_jacobian(self, state: State, J=None, joint_S_s=None, mask=None):
+    def view_jacobian_shape(self) -> tuple[int, int, int]:
+        """Return the shape of the Jacobian with ``view_layout=True``.
+
+        Rows are in world-major view order. The trailing dimensions cover selected
+        articulation tree joints, including fixed joints, regardless of joint or link
+        filters. Loop-closing joints are excluded even when the view includes them.
+        Heterogeneous views are padded only to their own largest articulation.
+        """
+        return (self.count, 6 * self._eval_joint_count, self._eval_dof_count)
+
+    def view_mass_matrix_shape(self) -> tuple[int, int, int]:
+        """Return the view-layout mass matrix shape, excluding loop-closing joint DOFs."""
+        return (self.count, self._eval_dof_count, self._eval_dof_count)
+
+    def eval_jacobian(self, state: State, J=None, joint_S_s=None, mask=None, *, view_layout: bool = False):
         """Evaluate spatial Jacobian for articulations in this view.
 
         Computes the spatial Jacobian J that maps joint velocities to spatial
@@ -2290,19 +2308,45 @@ class ArticulationView:
 
         Args:
             state: The state containing body transforms (body_q).
-            J: Optional output array for the Jacobian, shape (articulation_count, max_links*6, max_dofs).
-               If None, allocates internally.
+            J: Optional output array for the Jacobian, shape (articulation_count, max_links*6, max_dofs),
+               or :meth:`view_jacobian_shape` if ``view_layout`` is True. If None, allocates internally.
             joint_S_s: Optional pre-allocated temp array for motion subspaces.
             mask: Optional mask of articulations in this ArticulationView (all by default).
+            view_layout: If True, return only selected articulations in world-major view order.
+               Joint and link filters do not restrict the matrix channels. Loop-closing joint
+               DOFs are excluded, even when included in the view. Masked rows are zero.
 
         Returns:
             The Jacobian array J, or None if the model has no articulations.
         """
         articulation_mask = self.get_model_articulation_mask(mask=mask)
-        return eval_jacobian(self.model, state, J, joint_S_s=joint_S_s, mask=articulation_mask)
+        if not view_layout:
+            return eval_jacobian(self.model, state, J, joint_S_s=joint_S_s, mask=articulation_mask)
+        shape = self.view_jacobian_shape()
+        if J is None:
+            J = wp.empty(shape, dtype=float, device=self.device)
+        elif J.shape != shape:
+            raise ValueError(f"view-layout J has shape {J.shape}, expected {shape}")
+        return eval_jacobian(
+            self.model,
+            state,
+            J,
+            joint_S_s=joint_S_s,
+            mask=articulation_mask,
+            indices=self._articulation_ids_flat,
+        )
 
     def eval_mass_matrix(
-        self, state: State, H=None, J=None, body_I_s=None, joint_S_s=None, mask=None, *, include_armature=True
+        self,
+        state: State,
+        H=None,
+        J=None,
+        body_I_s=None,
+        joint_S_s=None,
+        mask=None,
+        *,
+        include_armature=True,
+        view_layout: bool = False,
     ):
         """Evaluate generalized mass matrix for articulations in this view.
 
@@ -2314,9 +2358,10 @@ class ArticulationView:
 
         Args:
             state: The state containing body transforms (body_q).
-            H: Optional output array for mass matrix, shape (articulation_count, max_dofs, max_dofs).
-               If None, allocates internally.
-            J: Optional pre-computed Jacobian. If None, see :func:`~newton.eval_mass_matrix`.
+            H: Optional output array for mass matrix, shape (articulation_count, max_dofs, max_dofs),
+               or :meth:`view_mass_matrix_shape` if ``view_layout`` is True. If None, allocates internally.
+            J: Optional pre-computed Jacobian, in the same layout as ``H``. If None,
+               see :func:`~newton.eval_mass_matrix`.
             body_I_s: Optional pre-allocated temp array for spatial inertias.
             joint_S_s: Optional pre-allocated temp array for motion subspaces.
             mask: Optional mask of articulations in this ArticulationView (all by default).
@@ -2325,6 +2370,9 @@ class ArticulationView:
                False returns the rigid-body matrix and emits a
                :class:`NewtonDeprecationWarning`. This argument will be removed in a
                future minor release.
+            view_layout: If True, use the view layout described by :meth:`view_jacobian_shape`.
+               Joint and link filters do not restrict the matrix channels. Loop-closing joint
+               DOFs are excluded, even when included in the view. Masked rows are zero.
 
         Returns:
             The mass matrix array H, or None if the model has no articulations.
@@ -2336,6 +2384,18 @@ class ArticulationView:
                 stacklevel=2,
             )
         articulation_mask = self.get_model_articulation_mask(mask=mask)
+        articulation_ids = None
+        jacobian_shape = None
+        if view_layout:
+            articulation_ids = self._articulation_ids_flat
+            jacobian_shape = self.view_jacobian_shape()
+            shape = self.view_mass_matrix_shape()
+            if H is None:
+                H = wp.empty(shape, dtype=float, device=self.device)
+            elif H.shape != shape:
+                raise ValueError(f"view-layout H has shape {H.shape}, expected {shape}")
+            if J is not None and J.shape != jacobian_shape:
+                raise ValueError(f"view-layout J has shape {J.shape}, expected {jacobian_shape}")
         return _eval_mass_matrix(
             self.model,
             state,
@@ -2344,6 +2404,8 @@ class ArticulationView:
             body_I_s=body_I_s,
             joint_S_s=joint_S_s,
             mask=articulation_mask,
+            articulation_ids=articulation_ids,
+            jacobian_shape=jacobian_shape,
             include_armature=include_armature,
         )
 
