@@ -190,7 +190,7 @@ class RenderConfig:
     gaussians_mode: GaussianRenderMode = GaussianRenderMode.FAST
     """Gaussian splatting render mode (see :class:`GaussianRenderMode`)."""
 
-    gaussians_min_transmittance: float = 0.49
+    gaussians_min_transmittance: float = 1.0e-4
     """Minimum transmittance before early-out during Gaussian rendering."""
 
     gaussians_max_num_hits: int = 20
@@ -201,7 +201,8 @@ class RenderConfig:
 class RenderState:
     """Mutable flags tracking which render outputs are active."""
 
-    num_gaussians: int = 0
+    num_gaussian_shapes: int = 0
+    has_srgb_gaussians: bool = False
     has_particles: bool = False
     has_world_indices: bool = False
     has_shape_textures: bool = False

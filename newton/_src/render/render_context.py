@@ -15,6 +15,7 @@ from ..geometry import GeoType, Mesh
 from ..geometry.deformable_visual import DeformableVisualMesh, DeformableVisuals, _DeformableVisualSkinBatches
 from ..sim import Model, State
 from ..utils import load_texture, normalize_texture
+from ..utils.color import ColorSpace
 from .render import create_kernel
 from .types import (
     AntiAliasing,
@@ -95,6 +96,7 @@ class RenderContext:
         self._model = model
         self._deformable_surface_mode = deformable_surface_mode
         self._render_state = RenderState()
+        self._world_has_srgb_gaussians: wp.array[wp.bool] | None = None
 
         self._kernel_cache: dict[tuple, wp.Kernel] = {}
 
@@ -195,7 +197,17 @@ class RenderContext:
             )
 
         if model.gaussians_data is not None:
-            self._render_state.num_gaussians = model.gaussians_data.shape[0]
+            is_gaussian = model.shape_type.numpy() == int(GeoType.GAUSSIAN)
+            worlds = model.shape_world.numpy()[is_gaussian]
+            worlds = np.where(worlds < 0, model.world_count, worlds)
+            counts = np.bincount(worlds, minlength=model.world_count + 1)
+            self._render_state.num_gaussian_shapes = int(counts[:-1].max(initial=0) + counts[-1])
+            assets = model.shape_source_ptr.numpy()[is_gaussian]
+            is_srgb = model.gaussians_data.numpy()["sh_color_space"][assets] == int(ColorSpace.SRGB)
+            self._render_state.has_srgb_gaussians = bool(is_srgb.any())
+            world_has_srgb = np.zeros(model.world_count + 1, dtype=bool)
+            world_has_srgb[worlds[is_srgb]] = True
+            self._world_has_srgb_gaussians = wp.array(world_has_srgb, dtype=wp.bool, device=model.device)
 
         skin_texture_ids = self._load_texture_and_mesh_data(model, load_textures, deformable_visual_meshes)
         if has_simulation_triangles or deformable_visual_meshes:
@@ -737,6 +749,7 @@ class RenderContext:
                     self._mesh_data,
                     # Gaussians
                     model.gaussians_data,
+                    self._world_has_srgb_gaussians,
                     # Textures
                     self._texture_data,
                     # Lights

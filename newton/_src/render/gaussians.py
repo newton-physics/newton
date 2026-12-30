@@ -10,8 +10,48 @@ from ..geometry.bvh import compute_ellipsoid_bounds
 from ..geometry.raycast import map_ray_to_local
 from ..geometry.types import SH_C0
 from ..math import safe_div
-from ..utils.color import ColorSpace, srgb_to_linear_wp
+from ..utils.color import ColorSpace, linear_to_srgb_wp
 from .types import GaussianRenderMode, RenderConfig, RenderState
+
+NO_SPLAT_KEY = wp.constant(wp.int64(0x7FFFFFFFFFFFFFFF))
+
+
+@wp.struct
+class GaussianHit:
+    """Splats blended along one ray; ``distance`` and ``shape_index`` are set once ``transmittance`` is below 0.5."""
+
+    color: wp.vec3f
+    is_srgb: wp.bool
+    transmittance: wp.float32
+    distance: wp.float32
+    shape_index: wp.uint32
+
+
+@wp.struct
+class SplatHit:
+    distance: wp.float32
+    alpha: wp.float32
+    key: wp.int64
+
+
+@wp.func
+def is_before(a: SplatHit, b: SplatHit) -> wp.bool:
+    return a.distance < b.distance or (a.distance == b.distance and a.key < b.key)
+
+
+@wp.func
+def is_surface(hit: GaussianHit) -> wp.bool:
+    return hit.transmittance < 0.5
+
+
+@wp.func
+def pack_splat_key(slot: wp.int32, splat_index: wp.int32) -> wp.int64:
+    return (wp.int64(slot) << wp.int64(32)) | wp.int64(splat_index)
+
+
+@wp.func
+def unpack_splat_key(key: wp.int64) -> tuple[wp.int32, wp.int32]:
+    return wp.int32(key >> wp.int64(32)), wp.int32(key & wp.int64(0xFFFFFFFF))
 
 
 @wp.func
@@ -46,28 +86,14 @@ def sorting_mode_ray_hit_distance(ray_origin: wp.vec3f, ray_direction: wp.vec3f)
 
 
 @wp.func
-def sorting_mode_camera_distance(
+def sorting_mode_center_plane(
     gaussian_center: wp.vec3f,
+    plane_normal: wp.vec3f,
     ray_origin: wp.vec3f,
     ray_direction: wp.vec3f,
 ) -> wp.float32:
-    """Parametric *t* where the Gaussian center projects onto the ray."""
-    to_center = gaussian_center - ray_origin
-    return safe_div(wp.dot(to_center, ray_direction), wp.dot(ray_direction, ray_direction))
-
-
-@wp.func
-def sorting_mode_z_depth(
-    gaussian_center_world: wp.vec3f,
-    camera_forward: wp.vec3f,
-    ray_origin_world: wp.vec3f,
-    ray_direction_world: wp.vec3f,
-) -> wp.float32:
-    """Parametric *t* at which the ray reaches the Gaussian center's depth plane."""
-    return safe_div(
-        wp.dot(camera_forward, gaussian_center_world - ray_origin_world),
-        wp.dot(camera_forward, ray_direction_world),
-    )
+    """Parametric *t* at which the ray reaches the plane through the Gaussian center."""
+    return safe_div(wp.dot(plane_normal, gaussian_center - ray_origin), wp.dot(plane_normal, ray_direction))
 
 
 @wp.func
@@ -90,25 +116,20 @@ def ray_gsplat_hit_response(
     sorting_mode: wp.int32,
     ray_origin_world: wp.vec3f,
     ray_direction_world: wp.vec3f,
-    camera_forward: wp.vec3f,
+    sort_plane_normal: wp.vec3f,
     max_distance: wp.float32,
 ) -> tuple[wp.float32, wp.float32]:
     ray_origin_local, ray_direction_local = map_ray_to_local(transform, ray_origin_world, ray_direction_world, scale)
 
     hit_distance = 0.0
-    if sorting_mode == wp.static(Gaussian.SortingMode.CAMERA_DISTANCE):
-        gaussian_center = wp.transform_get_translation(transform)
-        hit_distance = sorting_mode_camera_distance(gaussian_center, ray_origin_local, ray_direction_local)
-    elif sorting_mode == wp.static(Gaussian.SortingMode.Z_DEPTH):
-        gaussian_center = wp.transform_get_translation(transform)
-        gaussian_center_world = wp.transform_point(transform, wp.cw_mul(gaussian_center, scale))
-        hit_distance = sorting_mode_z_depth(
-            gaussian_center_world, camera_forward, ray_origin_world, ray_direction_world
-        )
-    else:
+    if sorting_mode == wp.static(Gaussian.SortingMode.RAY_HIT_DISTANCE):
         hit_distance = sorting_mode_ray_hit_distance(ray_origin_local, ray_direction_local)
+    else:
+        hit_distance = sorting_mode_center_plane(
+            wp.transform_get_translation(transform), sort_plane_normal, ray_origin_world, ray_direction_world
+        )
 
-    if hit_distance > 0.0 and hit_distance < max_distance:
+    if hit_distance > 0.0 and hit_distance <= max_distance:
         max_response = canonical_ray_max_kernel_response(ray_origin_local, wp.normalize(ray_direction_local))
 
         alpha = wp.min(wp.float32(1.0), max_response * opacity)
@@ -118,101 +139,103 @@ def ray_gsplat_hit_response(
 
 
 def create_shade_function(config: RenderConfig, state: RenderState) -> wp.Function:
+    max_hits = config.gaussians_max_num_hits
+
     @wp.func
     def shade(
-        transform: wp.transformf,
-        scale: wp.vec3f,
+        shapes: wp.types.vector(length=state.num_gaussian_shapes, dtype=wp.uint32),
+        shape_count: wp.int32,
+        shape_transforms: wp.array[wp.transformf],
+        shape_sizes: wp.array[wp.vec3f],
+        shape_source_ptr: wp.array[wp.handle],
+        gaussians_data: wp.array[Gaussian.Data],
         ray_origin: wp.vec3f,
         ray_direction: wp.vec3f,
         camera_forward: wp.vec3f,
-        gaussian_data: Gaussian.Data,
         max_distance: wp.float32,
-    ) -> tuple[wp.float32, wp.vec3f, wp.vec3f]:
-        tracked_distance = max_distance
-        result_normal = wp.vec3f(0.0)
-        result_color = wp.vec3f(0.0)
+        result: GaussianHit,
+    ) -> GaussianHit:
+        no_splat = SplatHit(max_distance, 0.0, NO_SPLAT_KEY)
+        last = SplatHit(0.0, 0.0, wp.int64(-1))
+        hits = wp.zeros(shape=wp.static(max_hits), dtype=SplatHit)
 
-        ray_origin_local, ray_direction_local = map_ray_to_local(transform, ray_origin, ray_direction, scale)
-
-        hit_index = wp.int32(0)
-        min_distance = wp.float32(0.0)
-        ray_transmittance = wp.float32(1.0)
-
-        hit_distances = wp.vector(max_distance, length=wp.static(config.gaussians_max_num_hits), dtype=wp.float32)
-        hit_indices = wp.vector(-1, length=wp.static(config.gaussians_max_num_hits), dtype=wp.int32)
-        hit_alphas = wp.vector(0.0, length=wp.static(config.gaussians_max_num_hits), dtype=wp.float32)
-
-        while ray_transmittance > 0.003:
+        while result.transmittance > wp.static(config.gaussians_min_transmittance):
             num_hits = wp.int32(0)
 
-            for i in range(wp.static(config.gaussians_max_num_hits)):
-                hit_distances[i] = max_distance - min_distance
+            for i in range(wp.static(max_hits)):
+                hits[i] = no_splat
 
-            query = wp.bvh_query_ray(
-                gaussian_data.bvh_id, ray_origin_local + ray_direction_local * min_distance, ray_direction_local
-            )
+            for slot in range(shape_count):
+                si = shapes[slot]
+                gaussian_data = gaussians_data[int(shape_source_ptr[si])]
+                origin, direction = map_ray_to_local(shape_transforms[si], ray_origin, ray_direction, shape_sizes[si])
+                sort_plane_normal = ray_direction
+                if gaussian_data.sorting_mode == wp.static(Gaussian.SortingMode.Z_DEPTH):
+                    sort_plane_normal = camera_forward
+                rotation = wp.transform_get_rotation(shape_transforms[si])
+                sort_plane_normal = wp.cw_mul(wp.quat_rotate_inv(rotation, sort_plane_normal), shape_sizes[si])
+                query = wp.bvh_query_ray(gaussian_data.bvh_id, origin + direction * last.distance, direction)
+                hit_index = wp.int32(0)
 
-            while wp.bvh_query_next(query, hit_index, hit_distances[-1]):
-                hit_alpha, hit_distance = ray_gsplat_hit_response(
-                    gaussian_data.transforms[hit_index],
-                    gaussian_data.scales[hit_index],
-                    gaussian_data.opacities[hit_index],
-                    gaussian_data.min_response,
-                    gaussian_data.sorting_mode,
-                    ray_origin_local,
-                    ray_direction_local,
-                    camera_forward,
-                    hit_distances[-1],
-                )
-
-                if hit_distance > -1:
-                    if num_hits < wp.static(config.gaussians_max_num_hits):
-                        num_hits += 1
-
-                    for h in range(num_hits):
-                        if hit_distance < hit_distances[h]:
-                            for hh in range(num_hits - 1, h, -1):
-                                hit_distances[hh] = hit_distances[hh - 1]
-                                hit_indices[hh] = hit_indices[hh - 1]
-                                hit_alphas[hh] = hit_alphas[hh - 1]
-                            hit_distances[h] = hit_distance
-                            hit_indices[h] = hit_index
-                            hit_alphas[h] = hit_alpha
-                            break
+                while wp.bvh_query_next(query, hit_index, hits[wp.static(max_hits - 1)].distance - last.distance):
+                    hit_alpha, hit_distance = ray_gsplat_hit_response(
+                        gaussian_data.transforms[hit_index],
+                        gaussian_data.scales[hit_index],
+                        gaussian_data.opacities[hit_index],
+                        gaussian_data.min_response,
+                        gaussian_data.sorting_mode,
+                        origin,
+                        direction,
+                        sort_plane_normal,
+                        hits[wp.static(max_hits - 1)].distance,
+                    )
+                    splat = SplatHit(hit_distance, hit_alpha, pack_splat_key(slot, hit_index))
+                    if is_before(last, splat) and is_before(splat, hits[wp.static(max_hits - 1)]):
+                        h = wp.min(num_hits, wp.static(max_hits - 1))
+                        num_hits = h + 1
+                        while h > 0 and is_before(splat, hits[h - 1]):
+                            hits[h] = hits[h - 1]
+                            h -= 1
+                        hits[h] = splat
 
             if num_hits == 0:
                 break
 
             for hit in range(num_hits):
-                hit_index = hit_indices[hit]
+                slot, hit_index = unpack_splat_key(hits[hit].key)
+                si = shapes[slot]
+                gaussian_data = gaussians_data[int(shape_source_ptr[si])]
 
                 color = SH_C0 * wp.vec3f(
                     gaussian_data.sh_coeffs[hit_index][0],
                     gaussian_data.sh_coeffs[hit_index][1],
                     gaussian_data.sh_coeffs[hit_index][2],
                 ) + wp.vec3f(0.5)
-                # Blend in the asset's authored color space (as 3DGS is trained); sRGB is decoded once per ray below.
                 color = wp.max(color, wp.vec3f(0.0))
+                if (
+                    wp.static(state.has_srgb_gaussians)
+                    and result.is_srgb
+                    and gaussian_data.sh_color_space != ColorSpace.SRGB
+                ):
+                    color = linear_to_srgb_wp(color)
 
-                opacity = hit_alphas[hit]
-                result_color += color * opacity * ray_transmittance
-                ray_transmittance *= 1.0 - opacity
+                opacity = hits[hit].alpha
+                result.color += color * opacity * result.transmittance
+                was_surface = is_surface(result)
+                result.transmittance *= 1.0 - opacity
+                if result.transmittance <= wp.static(config.gaussians_min_transmittance):
+                    result.transmittance = wp.float32(0.0)
+                if is_surface(result) and not was_surface:
+                    result.distance = hits[hit].distance
+                    result.shape_index = si
+                if result.transmittance == 0.0:
+                    break
 
-                if ray_transmittance < wp.static(config.gaussians_min_transmittance):
-                    tracked_distance = wp.min(hit_distances[hit], tracked_distance)
-
-            min_distance = hit_distances[-1] + wp.float32(1e-06)
+            last = hits[wp.static(max_hits - 1)]
 
             if wp.static(config.gaussians_mode) == GaussianRenderMode.FAST:
                 break
 
-        result_distance = wp.float32(-1.0)
-        if ray_transmittance < wp.static(config.gaussians_min_transmittance):
-            result_distance = tracked_distance
-            result_color /= 1.0 - ray_transmittance
-            if gaussian_data.sh_color_space == ColorSpace.SRGB:
-                result_color = srgb_to_linear_wp(result_color)
-
-        return result_distance, result_normal, result_color
+        return result
 
     return shade
