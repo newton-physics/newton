@@ -143,6 +143,36 @@ class TestKaminoUsdConfig(unittest.TestCase):
         self.assertEqual(config.scc.omega, 1.25)
         self.assertEqual(config.scc.inequality_sweeps_per_iteration, 5)
 
+    def test_max_contacts_per_world(self):
+        """Read an authored contact capacity over the keyword fallback, and map -1 to the capacity method."""
+        capacity = "uniform int newton:kamino:maxContactsPerWorld = {}"
+        method = 'uniform token newton:kamino:contactCapacityMethod = "{}"'
+
+        def from_stage(*properties, **kwargs):
+            return SolverKamino.Config.from_model(self._model(self._stage("\n".join(properties))), **kwargs)
+
+        # Keep the keyword or default value when neither attribute is authored
+        self.assertEqual(from_stage().max_contacts_per_world, "estimate")
+        self.assertEqual(from_stage(max_contacts_per_world=7).max_contacts_per_world, 7)
+
+        # Use an explicit capacity whatever the method
+        config = from_stage(capacity.format(0), method.format("upperBound"), max_contacts_per_world="upper_bound")
+        self.assertEqual(config.max_contacts_per_world, 0)
+
+        # Select the method for -1, authored or not, with "estimate" as fallback
+        config = from_stage(capacity.format(-1), max_contacts_per_world=7)
+        self.assertEqual(config.max_contacts_per_world, "estimate")
+        config = from_stage(capacity.format(-1), method.format("upperBound"))
+        self.assertEqual(config.max_contacts_per_world, "upper_bound")
+        config = from_stage(method.format("upperBound"), max_contacts_per_world=7)
+        self.assertEqual(config.max_contacts_per_world, "upper_bound")
+
+        # Reject invalid values
+        with self.assertRaisesRegex(ValueError, "maxContactsPerWorld"):
+            from_stage(capacity.format(-2))
+        with self.assertRaisesRegex(ValueError, "contactCapacityMethod"):
+            from_stage(method.format("upper_bound"))
+
     def test_invalid_active_value(self):
         """Reject an invalid active SCC setting while ignoring SCC tuning under PADMM."""
         stage = self._stage("uniform float newton:kamino:scc:unilateral:pgs:omega = 0")

@@ -245,6 +245,13 @@ configuration passed to ``from_model()``. Author
 ``newton:kamino:scc:bilateral:numericalSolver = "lltbrcm"`` to select the
 same factorization as the Python default.
 
+``newton:kamino:maxContactsPerWorld`` sets
+:attr:`~newton.solvers.SolverKamino.Config.max_contacts_per_world` for every
+world. Its fallback, ``-1``, selects the method of
+``newton:kamino:contactCapacityMethod``: ``"estimate"`` (the fallback) or
+``"upperBound"``, for ``"upper_bound"``. Per-world capacities can only be set
+from Python. These attributes require ``newton-usd-schemas`` 0.10.0 or newer.
+
 Constraint recovery and material compliance
 -------------------------------------------
 
