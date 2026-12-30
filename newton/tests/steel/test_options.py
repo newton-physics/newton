@@ -1590,7 +1590,7 @@ class TestSteelPrivateApi(unittest.TestCase):
             SolverSteel(model, deterministic=True)
 
     def test_step_option_assignment_validates_like_the_constructor(self):
-        """Reject invalid step-option assignments, keep the previous value, and normalize valid ones."""
+        """Reject invalid step and construction-only options, keep the previous value, and normalize valid ones."""
         model, _ = _build_plane_model("cpu", separation=0.0, restitution=0.0)
         solver = SolverSteel(model)
         invalid = {
@@ -1619,6 +1619,25 @@ class TestSteelPrivateApi(unittest.TestCase):
         self.assertIs(solver.warn_constraint_overflow, False)
         with self.assertRaisesRegex(ValueError, "velocity_drive_mode must be 'freeze' or 'active'"):
             SolverSteel(model, velocity_drive_mode="frozen")
+        # The integer is too large to convert to a float.
+        unrepresentable = (float("nan"), float("inf"), -(10**400))
+        for name, bound, values in (
+            ("baumgarte", "non-negative", (-1.0, *unrepresentable)),
+            ("cfm", "non-negative", (-1.0, *unrepresentable)),
+            ("relaxation", "positive", (-1.0, 0.0, *unrepresentable)),
+        ):
+            for value in values:
+                with self.subTest(option=name, value=value):
+                    message = f"{name} must be finite and {bound}"
+                    with self.assertRaisesRegex(ValueError, message):
+                        SolverSteel(model, **{name: value})
+                    if name != "cfm":  # Fixed at construction.
+                        before = getattr(solver, name)
+                        with self.assertRaisesRegex(ValueError, message):
+                            setattr(solver, name, value)
+                        self.assertEqual(getattr(solver, name), before)
+        zeros = SolverSteel(model, baumgarte=0.0, cfm=0.0)
+        self.assertEqual((zeros.baumgarte, zeros.cfm), (0.0, 0.0))
 
     def test_solver_reads_no_environment_variables(self):
         """Configure the solver only through its constructor; the environment only enables profiling ranges."""

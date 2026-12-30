@@ -570,10 +570,21 @@ def _finite_non_negative(name: str, value) -> float:
     """Return ``value`` as a float, raising :class:`ValueError` unless it is finite and non-negative."""
     try:
         value = float(value)
-    except (TypeError, ValueError) as exc:
+    except (OverflowError, TypeError, ValueError) as exc:
         raise ValueError(f"{name} must be finite and non-negative") from exc
     if not np.isfinite(value) or value < 0.0:
         raise ValueError(f"{name} must be finite and non-negative")
+    return value
+
+
+def _finite_positive(name: str, value) -> float:
+    """Return ``value`` as a float, raising :class:`ValueError` unless it is finite and positive."""
+    try:
+        value = float(value)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be finite and positive") from exc
+    if not np.isfinite(value) or value <= 0.0:
+        raise ValueError(f"{name} must be finite and positive")
     return value
 
 
@@ -2383,9 +2394,9 @@ class SolverSteel(SolverBase, CouplingInterface):
     solve_mode = _ConstructionOption()
     iterations = _ConstructionOption()
     substeps = _ConstructionOption()
-    baumgarte = _StepOption(lambda name, value: float(value))
+    baumgarte = _StepOption(_finite_non_negative)
     cfm = _ConstructionOption()
-    relaxation = _StepOption(lambda name, value: float(value))
+    relaxation = _StepOption(_finite_positive)
     update_mass_matrix_interval = _ConstructionOption()
     enable_joint_limits = _ConstructionOption()
     joint_limit_activation_gap = _ConstructionOption()
@@ -2714,15 +2725,17 @@ class SolverSteel(SolverBase, CouplingInterface):
                 as a fraction of the position error removed per step. Each loop closure's finite row
                 errors, normalized by the norms of the rows' Jacobians, are scaled together so the
                 largest is at most 0.5, a numerical safeguard that bounds the correction a large gap
-                along a nearly degenerate row asks for in one step.
+                along a nearly degenerate row asks for in one step. Must be finite and non-negative.
             cfm: Shift added to the step denominator ``J H^-1 J^T`` of the scalar PGS rows. Drive
                 rows of ``drive_mode="rows"`` use their exact unit response instead, the coupled contact
                 solves of a ``friction_mode`` other than ``"fixed_normal"`` leave it off their contact
                 blocks, and compliant normal rows replace it with their compliance term. It damps
                 unconverged sweeps, leaves the converged solution of unregularized rows unchanged and
                 scales the penetration of rows regularized by ``contact_regularization``; to soften
-                contacts use ``contact_regularization`` or ``contact_compliance``.
-            relaxation: Successive over-relaxation factor of the PGS sweep.
+                contacts use ``contact_regularization`` or ``contact_compliance``. Must be finite and
+                non-negative.
+            relaxation: Successive over-relaxation factor of the PGS sweep. Must be finite and
+                positive. Large values can make contacts unstable.
             update_mass_matrix_interval: Rebuild and refactor the mass matrix every this many
                 integration substeps. Must be in ``[1, 2**31 - 1]``. The default of one rebuilds it
                 every substep. Set it equal to ``substeps`` for one rebuild per call to :meth:`step`.
@@ -3484,7 +3497,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._iterations < 0:
             raise ValueError("iterations must be non-negative")
         self.baumgarte = baumgarte
-        self._cfm = float(cfm)
+        self._cfm = _finite_non_negative("cfm", cfm)
         self.relaxation = relaxation
         self._enable_joint_limits = bool(enable_joint_limits)
         self._joint_limit_activation_gap = float(joint_limit_activation_gap)
