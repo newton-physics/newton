@@ -10,10 +10,10 @@ import warp as wp
 from ..geometry.contact_data import SHAPE_PAIR_HFIELD_BIT, SHAPE_PAIR_INDEX_MASK, ContactData, mesh_search_envelope
 from ..geometry.sdf_texture import (
     TextureSDFData,
+    _texture_sample_sdf_contact,
     _texture_sample_sdf_hw_clamped,
     _texture_sample_sdf_hw_pair,
     _texture_sdf_cell_radius,
-    texture_sample_sdf,
     texture_sample_sdf_grad_only_hw,
     texture_sample_sdf_hw,
 )
@@ -1084,6 +1084,8 @@ def _create_sdf_contact_funcs(
         hfd_sdf: HeightfieldData,
         elevation_data: wp.array[wp.float32],
         precision_target: float,
+        inner: float = 0.0,
+        outer: float = 0.0,
     ) -> tuple[float, wp.vec3, int, float]:
         """Find the deepest point on an edge relative to an SDF volume.
 
@@ -1101,6 +1103,10 @@ def _create_sdf_contact_funcs(
         to ``precision_target / edge_length / 2`` in parametric space so
         edges much shorter than the target precision exit Brent in 0
         queries (the midpoint is already accurate enough).
+
+        For texture-only searches, inner and outer are the contact margin
+        and search envelope in unscaled SDF space. Separated edges whose
+        midpoint already qualifies can skip interior refinement.
 
         After the interior search, evaluates both endpoints. Nonconvex SDFs
         can have multiple wells along an edge, so a local Brent bracket
@@ -1123,6 +1129,16 @@ def _create_sdf_contact_funcs(
         # midpoint already meets ``precision_target``. Zero-length edges
         # trivially meet any positive precision.
         tol_floor = 0.5 * precision_target * inv_edge_length
+
+        if wp.static(use_texture_sdf_only and not enable_heightfields):
+            # Under the SDF distance bound, the edge cannot reach the
+            # contact margin plus one voxel radius. If the midpoint is
+            # already in range, compare it with both endpoints and skip
+            # interior refinement for this separated candidate.
+            if midpoint_sdf <= outer and midpoint_sdf > inner + texture_sdf.voxel_radius + 0.5 * wp.sqrt(
+                edge_length_sq
+            ):
+                tol_floor = 0.5
 
         # Initialize Brent's method at the midpoint (SDF value from culling)
         a = float(0.0)
@@ -1331,6 +1347,8 @@ def _create_sdf_contact_funcs(
         hfd_sdf: HeightfieldData,
         elevation_data: wp.array[wp.float32],
         precision_target: float,
+        inner: float = 0.0,
+        outer: float = 0.0,
     ) -> tuple[float, wp.vec3, int]:
         best_f, p, best_endpoint, _best_t = do_edge_sdf_collision_func(
             texture_sdf,
@@ -1346,6 +1364,8 @@ def _create_sdf_contact_funcs(
             hfd_sdf,
             elevation_data,
             precision_target,
+            inner,
+            outer,
         )
         return best_f, p, best_endpoint
 
@@ -1663,6 +1683,7 @@ def _create_contact_geometry_func(
         sdf_scale: wp.vec3,
         inv_sdf_scale: wp.vec3,
         min_sdf_scale: float,
+        margin_sum: float,
         X_sdf_ws: wp.transform,
     ) -> tuple[float, wp.vec3, wp.vec3, bool]:
         """Resolve the surface witnesses once the edge search accepts a candidate."""
@@ -1683,8 +1704,18 @@ def _create_contact_geometry_func(
             # Hardware interpolation quantizes the search depth in steps of
             # 1/256 of a cell. Recompute only the accepted witness in float32
             # so small pose changes also change the solver's contact gap.
-            dist_unscaled = texture_sample_sdf(texture_sdf, point_unscaled)
-            direction_unscaled = texture_sample_sdf_grad_only_hw(texture_sdf, point_unscaled)
+            dist_unscaled, direction_unscaled = _texture_sample_sdf_contact(
+                texture_sdf, point_unscaled, texture_sdf.paired_samples
+            )
+            # Centered normals smooth cell boundaries near the contact shell.
+            # Check the shape scale even when baking has made the SDF
+            # query scale identity. Nonuniform shapes always use centered normals.
+            if (
+                (dist_unscaled - texture_sdf.voxel_radius) * min_sdf_scale <= margin_sum
+                or mesh_scale_sdf[0] != mesh_scale_sdf[1]
+                or mesh_scale_sdf[1] != mesh_scale_sdf[2]
+            ):
+                direction_unscaled = texture_sample_sdf_grad_only_hw(texture_sdf, point_unscaled)
         if wp.static(use_identity_sdf_scale):
             dist = dist_unscaled
             direction = direction_unscaled
@@ -2147,6 +2178,8 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                                 hfd_sdf,
                                 heightfield_elevations,
                                 search_precision_unscaled,
+                                margin_sum / min_sdf_scale,
+                                contact_threshold_unscaled,
                             )
 
                             # Gap may widen the edge cull enough to find
@@ -2187,6 +2220,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                                     sdf_scale,
                                     inv_sdf_scale,
                                     min_sdf_scale,
+                                    margin_sum,
                                     X_sdf_ws,
                                 )
                                 contact_normal = -direction_world if mode == 0 else direction_world
@@ -2236,7 +2270,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
     # kernel strides those blocks over all active combinations itself.
     wp.set_module_options(WARP_DETERMINISM_OFF, module=_module)
 
-    @wp.kernel(enable_backward=False, launch_bounds=(MESH_SDF_BLOCK_DIM, 4), grid_stride=False, module=_module)
+    @wp.kernel(enable_backward=False, launch_bounds=(MESH_SDF_BLOCK_DIM, 3), grid_stride=False, module=_module)
     def mesh_sdf_collision_global_reduce_kernel(
         shape_data: wp.array[wp.vec4],
         shape_transform: wp.array[wp.transform],
@@ -2625,6 +2659,8 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                                 hfd_sdf,
                                 heightfield_elevations,
                                 search_precision_unscaled,
+                                margin_sum / min_sdf_scale,
+                                contact_threshold_unscaled,
                             )
 
                             # Gap may widen the edge cull enough to find
@@ -2667,6 +2703,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                                     sdf_scale,
                                     inv_sdf_scale,
                                     min_sdf_scale,
+                                    margin_sum,
                                     X_sdf_ws,
                                 )
                                 if wp.static(flat_pass is False) and flat:
@@ -3051,6 +3088,8 @@ def _create_wave_search_func(use_precomputed_edge_data: bool, use_identity_sdf_s
             HeightfieldData(),
             heightfield_elevations,
             mesh_sdf_contact_search_precision(s.margin_sum, s.min_sdf_scale, s.texture_sdf.voxel_radius, True),
+            s.margin_sum / s.min_sdf_scale,
+            s.contact_threshold / s.min_sdf_scale,
         )
         dist_approx = dist_unscaled * s.min_sdf_scale
         inner_center, inner_radius = get_edge_bounding_sphere(v0, v1)
@@ -3160,6 +3199,7 @@ def _create_wave_contact_func(
             s.sdf_scale,
             s.inv_sdf_scale,
             s.min_sdf_scale,
+            s.margin_sum,
             X_sdf_ws,
         )
         if flat != wp.static(flat_pass):

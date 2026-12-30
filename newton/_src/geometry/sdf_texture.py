@@ -1211,29 +1211,15 @@ def _texture_sample_sdf_at_voxel_variant(
 
 
 @wp.func
-def _texture_sample_sdf_variant(
+def _texture_sample_sdf_contact(
     sdf: TextureSDFData,
     local_pos: wp.vec3,
     paired_samples: bool,
-) -> float:
-    """Sample SDF value (software trilinear).
+) -> tuple[float, wp.vec3]:
+    """Interpolate depth and differentiate the same cell for the contact normal.
 
-    Four point-sampled reads return the eight corners as adjacent X pairs,
-    followed by a float32 trilinear blend. Sampling at ``int + 0.5``
-    collapses the texture-filter weights so the packed texel values are
-    returned exactly. Used by paths that prefer accuracy over fetch count,
-    such as hydroelastic stress integration.
-
-    Fuses cell lookup, texel reads, trilinear blend, and quantization
-    de-scale into a single pass for the value-only path.
-
-    Args:
-        sdf: Texture SDF data.
-        local_pos: Query position in local SDF space [m].
-        paired_samples: Whether to read paired-X or scalar texture storage.
-
-    Returns:
-        Signed distance value [m].
+    Paired textures provide all eight corners in four reads. Value-only
+    callers discard the gradient so the compiler can eliminate its arithmetic.
     """
     clamped = wp.vec3(
         wp.clamp(local_pos[0], sdf.sdf_box_lower[0], sdf.sdf_box_upper[0]),
@@ -1311,7 +1297,31 @@ def _texture_sample_sdf_variant(
     if is_fine:
         sdf_val = sdf_val * sdf.subgrids_sdf_value_range + sdf.subgrids_min_sdf_value
 
-    return sdf_val + diff_mag
+    # Reuse the X and Y blends above for the Y and Z derivatives.
+    dx0 = (v100 - v000) * (1.0 - ty) + (v110 - v010) * ty
+    dx1 = (v101 - v001) * (1.0 - ty) + (v111 - v011) * ty
+    gx = dx0 + (dx1 - dx0) * tz
+    gy = (c10 - c00) * (1.0 - tz) + (c11 - c01) * tz
+    grad = wp.cw_mul(wp.vec3(gx, gy, c1 - c0), sdf.inv_sdf_dx)
+    if is_fine:
+        grad = grad * sdf.subgrids_sdf_value_range
+    else:
+        grad = grad * sdf.fine_to_coarse
+    # Outside the box, keep the contact normal pointing away from the boundary.
+    if diff_mag > 0.0:
+        grad = diff / diff_mag
+
+    return sdf_val + diff_mag, grad
+
+
+@wp.func
+def _texture_sample_sdf_variant(
+    sdf: TextureSDFData,
+    local_pos: wp.vec3,
+    paired_samples: bool,
+) -> float:
+    value, _ = _texture_sample_sdf_contact(sdf, local_pos, paired_samples)
+    return value
 
 
 @wp.func
@@ -1965,9 +1975,7 @@ def texture_sample_sdf_grad_only_hw(
 ) -> wp.vec3:
     """Hardware FD gradient at ``local_pos``, no value sample.
 
-    Six hardware samples estimate the gradient. The mesh narrow phase
-    computes the depth separately with :func:`texture_sample_sdf` to
-    preserve small changes in separation.
+    Six hardware samples estimate the gradient.
 
     When ``local_pos`` is outside the SDF box, the gradient is the
     unit vector from the clamped boundary point to ``local_pos``. Unlike
