@@ -121,6 +121,20 @@ class TestExampleRunnerLifecycle(unittest.TestCase):
         with self.assertRaisesRegex(NotImplementedError, "test_final"):
             newton.examples.run(example, args)
 
+    def test_run_closes_viewer_after_interruption(self):
+        """Close the viewer when the example is interrupted."""
+        viewer = _RecordingViewer()
+        viewer.is_running = lambda: True
+        viewer.should_step = lambda: False
+
+        def interrupt():
+            raise KeyboardInterrupt
+
+        example = SimpleNamespace(viewer=viewer, render=interrupt)
+        with self.assertRaises(KeyboardInterrupt):
+            newton.examples.run(example, self._args(headless=True))
+        self.assertEqual(viewer.calls[-1], ("close",))
+
 
 if __name__ == "__main__":
     unittest.main()

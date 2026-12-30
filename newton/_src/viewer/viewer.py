@@ -100,6 +100,22 @@ _RENDERER_DISPLAY_OPTIONS = (
 _VIEWER_PATH_COMPONENT_RE = re.compile(r"[^A-Za-z0-9_]")
 
 
+def _normalize_geo_scale(
+    value: float | tuple[float, ...] | list[float] | np.ndarray, geo_type: int
+) -> tuple[float, ...]:
+    if isinstance(value, tuple | list) or (isinstance(value, np.ndarray) and value.ndim > 0):
+        return tuple(float(v) for v in value)
+    scale = float(value)
+    return (scale, scale) if geo_type == newton.GeoType.PLANE else (scale,)
+
+
+def _plane_dimensions(scale: tuple[float, ...]) -> tuple[float, float]:
+    # Nonpositive dimensions represent infinite extents.
+    width = scale[0] if scale and scale[0] > 0.0 else 1000.0
+    length = scale[1] if len(scale) > 1 and scale[1] > 0.0 else 1000.0
+    return width, length
+
+
 def _viewer_path_component(value: object) -> str:
     """Return a stable viewer path component that is also valid in USD."""
     component = _VIEWER_PATH_COMPONENT_RE.sub("_", str(value)).strip("_")
@@ -681,8 +697,9 @@ class ViewerBase(ABC):
     def set_rendering_paused(self, paused: bool) -> None:
         """Freeze or resume the displayed image without changing simulation pause.
 
-        Supported by :class:`~newton.viewer.ViewerGL` and
-        :class:`~newton.viewer.ViewerRTX`, including headless mode.
+        Supported by :class:`~newton.viewer.ViewerGL`,
+        :class:`~newton.viewer.ViewerRTX`, and :class:`~newton.viewer.ViewerOptix`,
+        including headless mode.
         Continue calling :meth:`begin_frame`, logging state,
         and :meth:`end_frame` while paused to process events and UI. Resume
         displays the latest state, without replaying intermediate updates.
@@ -870,6 +887,7 @@ class ViewerBase(ABC):
         layer._shape_to_slot: np.ndarray | None = None
         layer._slot_to_shape: np.ndarray | None = None
         layer._slot_to_shape_wp: wp.array | None = None
+        layer._shape_instance_arrays: dict[str, wp.array] = {}
         layer._shape_to_batch: list[ViewerBase.ShapeInstances | None] | None = None
         # Render geometry of each variant shape and the variant rows, cached for variant selections.
         layer._variant_shape_render: dict[int, tuple[int, str, int, wp.vec4, bool]] | None = None
@@ -1170,6 +1188,7 @@ class ViewerBase(ABC):
     def _rebuild_shapes(self) -> None:
         """Regroup the model shapes into instance batches, preserving the geometry cache."""
         self._shape_instances = {}
+        self._shape_instance_arrays = {}
         self._gaussian_instances = []
         self._sdf_isomesh_instances = {}
         self._sdf_isomesh_populated = False
@@ -1527,6 +1546,13 @@ class ViewerBase(ABC):
         if self.model is None:
             return
 
+        self._log_shapes(state)
+        self._log_gaussian_shapes(state)
+        self._log_non_shape_state(state)
+        self.model_changed = False
+
+    def _log_shapes(self, state: newton.State) -> None:
+        """Update model shape transforms and appearance for one frame."""
         self._sync_shape_colors_from_model()
         self._sync_shape_opacities_from_model()
 
@@ -1575,10 +1601,6 @@ class ViewerBase(ABC):
 
             shapes.colors_changed = False
             shapes.opacities_changed = False
-
-        self._log_gaussian_shapes(state)
-        self._log_non_shape_state(state)
-        self.model_changed = False
 
     def _sync_shape_colors_from_model(self):
         """Propagate model-owned shape colors into viewer batches.
@@ -1695,6 +1717,33 @@ class ViewerBase(ABC):
         self._log_particles(state)
         self._log_joints(state)
         self._log_com(state)
+
+    def _log_picking_line(self):
+        """Log the line from the picked body point to the mouse picking target.
+
+        Viewers that support picking call this from :meth:`log_state` so the
+        line is drawn consistently through :meth:`log_lines`. The line is
+        cleared while nothing is picked.
+        """
+        picking = getattr(self, "picking", None)
+        if not self.picking_enabled or picking is None or not picking.is_picking():
+            self.log_lines("picking_line", None, None, None)
+            return
+
+        # Pick points are in physics space; shift them by the picked body's world offset.
+        pick_target = picking.pick_target
+        picked_point = picking.pick_point
+        if self.world_offsets is not None and self.world_offsets.shape[0] > 0 and self.model.body_world is not None:
+            body_world_idx = self.model.body_world.numpy()[picking.pick_body]
+            if 0 <= body_world_idx < self.world_offsets.shape[0]:
+                world_offset = wp.vec3(*self.world_offsets.numpy()[body_world_idx])
+                pick_target = pick_target + world_offset
+                picked_point = picked_point + world_offset
+
+        starts = wp.array([picked_point], dtype=wp.vec3, device=self.device)
+        ends = wp.array([pick_target], dtype=wp.vec3, device=self.device)
+        colors = wp.array([wp.vec3(0.0, 1.0, 1.0)], dtype=wp.vec3, device=self.device)
+        self.log_lines("picking_line", starts, ends, colors, hidden=False)
 
     def _get_contact_shape_mask(self) -> wp.array[int] | None:
         """Return the backend's selected-shape mask, or show contacts from every shape."""
@@ -2124,15 +2173,6 @@ class ViewerBase(ABC):
             opacities: wp.array[wp.float32] or None (broadcasted if length 1)
         """
 
-        # normalize geo_scale to a list for hashing + mesh creation
-        def _as_float_list(value):
-            if isinstance(value, tuple | list | np.ndarray):
-                return [float(v) for v in value]
-            else:
-                return [float(value)]
-
-        geo_scale = _as_float_list(geo_scale)
-
         # Route user-supplied object names through the active layer so two
         # layers can call ``log_shapes`` with the same path without colliding.
         name = self._qualify(name)
@@ -2140,7 +2180,7 @@ class ViewerBase(ABC):
         # ensure mesh exists (shared with populate path)
         mesh_path = self._populate_geometry(
             int(geo_type),
-            tuple(geo_scale),
+            geo_scale,
             float(geo_thickness),
             bool(geo_is_solid),
             geo_src=geo_src,
@@ -2298,9 +2338,7 @@ class ViewerBase(ABC):
 
         # Generate vertices/indices for supported primitive types
         if geo_type == newton.GeoType.PLANE:
-            # Handle "infinite" planes encoded with non-positive scales
-            width = geo_scale[0] if geo_scale and geo_scale[0] > 0.0 else 1000.0
-            length = geo_scale[1] if len(geo_scale) > 1 and geo_scale[1] > 0.0 else 1000.0
+            width, length = _plane_dimensions(geo_scale)
             mesh = newton.Mesh.create_plane(width, length, compute_inertia=False)
 
         elif geo_type == newton.GeoType.SPHERE:
@@ -3081,16 +3119,12 @@ class ViewerBase(ABC):
         so the shader's normal transform stays consistent.
         """
 
-        # normalize
-        if isinstance(geo_scale, list | tuple | np.ndarray):
-            scale_list = [float(v) for v in geo_scale]
-        else:
-            scale_list = [float(geo_scale)]
+        scale = _normalize_geo_scale(geo_scale, geo_type)
 
         # include geo_src in hash to match model-driven batching
         geo_hash = self._hash_geometry(
             int(geo_type),
-            tuple(scale_list),
+            scale,
             float(thickness),
             bool(is_solid),
             geo_src,
@@ -3124,7 +3158,7 @@ class ViewerBase(ABC):
             self.log_geo(
                 mesh_path,
                 int(geo_type),
-                tuple(scale_list),
+                scale,
                 float(thickness),
                 bool(is_solid),
                 geo_src=geo_src
@@ -3564,6 +3598,7 @@ class ViewerBase(ABC):
                 # Created for variant rows after population.
                 batch._freeze_populated()
         if not batches:
+            self._shape_instance_arrays = {}
             self.model_shape_color = None
             self.model_shape_opacity = None
             self._shape_to_slot = np.full(len(self._shape_to_batch), -1, dtype=np.int32)
@@ -3602,6 +3637,7 @@ class ViewerBase(ABC):
             "worlds": (upload("worlds", int), "int"),
             "world_xforms": (wp.zeros(total_instances, dtype=wp.transform, device=self.device), "transform"),
         }
+        self._shape_instance_arrays = {name: values for name, (values, _) in packed.items()}
         self.model_shape_color = packed["colors"][0] if total_instances else None
         self.model_shape_opacity = packed["opacities"][0] if total_instances else None
 

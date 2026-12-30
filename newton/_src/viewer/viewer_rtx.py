@@ -525,7 +525,7 @@ void main() {
             if not (self.gui and self.gui.should_ignore_keyboard_input()):
                 self._keys_down.add(symbol)
             if self.gui:
-                self.gui.handle_key_press(symbol, close_fn=self._window.close)
+                self.gui.handle_key_press(symbol, close_fn=self._window.close, modifiers=modifiers)
 
         @self._window.event
         def on_key_release(symbol, modifiers):

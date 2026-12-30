@@ -1203,3 +1203,12 @@ def apply_world_offset_and_layer_transform_normals(
         p = p + world_offsets[world_index]
     out_points[i] = wp.transform_point(layer_xform, p)
     out_normals[i] = wp.quat_rotate(wp.transform_get_rotation(layer_xform), normals[i])
+
+
+@wp.kernel(enable_backward=False)
+def pack_rgb8_frame(ldr: wp.array2d[wp.vec4], rounding_offset: float, rgb: wp.array3d[wp.uint8]):
+    """Linear-to-byte RGB with the top row first (the renderer's rows start at the bottom)."""
+    i, j = wp.tid()
+    c = ldr[ldr.shape[0] - 1 - i, j]
+    for k in range(3):
+        rgb[i, j, k] = wp.uint8(wp.clamp(c[k], 0.0, 1.0) * 255.0 + rounding_offset)

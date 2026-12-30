@@ -80,7 +80,7 @@ class TestRunnerWorkflowContract(unittest.TestCase):
         self.assertIn(" $TEST_ARGS ", run_tests)
         allowlist = "--deprecation-allowlist scripts/ci/deprecation_allowlists/warp_nightly.txt"
         expected = {
-            "locked": ([], "uv run --extra dev --extra torch-cu13 --extra rtx", "", False),
+            "locked": ([], "uv run --extra dev --extra torch-cu13 --extra rtx --extra optix", "", False),
             "minimum-deps": (
                 ["sync --extra dev --extra rtx --resolution lowest-direct", "tree --depth 1 --frozen"],
                 "uv run --no-sync",
