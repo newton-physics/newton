@@ -1391,8 +1391,16 @@ def load_meshes_from_file(
     if filename.lower().endswith(".dae"):
         dae_face_materials, dae_material_colors = _parse_dae_material_colors(filename)
 
-    if filename.lower().endswith(".dae"):
-        with warnings.catch_warnings():
+    with warnings.catch_warnings():
+        # Remove when the trimesh floor drops Pillow's deprecated
+        # Image.fromarray(..., mode=...) argument during visual packing.
+        warnings.filterwarnings(
+            "ignore",
+            message=r"'mode' parameter is deprecated.*",
+            category=DeprecationWarning,
+            module=r"^trimesh\.visual\.material$",
+        )
+        if filename.lower().endswith(".dae"):
             # Remove when the pycollada floor includes a release that replaces
             # load-time NumPy array shape assignment with reshape.
             warnings.filterwarnings(
@@ -1401,8 +1409,6 @@ def load_meshes_from_file(
                 category=DeprecationWarning,
                 module=r"^collada\.",
             )
-            tri = _load_trimesh(filename, force="mesh", triangulate_obj_like_mujoco=triangulate_obj_like_mujoco)
-    else:
         tri = _load_trimesh(filename, force="mesh", triangulate_obj_like_mujoco=triangulate_obj_like_mujoco)
     tri_meshes = tri.geometry.values() if hasattr(tri, "geometry") else [tri]
 

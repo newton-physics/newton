@@ -613,6 +613,8 @@ class TestImportUrdfBasic(unittest.TestCase):
     @requires("trimesh", "collada", "PIL")
     def test_dae_visual_texture_urdf(self):
         """Verify URDF visual meshes preserve Collada texture bindings."""
+        from PIL import Image
+
         urdf = """
 <robot name="dae_texture_test">
     <link name="base_link">
@@ -622,24 +624,113 @@ class TestImportUrdfBasic(unittest.TestCase):
     </link>
 </robot>
 """
+        multi_dae = (
+            TEXTURED_DAE.replace(
+                "  </library_effects>",
+                """    <effect id="mat2-effect">
+      <profile_COMMON>
+        <newparam sid="tex2-surface"><surface type="2D"><init_from>tex2-image</init_from></surface></newparam>
+        <newparam sid="tex2-sampler"><sampler2D><source>tex2-surface</source></sampler2D></newparam>
+        <technique sid="common">
+          <lambert><diffuse><texture texture="tex2-sampler" texcoord="UVMap"/></diffuse></lambert>
+        </technique>
+      </profile_COMMON>
+    </effect>
+  </library_effects>""",
+            )
+            .replace(
+                "  </library_images>",
+                '    <image id="tex2-image" name="tex2-image"><init_from>texture2.png</init_from></image>\n  </library_images>',
+            )
+            .replace(
+                "  </library_materials>",
+                '    <material id="mat2" name="mat2"><instance_effect url="#mat2-effect"/></material>\n  </library_materials>',
+            )
+            .replace(
+                "  </library_geometries>",
+                """    <geometry id="tri2-mesh" name="tri2">
+      <mesh>
+        <source id="tri2-positions">
+          <float_array id="tri2-positions-array" count="9">1 0 0 2 0 0 1 1 0</float_array>
+          <technique_common>
+            <accessor source="#tri2-positions-array" count="3" stride="3">
+              <param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/>
+            </accessor>
+          </technique_common>
+        </source>
+        <source id="tri2-normals">
+          <float_array id="tri2-normals-array" count="9">0 0 1 0 0 1 0 0 1</float_array>
+          <technique_common>
+            <accessor source="#tri2-normals-array" count="3" stride="3">
+              <param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/>
+            </accessor>
+          </technique_common>
+        </source>
+        <source id="tri2-map">
+          <float_array id="tri2-map-array" count="6">0 0 1 0 0 1</float_array>
+          <technique_common>
+            <accessor source="#tri2-map-array" count="3" stride="2">
+              <param name="S" type="float"/><param name="T" type="float"/>
+            </accessor>
+          </technique_common>
+        </source>
+        <vertices id="tri2-vertices"><input semantic="POSITION" source="#tri2-positions"/></vertices>
+        <triangles material="mat2" count="1">
+          <input semantic="VERTEX" source="#tri2-vertices" offset="0"/>
+          <input semantic="NORMAL" source="#tri2-normals" offset="1"/>
+          <input semantic="TEXCOORD" source="#tri2-map" offset="2" set="0"/>
+          <p>0 0 0 1 1 1 2 2 2</p>
+        </triangles>
+      </mesh>
+    </geometry>
+  </library_geometries>""",
+            )
+            .replace(
+                "    </visual_scene>",
+                """      <node id="tri2">
+        <instance_geometry url="#tri2-mesh">
+          <bind_material>
+            <technique_common>
+              <instance_material symbol="mat2" target="#mat2">
+                <bind_vertex_input semantic="UVMap" input_semantic="TEXCOORD" input_set="0"/>
+              </instance_material>
+            </technique_common>
+          </bind_material>
+        </instance_geometry>
+      </node>
+    </visual_scene>""",
+            )
+        )
+
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
             (temp_path / "robot.urdf").write_text(urdf)
-            (temp_path / "triangle.dae").write_text(TEXTURED_DAE)
             (temp_path / "texture.png").write_bytes(base64.b64decode(TEXTURE_PNG_BASE64))
+            Image.fromarray(np.array([[[0, 0, 255]]], dtype=np.uint8)).save(temp_path / "texture2.png")
 
-            builder = newton.ModelBuilder()
-            builder.add_urdf(str(temp_path / "robot.urdf"))
+            for name, dae, expected_rgb in (
+                ("single_geometry", TEXTURED_DAE, {(255, 0, 0)}),
+                ("multi_geometry", multi_dae, {(255, 0, 0), (0, 0, 255)}),
+            ):
+                with self.subTest(name):
+                    (temp_path / "triangle.dae").write_text(dae)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("error", DeprecationWarning)
+                        builder = newton.ModelBuilder()
+                        builder.add_urdf(str(temp_path / "robot.urdf"))
 
-            self.assertEqual(builder.shape_count, 1)
-            self.assertEqual(builder.shape_type[0], GeoType.MESH)
-            mesh = builder.shape_source[0]
-            self.assertIsNotNone(mesh.uvs)
-            self.assertIsNotNone(mesh.texture)
-            self.assertEqual(tuple(builder.shape_color[0]), (1.0, 1.0, 1.0))
-            texture = newton.utils.load_texture(mesh.texture)
-            self.assertIsNotNone(texture)
-            np.testing.assert_array_equal(texture[0, 0, :3], np.array([255, 0, 0], dtype=np.uint8))
+                    self.assertEqual(builder.shape_count, len(expected_rgb))
+                    loaded_rgb = set()
+                    for i in range(builder.shape_count):
+                        self.assertEqual(builder.shape_type[i], GeoType.MESH)
+                        mesh = builder.shape_source[i]
+                        self.assertIsNotNone(mesh.uvs)
+                        self.assertIsNotNone(mesh.texture)
+                        self.assertEqual(tuple(builder.shape_color[i]), (1.0, 1.0, 1.0))
+                        texture = newton.utils.load_texture(mesh.texture)
+                        self.assertIsNotNone(texture)
+                        loaded_rgb.add(tuple(int(c) for c in texture[0, 0, :3]))
+                    self.assertEqual(loaded_rgb, expected_rgb)
 
     @requires("trimesh", "collada")
     def test_dae_visual_texture_uri_preserved(self):
