@@ -1255,8 +1255,12 @@ def parse_mjcf(
                     key: value for key, value in attrib.items() if key not in _SHARED_ACTUATOR_DEFAULTS
                 }
             else:
-                class_defaults[class_name][child.tag] = (
-                    material_attrib(child) if child.tag == "material" else child.attrib
+                # A class can be declared in several <default> blocks, e.g. after <include>.
+                # Later values win; attributes they do not set are kept.
+                class_defaults[class_name][child.tag] = merge_attrib(
+                    class_defaults[class_name].get(child.tag, {}),
+                    material_attrib(child) if child.tag == "material" else child.attrib,
+                    tag=child.tag,
                 )
 
     def merge_attrib(default_attrib: dict, incoming_attrib: dict, *, tag: str | None = None) -> dict:

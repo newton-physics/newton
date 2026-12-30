@@ -1204,6 +1204,24 @@ class TestImportMjcfBasic(unittest.TestCase):
         self.assertTrue(collision_flags & ShapeFlags.COLLIDE_SHAPES)
         self.assertTrue(collision_flags & ShapeFlags.VISIBLE)
 
+    def test_repeated_default_blocks_merge(self):
+        """A second <default> block adds to the first instead of replacing it, as in MuJoCo."""
+        builder = newton.ModelBuilder()
+        builder.add_mjcf("""
+<mujoco>
+    <default><joint armature="0.2"/><geom size="0.1" friction="0.3"/></default>
+    <default><joint frictionloss="0.4"/><geom density="50"/></default>
+    <worldbody>
+        <body name="a"><joint axis="0 1 0"/><geom/></body>
+    </worldbody>
+</mujoco>
+""")
+        dof = builder.joint_qd_start[0]
+        self.assertAlmostEqual(builder.joint_armature[dof], 0.2)
+        self.assertAlmostEqual(builder.joint_friction[dof], 0.4)
+        self.assertAlmostEqual(builder.shape_material_mu[0], 0.3)
+        self.assertAlmostEqual(builder.body_mass[0], 50.0 * 4.0 / 3.0 * np.pi * 0.1**3, places=5)
+
     def test_massless_fixed_root_default_preserves_topology(self):
         builder = newton.ModelBuilder()
         builder.add_mjcf(MASSLESS_FIXED_ROOT_WITH_INTERNAL_FIXED_MJCF)
