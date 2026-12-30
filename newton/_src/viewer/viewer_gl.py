@@ -237,6 +237,7 @@ class ViewerGL(ViewerBase):
     """
 
     _supports_deformable_visual_meshes = True
+    _stops_when_window_closes = True
 
     class CudaInterop(enum.IntFlag):
         """Render-geometry categories eligible for CUDA-OpenGL interoperability."""

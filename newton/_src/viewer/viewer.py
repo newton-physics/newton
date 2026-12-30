@@ -184,6 +184,11 @@ class ViewerBase(ABC):
 
     _supports_deformable_visual_meshes = False
 
+    # True for viewers whose is_running() turns False when the user closes the window. The example runner holds a
+    # failed test check on screen only for these. ViewerViser, for one, only stops once close() is called, which a
+    # held run would never reach.
+    _stops_when_window_closes = False
+
     def __init__(self):
         """Initialize shared viewer state and rendering caches."""
         self.time = 0.0

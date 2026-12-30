@@ -167,6 +167,7 @@ class ViewerRTX(ViewerUSD):
     _prim_count = 0
     _rtx_render_settings: Mapping[str, tuple[Any, Any]] = MappingProxyType({})
     _render_var_path = "/Render/Vars/LdrColor"
+    _stops_when_window_closes = True
 
     @override
     def activate(self, layer_id: str):
