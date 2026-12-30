@@ -5212,6 +5212,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         # Gauss-Seidel-style per-color updates
         for color in range(len(body_color_groups)):
             color_group = body_color_groups[color]
+            # Warp returns no launch command for a zero-sized grid.
+            if color_group.size == 0:
+                continue
             solve_block_dim, body_contact_block_dim, particle_contact_block_dim = self._rigid_color_block_dims[color]
 
             if model.attachment_particle_body_count > 0:

@@ -5514,7 +5514,12 @@ def _contact_damping_keeps_sphere_stack_at_rest(test, device):
                 builder.add_shape_sphere(body, radius=radius, cfg=cfg)
             builder.color()
             if mode == "mixed_color":
-                builder.body_color_groups = [np.array([0, 1], dtype=np.int32), np.array([2], dtype=np.int32)]
+                # An unused color between the two groups must be a no-op on every sweep.
+                builder.body_color_groups = [
+                    np.array([0, 1], dtype=np.int32),
+                    np.empty(0, dtype=np.int32),
+                    np.array([2], dtype=np.int32),
+                ]
             model = builder.finalize(device=device)
             use_history = mode == "warm_started"
             pipeline = newton.CollisionPipeline(
