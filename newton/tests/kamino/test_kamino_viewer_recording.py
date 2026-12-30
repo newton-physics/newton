@@ -10,10 +10,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import numpy as np
 import warp as wp
 
 import newton
 from newton._src.solvers.kamino._src.utils.sim.viewer_recording import enable_recording
+from newton._src.solvers.kamino._src.utils.viewer import ViewerConfig
+from newton._src.solvers.kamino.examples.rl.simulation import RigidBodySim
 from newton.tests.kamino import setup_test_output, setup_tests
 from newton.tests.test_viewer_get_frame import _make_box_model, _make_headless_viewer_gl_or_skip
 from newton.tests.unittest_utils import NewtonTestCase, requires
@@ -113,6 +116,57 @@ class TestKaminoViewerRecording(NewtonTestCase):
                     viewer.close()
         saved = [r.getMessage() for r in logs.records if r.getMessage().startswith("Video saved: ")]
         self.assertEqual(len(saved), 2)
+
+
+@requires("PIL", "pyglet")
+class TestKaminoRlRecording(NewtonTestCase):
+    def setUp(self):
+        setup_test_output(self)
+
+    def test_capture_at_configured_size(self):
+        """Save configured PNG sizes before and after resizing the viewer window."""
+        from PIL import Image
+
+        with wp.ScopedDevice("cpu"):
+            viewer = _make_headless_viewer_gl_or_skip(self)
+        self.addCleanup(viewer.close)
+        model = _make_box_model("cpu")
+        viewer.set_model(model)
+        pixels = np.zeros((48, 64, 3), dtype=np.uint8)
+        pixels[:24, :, 0] = 255
+        pixels[24:, :, 1] = 255
+        viewer.begin_frame(0.0)
+        viewer.log_image("recording", pixels, fullscreen=True)
+        viewer.end_frame()
+        native_size = (viewer.renderer._screen_width, viewer.renderer._screen_height)
+
+        # Exercise capture without constructing an unrelated RL robot or solver.
+        sim = RigidBodySim.__new__(RigidBodySim)
+        sim.viewer = viewer
+        sim._frame_buffer = None
+        sim._img_idx = 0
+        sim._async_save = False
+        with tempfile.TemporaryDirectory() as directory:
+            sim._video_folder = directory
+            for frame_index, size in enumerate((native_size, (128, 96), (32, 24), (32, 24))):
+                with self.subTest(size=size, frame_index=frame_index):
+                    if frame_index == 3:
+                        viewer.renderer.window.set_size(80, 60)
+                        viewer.renderer._on_window_resize(80, 60)
+                        viewer.begin_frame(1.0)
+                        viewer.log_image("recording", pixels, fullscreen=True)
+                        viewer.end_frame()
+                        native_size = (viewer.renderer._screen_width, viewer.renderer._screen_height)
+                    sim._render_config = ViewerConfig(render_width=size[0], render_height=size[1])
+                    index = sim._img_idx
+                    sim._capture_frame()
+                    with Image.open(Path(directory) / f"{index:05d}.png") as image:
+                        self.assertEqual(image.size, size)
+                        actual = np.array(image)
+                    np.testing.assert_array_equal(actual[size[1] // 4, size[0] // 2], [255, 0, 0])
+                    np.testing.assert_array_equal(actual[3 * size[1] // 4, size[0] // 2], [0, 255, 0])
+                    self.assertEqual((viewer.renderer._screen_width, viewer.renderer._screen_height), native_size)
+                    self.assertEqual(sim._img_idx, index + 1)
 
 
 ###
