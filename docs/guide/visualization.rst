@@ -922,6 +922,28 @@ Instead of rendering in real-time, you can also render the simulation as a time-
     # Save and close the USD file
     viewer.close()
 
+Geometry cached by ``log_shapes()`` and model visualization is written with
+static size or mesh data as default values. Each cached prototype has an
+``Xform`` root with a ``geom`` child, beneath a hidden scope so prototype
+visibility does not affect its instances. On save, eligible references to these
+prototypes become native USD instances. Code inspecting the saved geometry
+can use ``Usd.TraverseInstanceProxies()``.
+
+Constant recorded transforms, visibility, appearance, and debug point or line
+attributes are compacted on save in ordinary viewer recordings. Changing values
+retain their time samples, as do debug primitives with authored velocities,
+accelerations or angular velocities because USD uses sample times to evaluate
+motion. Export optimization is skipped for stages with additional USD
+composition. Geometry created directly through
+``log_geo()`` and ``log_mesh()`` and references to that geometry retain their
+existing layout and time-sampled geometry behavior. ``ViewerRTX`` continues
+to use mesh-based runtime geometry.
+
+Reusing an output path starts a new recording. Stop logging to the previous
+viewer before reusing its output path; clearing or closing the old viewer will
+leave the replacement recording intact. If a replacement fails to initialize,
+the previous viewer retains its recording.
+
 External Integrations
 ---------------------
 

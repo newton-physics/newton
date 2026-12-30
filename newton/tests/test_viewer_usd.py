@@ -19,7 +19,7 @@ from newton.tests.unittest_utils import has_module, requires
 from newton.viewer import ViewerRTX, ViewerUSD
 
 if has_module("pxr.Usd"):
-    from pxr import UsdGeom, UsdShade
+    from pxr import Usd, UsdGeom, UsdShade
 
 
 def _build_box_model() -> newton.Model:
@@ -69,6 +69,11 @@ class TestViewerUSD(unittest.TestCase):
         shader = UsdShade.Shader(material.GetPrim().GetChild("PreviewSurface"))
         self.assertTrue(shader)
         return shader
+
+    def _save_stage(self, viewer):
+        path = viewer.output_path
+        viewer.close()
+        return Usd.Stage.Open(path)
 
     def test_log_mesh_exports_canonical_normals(self):
         """Export imported normals on polygonal meshes without source subdivision."""
@@ -173,6 +178,7 @@ class TestViewerUSD(unittest.TestCase):
         np.testing.assert_allclose(display_color, colors.numpy(), atol=1e-6)
 
     def test_reuses_existing_layer_for_same_output_path(self):
+        """Protect a replacement recording from the superseded viewer."""
         temp_file = tempfile.NamedTemporaryFile(suffix=".usda", delete=False)
         temp_file.close()
         self.addCleanup(lambda: os.path.exists(temp_file.name) and os.remove(temp_file.name))
@@ -193,18 +199,62 @@ class TestViewerUSD(unittest.TestCase):
 
         # Create second viewer for the same output path; this should reuse the same
         # underlying layer and clear any previous contents.
-        viewer2 = ViewerUSD(output_path=temp_file.name, num_frames=1, points_as_spheres=False)
+        viewer2 = ViewerUSD(
+            output_path=temp_file.name, fps=24, up_axis="Y", scaling=2.0, num_frames=1, points_as_spheres=False
+        )
         self.addCleanup(viewer2.close)
         self.addCleanup(lambda: setattr(viewer2, "output_path", ""))
 
         # Verify that the stage/layer reuse actually occurred.
         self.assertIsNotNone(viewer2.stage)
         self.assertIs(viewer1.stage.GetRootLayer(), viewer2.stage.GetRootLayer())
+        self.assertEqual(viewer2.stage.GetTimeCodesPerSecond(), 24.0)
+        self.assertEqual(UsdGeom.GetStageUpAxis(viewer2.stage), "Y")
+        np.testing.assert_array_equal(viewer2.root.GetOrderedXformOps()[0].Get(), [2.0, 2.0, 2.0])
 
         # Verify that viewer2 cleared/overwrote viewer1's data.
         prim_after = UsdGeom.Points.Get(viewer2.stage, path).GetPrim()
         self.assertFalse(prim_after.IsValid())
         self.assertTrue(os.path.exists(temp_file.name))
+
+        replacement = viewer2.log_points("/replacement", points)
+        layer = viewer2.stage.GetRootLayer()
+        recorded = layer.ExportToString()
+        viewer1.clear_model()
+        viewer1.close()
+        self.assertEqual(layer.ExportToString(), recorded)
+        stage = self._save_stage(viewer2)
+        np.testing.assert_array_equal(UsdGeom.Points.Get(stage, replacement).GetPointsAttr().Get(), points.numpy())
+
+    def test_failed_replacement_preserves_recording(self):
+        """Keep the previous viewer usable when a same-path replacement fails to initialize."""
+        viewer = self._make_viewer()
+        points = wp.array([[0, 0, 0]], dtype=wp.vec3)
+        xforms = wp.array([wp.transform_identity()], dtype=wp.transform)
+        path = viewer.log_points("/points", points)
+        viewer.log_shapes("/spheres", newton.GeoType.SPHERE, 0.5, xforms)
+        layer = viewer.stage.GetRootLayer()
+        original = layer.ExportToString()
+
+        with mock.patch.object(ViewerUSD, "set_model", side_effect=RuntimeError("initialization failed")):
+            with self.assertRaisesRegex(RuntimeError, "initialization failed"):
+                ViewerUSD(output_path=viewer.output_path)
+        self.assertEqual(layer.ExportToString(), original)
+
+        viewer.begin_frame(1.0 / viewer.fps)
+        moved = wp.array([[1, 0, 0]], dtype=wp.vec3)
+        viewer.log_points("/points", moved)
+        moved_xforms = wp.array([wp.transform((1, 0, 0), wp.quat_identity())], dtype=wp.transform)
+        viewer.log_shapes("/spheres", newton.GeoType.SPHERE, 0.5, moved_xforms)
+        stage = self._save_stage(viewer)
+        attr = UsdGeom.Points.Get(stage, path).GetPointsAttr()
+        np.testing.assert_array_equal(attr.Get(0), points.numpy())
+        np.testing.assert_array_equal(attr.Get(1), moved.numpy())
+        root = stage.GetPrimAtPath("/root/spheres/instance_0")
+        self.assertTrue(root.IsInstance())
+        translate = root.GetAttribute("xformOp:translate")
+        np.testing.assert_array_equal(translate.Get(0), points.numpy()[0])
+        np.testing.assert_array_equal(translate.Get(1), moved.numpy()[0])
 
     def test_partial_texture_write_can_be_retried(self):
         """Keep failed exports unpublished so a retry writes a complete image."""
@@ -834,7 +884,7 @@ class TestViewerUSD(unittest.TestCase):
         viewer.log_shapes("/spheres", newton.GeoType.SPHERE, (0.5,), xforms, colors)
         viewer.log_shapes("/boxes", newton.GeoType.BOX, (0.1, 0.2, 0.3), xforms, colors)
 
-        sphere = viewer.stage.GetPrimAtPath("/root/spheres/instance_0")
+        sphere = viewer.stage.GetPrimAtPath("/root/spheres/instance_0/geom")
         cube = viewer.stage.GetPrimAtPath("/root/boxes/instance_0/geom")
         self.assertTrue(sphere.IsA(UsdGeom.Sphere))
         self.assertTrue(cube.IsA(UsdGeom.Cube))
@@ -847,6 +897,278 @@ class TestViewerUSD(unittest.TestCase):
         np.testing.assert_allclose(bound.GetMax(), [1.1, 2.2, 3.3], rtol=1e-6)
         for prototype in viewer.stage.GetPrimAtPath("/root/geometry").GetChildren():
             self.assertEqual(UsdGeom.Imageable(prototype).ComputeVisibility(0), UsdGeom.Tokens.invisible)
+        stage = self._save_stage(viewer)
+        for name in ("spheres", "boxes"):
+            root = stage.GetPrimAtPath(f"/root/{name}/instance_0")
+            self.assertTrue(root.IsInstance())
+            self.assertEqual(root.GetAttribute("xformOp:translate").GetTimeSamples(), [])
+            self.assertEqual(UsdGeom.Imageable(root).ComputeVisibility(), "inherited")
+        self.assertEqual(UsdGeom.Sphere.Get(stage, "/root/spheres/instance_0/geom").GetRadiusAttr().Get(), 0.5)
+
+    def test_cached_geometry_preserves_animated_visibility_and_import(self):
+        """Keep instance defaults independent of hidden cached geometry and import native shapes."""
+        viewer = self._make_viewer()
+        xforms = wp.array([wp.transform_identity()], dtype=wp.transform)
+        points = np.array([[0, 0, 0], [2, 0, 0], [0, 3, 0]], dtype=np.float32)
+        indices = np.array([0, 1, 2], dtype=np.int32)
+        mesh = newton.Mesh(points, indices, compute_inertia=False)
+        color = wp.array([[0.2, 0.5, 0.7]], dtype=wp.vec3)
+        for frame in (0, 1):
+            viewer.begin_frame(frame / viewer.fps)
+            viewer.log_shapes("/spheres", newton.GeoType.SPHERE, 0.5, xforms, hidden=frame == 1)
+            viewer.log_shapes("/meshes", newton.GeoType.MESH, (1, 1, 1), xforms, color, geo_src=mesh)
+        stage = self._save_stage(viewer)
+        root = stage.GetPrimAtPath("/root/spheres/instance_0")
+        self.assertTrue(root.IsInstance())
+        imageable = UsdGeom.Imageable(root)
+        self.assertEqual(imageable.ComputeVisibility(), "inherited")
+        self.assertEqual([imageable.ComputeVisibility(t) for t in (0, 0.5, 1)], ["inherited", "inherited", "invisible"])
+        self.assertEqual(imageable.GetVisibilityAttr().GetTimeSamples(), [0.0, 1.0])
+        for name, kind in (("spheres", newton.GeoType.SPHERE), ("meshes", newton.GeoType.MESH)):
+            root = stage.GetPrimAtPath(f"/root/{name}/instance_0")
+            self.assertTrue(root.IsInstance())
+            builder = newton.ModelBuilder()
+            builder.add_usd(viewer.output_path, root_path=f"/root/{name}")
+            self.assertEqual(builder.shape_count, 1)
+            self.assertEqual(builder.shape_type[0], kind)
+            np.testing.assert_allclose(builder.shape_transform[0], xforms.numpy()[0])
+            if kind == newton.GeoType.MESH:
+                np.testing.assert_array_equal(builder.shape_source[0].vertices, points)
+                np.testing.assert_array_equal(builder.shape_source[0].indices, indices)
+                np.testing.assert_allclose(
+                    builder.shape_color[0], newton.utils.color_linear_to_srgb(color.numpy()[0]), atol=1.0e-6
+                )
+            else:
+                np.testing.assert_allclose(builder.shape_scale[0], (0.5, 0.0, 0.0))
+
+    def test_direct_logging_retains_editable_geometry(self):
+        """Keep manually logged prototype paths, descendant edits, and animated sizes."""
+        viewer = self._make_viewer()
+        xforms = wp.array([wp.transform_identity(), wp.transform((2, 0, 0), wp.quat_identity())], dtype=wp.transform)
+        points = wp.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=wp.vec3)
+        edited = wp.array([[0, 0, 0], [5, 0, 0], [0, 5, 0]], dtype=wp.vec3)
+        indices = wp.array([0, 1, 2], dtype=wp.int32)
+        viewer.log_mesh("/parent", points, indices)
+        viewer.log_mesh("/parent/child", points, indices)
+        viewer.log_instances("/manual", "/parent", xforms, None, None, None)
+        viewer.log_mesh("/manual/instance_0/child", edited, indices)
+        viewer.log_geo("/shape", newton.GeoType.SPHERE, (0.5,), 0, True, hidden=True)
+        viewer.log_instances("/overrides", "/shape", xforms, None, None, None)
+        UsdGeom.Sphere.Get(viewer.stage, "/root/overrides/instance_0").GetRadiusAttr().Set(2.0, 0)
+        viewer.log_points("/shape/geom", points)
+        # A manually logged object in the geometry namespace must not be hidden by the cache.
+        viewer.log_mesh("/geometry/sphere_0", points, indices)
+        viewer.log_shapes("/cached", newton.GeoType.SPHERE, 0.5, xforms)
+        viewer.begin_frame(1.0 / viewer.fps)
+        viewer.log_geo("/shape", newton.GeoType.SPHERE, (0.75,), 0, True, hidden=True)
+        viewer.log_instances("/overrides", "/shape", xforms, None, None, None, hidden=True)
+        stage = self._save_stage(viewer)
+        for i, expected in enumerate((edited, points)):
+            root = stage.GetPrimAtPath(f"/root/manual/instance_{i}/child")
+            meshes = [prim for prim in Usd.PrimRange(root, Usd.TraverseInstanceProxies()) if prim.IsA(UsdGeom.Mesh)]
+            self.assertEqual(len(meshes), 1)
+            np.testing.assert_array_equal(UsdGeom.Mesh(meshes[0]).GetPointsAttr().Get(0), expected.numpy())
+            sphere = UsdGeom.Sphere.Get(stage, f"/root/overrides/instance_{i}")
+            self.assertEqual(sphere.GetRadiusAttr().Get(0), 2.0 if i == 0 else 0.5)
+            self.assertEqual(sphere.GetRadiusAttr().Get(), 1.0)
+            self.assertEqual(sphere.ComputeVisibility(), "inherited")
+            self.assertEqual([sphere.ComputeVisibility(t) for t in (0, 1)], ["inherited", "invisible"])
+            self.assertTrue(sphere.GetPrim().GetChild("geom").IsA(UsdGeom.Points))
+        manual = UsdGeom.Mesh.Get(stage, "/root/geometry/sphere_0")
+        self.assertEqual(manual.ComputeVisibility(0), "inherited")
+        self.assertEqual(manual.GetPointsAttr().GetTimeSamples(), [0.0])
+
+    def test_custom_composition_skips_recording_optimization(self):
+        """Preserve a recording when the caller introduces additional USD composition."""
+        viewer = self._make_viewer()
+        xforms = wp.array([wp.transform_identity()], dtype=wp.transform)
+        for frame in (0, 1):
+            viewer.begin_frame(frame / viewer.fps)
+            viewer.log_shapes("/spheres", newton.GeoType.SPHERE, 0.5, xforms)
+        source = viewer.stage.GetPrimAtPath("/root/spheres/instance_0")
+        custom = viewer.stage.DefinePrim("/root/custom")
+        custom.GetReferences().AddInternalReference(source.GetPath())
+        custom.GetAttribute("visibility").Set("invisible", 1)
+        stage = self._save_stage(viewer)
+        root = stage.GetPrimAtPath(source.GetPath())
+        self.assertFalse(root.IsInstance())
+        self.assertEqual(UsdGeom.Imageable(root).GetVisibilityAttr().GetTimeSamples(), [0.0, 1.0])
+        self.assertEqual(UsdGeom.Imageable.Get(stage, "/root/custom").ComputeVisibility(), "inherited")
+
+    def test_cached_point_instancer_preserves_extent(self):
+        """Use a hidden cached prototype in both native and point instancers."""
+        viewer = self._make_viewer()
+        xforms = wp.array([wp.transform_identity(), wp.transform((2, 0, 0), wp.quat_identity())], dtype=wp.transform)
+        viewer.log_shapes("/copies", newton.GeoType.SPHERE, 0.5, xforms)
+        mesh = next(iter(viewer._geometry_cache.values()))
+        viewer.log_instances_point_instancer("/batch", mesh, xforms, None, None, None)
+        viewer.log_geo("/direct", newton.GeoType.SPHERE, (0.25,), 0, True, hidden=True)
+        viewer.log_instances("/manual", "/direct", xforms, None, None, None)
+        stage = self._save_stage(viewer)
+        self.assertTrue(stage.GetPrimAtPath("/root/copies/instance_0").IsInstance())
+        manual = UsdGeom.Sphere.Get(stage, "/root/manual/instance_0")
+        self.assertTrue(manual)
+        self.assertFalse(manual.GetPrim().IsInstance())
+        self.assertEqual(manual.GetRadiusAttr().GetTimeSamples(), [0.0])
+        instancer = UsdGeom.PointInstancer.Get(stage, "/root/batch")
+        np.testing.assert_allclose(instancer.ComputeExtentAtTime(0, 0), [[-0.5, -0.5, -0.5], [2.5, 0.5, 0.5]])
+        self.assertEqual(instancer.GetPositionsAttr().GetTimeSamples(), [])
+
+    def test_debug_motion_preserves_sample_times(self):
+        """Preserve motion evaluated from sample times on points, lines and point instancers."""
+        viewer = self._make_viewer()
+        points = wp.array([[0, 0, 0]], dtype=wp.vec3)
+        ends = wp.array([[0, 0, 1]], dtype=wp.vec3)
+        xforms = wp.array([wp.transform_identity()], dtype=wp.transform)
+        viewer.log_geo("/source", newton.GeoType.SPHERE, (0.5,), 0, True, hidden=True)
+        for frame in (0, 2):
+            viewer.begin_frame(frame / viewer.fps)
+            viewer.points_as_spheres = False
+            viewer.log_points("/points", points)
+            viewer.points_as_spheres = True
+            viewer.log_points("/spheres", points)
+            viewer.log_points("/static", points)
+            viewer.log_lines("/lines", points, ends, None)
+            viewer.log_instances_point_instancer("/batch", "/source", xforms, None, None, None)
+
+        point_geom = UsdGeom.Points.Get(viewer.stage, "/root/points")
+        spheres = UsdGeom.PointInstancer.Get(viewer.stage, "/root/spheres")
+        lines = UsdGeom.PointInstancer.Get(viewer.stage, "/root/lines")
+        batch = UsdGeom.PointInstancer.Get(viewer.stage, "/root/batch")
+        for frame in (0, 2):
+            point_geom.GetVelocitiesAttr().Set([(1, 0, 0)], frame)
+            spheres.GetVelocitiesAttr().Set([(0, 0, 0)], frame)
+            spheres.GetAccelerationsAttr().Set([(2, 0, 0)], frame)
+            lines.GetAngularVelocitiesAttr().Set([(0, 90, 0)], frame)
+            batch.GetVelocitiesAttr().Set([(1, 0, 0)], frame)
+
+        expected_points = np.asarray(point_geom.ComputePointsAtTime(1, 0))
+        np.testing.assert_allclose(expected_points, [[1 / viewer.fps, 0, 0]], atol=1.0e-7)
+        expected_transforms = {}
+        for instancer in (spheres, lines, batch):
+            expected = np.asarray(instancer.ComputeInstanceTransformsAtTime(1, 0))
+            self.assertFalse(np.allclose(expected, np.asarray(instancer.ComputeInstanceTransformsAtTime(0, 0))))
+            expected_transforms[instancer.GetPath()] = expected
+
+        stage = self._save_stage(viewer)
+        point_geom = UsdGeom.Points.Get(stage, "/root/points")
+        self.assertEqual(point_geom.GetPointsAttr().GetTimeSamples(), [0.0, 2.0])
+        np.testing.assert_allclose(point_geom.ComputePointsAtTime(1, 0), expected_points)
+        for path, expected in expected_transforms.items():
+            with self.subTest(path=path):
+                instancer = UsdGeom.PointInstancer.Get(stage, path)
+                self.assertEqual(instancer.GetPositionsAttr().GetTimeSamples(), [0.0, 2.0])
+                np.testing.assert_allclose(instancer.ComputeInstanceTransformsAtTime(1, 0), expected)
+        self.assertEqual(UsdGeom.PointInstancer.Get(stage, "/root/static").GetPositionsAttr().GetTimeSamples(), [])
+
+    @requires("PIL")
+    def test_cached_textured_mesh_instance_materials(self):
+        """Keep cache-owned mesh UVs and per-instance material overrides on native instances."""
+        viewer = self._make_viewer()
+        points = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float32)
+        indices = np.array([0, 1, 2], dtype=np.int32)
+        uvs = np.array([[0, 0], [1, 0], [0, 1]], dtype=np.float32)
+        texture = np.full((2, 2, 3), 127, dtype=np.uint8)
+        mesh = newton.Mesh(points, indices, uvs=uvs, texture=texture, compute_inertia=False)
+        transforms = wp.array(
+            [wp.transform_identity(), wp.transform((2, 0, 0), wp.quat_identity())], dtype=wp.transform
+        )
+        colors = wp.array([[1, 0, 0], [0, 1, 0]], dtype=wp.vec3)
+        materials = wp.array([[0.5, 0, 0, 1], [0.5, 0, 0, 0]], dtype=wp.vec4)
+        viewer.log_shapes("/meshes", newton.GeoType.MESH, (1, 1, 1), transforms, colors, materials, geo_src=mesh)
+        stage = self._save_stage(viewer)
+        for i in range(2):
+            root = stage.GetPrimAtPath(f"/root/meshes/instance_{i}")
+            self.assertTrue(root.IsInstance())
+            geom = root.GetChild("geom")
+            np.testing.assert_array_equal(UsdGeom.PrimvarsAPI(geom).GetPrimvar("st").Get(), uvs)
+            shader = self._get_bound_preview_surface(geom)
+            self.assertEqual(shader.GetInput("diffuseColor").HasConnectedSource(), i == 0)
+            if i == 1:
+                np.testing.assert_allclose(shader.GetInput("diffuseColor").Get(), [0, 1, 0])
+
+    def test_cached_geometry_with_local_descendant_override(self):
+        """Keep an edited generated instance as a plain reference without changing its geometry."""
+        viewer = self._make_viewer()
+        xforms = wp.array([wp.transform_identity(), wp.transform((2, 0, 0), wp.quat_identity())], dtype=wp.transform)
+        viewer.log_shapes("/copies", newton.GeoType.SPHERE, 0.5, xforms)
+        UsdGeom.Sphere.Get(viewer.stage, "/root/copies/instance_0/geom").GetRadiusAttr().Set(2.0)
+        stage = self._save_stage(viewer)
+        for i, value in enumerate((2.0, 0.5)):
+            root = stage.GetPrimAtPath(f"/root/copies/instance_{i}")
+            self.assertEqual(root.IsInstance(), i == 1)
+            self.assertEqual(UsdGeom.Sphere(root.GetChild("geom")).GetRadiusAttr().Get(), value)
+
+    def test_recording_save_failure_preserves_samples(self):
+        """Restore recording edits if saving fails and permit a later retry."""
+        from pxr import Tf
+
+        viewer = self._make_viewer()
+        xforms = wp.array([wp.transform_identity()], dtype=wp.transform)
+        viewer.log_shapes("/sphere", newton.GeoType.SPHERE, 0.5, xforms)
+        layer = viewer.stage.GetRootLayer()
+        original = layer.ExportToString()
+        layer.SetPermissionToSave(False)
+        try:
+            with self.assertRaises(Tf.ErrorException):
+                viewer.close()
+        finally:
+            layer.SetPermissionToSave(True)
+        self.assertEqual(layer.ExportToString(), original)
+        # A retry can still log another frame before closing.
+        viewer.begin_frame(1.0 / viewer.fps)
+        viewer.log_shapes("/sphere", newton.GeoType.SPHERE, 0.5, xforms, hidden=True)
+        stage = self._save_stage(viewer)
+        root = UsdGeom.Imageable.Get(stage, "/root/sphere/instance_0")
+        self.assertTrue(root.GetPrim().IsInstance())
+        self.assertEqual([root.ComputeVisibility(t) for t in (0, 1)], ["inherited", "invisible"])
+
+    def test_interrupted_finalization_preserves_samples(self):
+        """Restore erased time samples when finalization is interrupted and recording resumes."""
+        from pxr import Sdf
+
+        viewer = self._make_viewer()
+        points = wp.array([[0, 0, 0]], dtype=wp.vec3)
+        for frame in (0, 2):
+            viewer.begin_frame(frame / viewer.fps)
+            path = viewer.log_points("/points", points)
+        layer = viewer.stage.GetRootLayer()
+        original = layer.ExportToString()
+        erase_sample = Sdf.Layer.EraseTimeSample
+
+        def interrupt(layer, path, time):
+            erase_sample(layer, path, time)
+            if path.name == "points" and time == 2.0:
+                raise KeyboardInterrupt()
+
+        with mock.patch.object(Sdf.Layer, "EraseTimeSample", interrupt), self.assertRaises(KeyboardInterrupt):
+            viewer.close()
+        self.assertEqual(layer.ExportToString(), original)
+
+        viewer.begin_frame(4.0 / viewer.fps)
+        moved = wp.array([[4, 0, 0]], dtype=wp.vec3)
+        viewer.log_points("/points", moved)
+        stage = self._save_stage(viewer)
+        attr = UsdGeom.Points.Get(stage, path).GetPointsAttr()
+        self.assertEqual(attr.GetTimeSamples(), [0.0, 2.0, 4.0])
+        np.testing.assert_array_equal(attr.Get(0), points.numpy())
+        np.testing.assert_array_equal(attr.Get(2), points.numpy())
+        np.testing.assert_array_equal(attr.Get(4), moved.numpy())
+
+    def test_close_saves_edit_locked_recording(self):
+        """Save without optimization when a caller has locked the layer for editing."""
+        viewer = self._make_viewer()
+        xforms = wp.array([wp.transform_identity()], dtype=wp.transform)
+        viewer.log_shapes("/sphere", newton.GeoType.SPHERE, 0.5, xforms)
+        layer = viewer.stage.GetRootLayer()
+        original = layer.ExportToString()
+        layer.SetPermissionToEdit(False)
+        try:
+            stage = self._save_stage(viewer)
+        finally:
+            if viewer.stage is not None:
+                viewer.stage.GetRootLayer().SetPermissionToEdit(True)
+        self.assertEqual(stage.GetRootLayer().ExportToString(), original)
 
     def test_accumulated_frame_time_maps_to_consecutive_time_codes(self):
         """Author one time code per frame when time is accumulated from a float step."""

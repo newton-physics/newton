@@ -8,7 +8,10 @@ import logging
 import math
 import os
 import tempfile
+import threading
 import warnings
+import weakref
+from itertools import pairwise
 from typing import Any
 
 import numpy as np
@@ -86,6 +89,8 @@ class ViewerUSD(ViewerBase):
     _root_path = "/root"
     _export_gprims = True
     _supports_deformable_visual_meshes = True
+    _recording_owners: weakref.WeakValueDictionary[Sdf.Layer, ViewerUSD] = weakref.WeakValueDictionary()
+    _recording_lock = threading.RLock()
 
     def __init__(
         self,
@@ -116,6 +121,7 @@ class ViewerUSD(ViewerBase):
         if Usd is None:
             raise ImportError("usd-core package is required for ViewerUSD. Install with: pip install usd-core")
 
+        self._authoring_cached_geometry = False
         super().__init__()
 
         self.output_path = os.path.abspath(output_path)
@@ -125,48 +131,30 @@ class ViewerUSD(ViewerBase):
         self.num_frames = num_frames
         self.points_as_spheres = points_as_spheres
 
-        # Create USD stage. If this output path is already registered in the
-        # current process, reuse and clear the existing layer instead of
-        # calling CreateNew() again (which raises for duplicate identifiers).
-        existing_layer = Sdf.Layer.Find(self.output_path)
-        if existing_layer is not None:
-            existing_layer.Clear()
-            self.stage = Usd.Stage.Open(existing_layer)
-        else:
-            self.stage = Usd.Stage.CreateNew(self.output_path)
-        self.stage.SetTimeCodesPerSecond(fps)  # number of timeCodes per second for data storage
-        self.stage.SetFramesPerSecond(fps)  # display frame rate (timeline FPS in DCC tools)
-        self.stage.SetStartTimeCode(0)
-
-        axis_token = {
-            "X": UsdGeom.Tokens.x,
-            "Y": UsdGeom.Tokens.y,
-            "Z": UsdGeom.Tokens.z,
-        }.get(self.up_axis.strip().upper())
-
-        UsdGeom.SetStageUpAxis(self.stage, axis_token)
-        UsdGeom.SetStageMetersPerUnit(self.stage, 1.0)
-
-        self.root = UsdGeom.Xform.Define(self.stage, self._root_path)
-
-        # apply root scaling
-        self.root.ClearXformOpOrder()
-        s = self.root.AddScaleOp()
-        s.Set(Gf.Vec3d(float(scaling), float(scaling), float(scaling)), 0.0)
-
-        self.stage.SetDefaultPrim(self.root.GetPrim())
-
-        # Track current frame
-        self._frame_index = 0
-        self._frame_count = 0
-
-        self.set_model(None)
+        # Initialize a replacement in memory before taking over an existing
+        # layer, so a failed constructor leaves the current recording intact.
+        recording_path = os.path.realpath(self.output_path)
+        with self._recording_lock:
+            existing_layer = Sdf.Layer.Find(recording_path)
+            if existing_layer is not None:
+                self.stage = Usd.Stage.CreateInMemory()
+            else:
+                self.stage = Usd.Stage.CreateNew(recording_path)
+            self._reset_stage()
+            self.set_model(None)
+            if existing_layer is not None:
+                stage = Usd.Stage.Open(existing_layer)
+                existing_layer.TransferContent(self.stage.GetRootLayer())
+                self.stage = stage
+                self.root = UsdGeom.Xform.Get(stage, self._root_path)
+            self._recording_owners[self.stage.GetRootLayer()] = self
 
     @override
     def _init_extra_layer_state(self, layer) -> None:
         super()._init_extra_layer_state(layer)
         layer._meshes = {}  # mesh_name -> prototype path
         layer._instance_groups = {}  # instance_name -> group prim for individually referenced meshes
+        layer._instance_refs: dict[Sdf.Path, Sdf.Path] = {}  # viewer-authored instance reference paths
         layer._instancers = {}  # instancer_name -> UsdGeom.PointInstancer
         layer._points = {}  # point_name -> UsdGeom.Points
         layer._preview_materials: dict[tuple, Any] = {}  # material key -> UsdShade.Material
@@ -189,7 +177,10 @@ class ViewerUSD(ViewerBase):
         self.root = UsdGeom.Xform.Define(self.stage, self._root_path)
         self.root.ClearXformOpOrder()
         s = self.root.AddScaleOp()
-        s.Set(Gf.Vec3d(float(self.scaling), float(self.scaling), float(self.scaling)), 0.0)
+        s.Set(
+            Gf.Vec3d(float(self.scaling), float(self.scaling), float(self.scaling)),
+            Usd.TimeCode.Default() if self._export_gprims else 0.0,
+        )
         self.stage.SetDefaultPrim(self.root.GetPrim())
         self._frame_index = 0
         self._frame_count = 0
@@ -217,7 +208,16 @@ class ViewerUSD(ViewerBase):
 
     def _remove_active_layer_prims(self):
         names = set(self._meshes) | set(self._instance_groups) | set(self._instancers) | set(self._points)
+        cache_scopes = set()
+        if self._export_gprims:
+            # Cached geometry lives beneath a private hidden scope.
+            cached = set(self._geometry_cache.values())
+            names.difference_update(cached)
+            cache_scopes = {str(Sdf.Path(name).GetParentPath()) for name in cached}
         for name in sorted(names, key=lambda item: self._get_path(item).count("/"), reverse=True):
+            if self._is_layer_owned_path(name):
+                self.stage.RemovePrim(self._get_path(name))
+        for name in sorted(cache_scopes):
             if self._is_layer_owned_path(name):
                 self.stage.RemovePrim(self._get_path(name))
 
@@ -229,13 +229,42 @@ class ViewerUSD(ViewerBase):
         return any(layer_id != _DEFAULT_LAYER_ID for layer_id in self._layers)
 
     def clear_model(self):
-        if hasattr(self, "stage") and self.stage is not None:
-            if self._active_layer_id == _DEFAULT_LAYER_ID and not self._has_user_layers():
-                self._reset_stage()
-            else:
-                self._remove_active_layer_prims()
+        with self._recording_lock:
+            if (
+                hasattr(self, "stage")
+                and self.stage is not None
+                and self._recording_owners.get(self.stage.GetRootLayer()) is self
+            ):
+                if self._active_layer_id == _DEFAULT_LAYER_ID and not self._has_user_layers():
+                    self._reset_stage()
+                else:
+                    self._remove_active_layer_prims()
 
         super().clear_model()
+
+    @override
+    def _log_cached_geometry(self, mesh_path, geo_type, geo_scale, thickness, is_solid, geo_src, mirror) -> str:
+        if not self._export_gprims:
+            return super()._log_cached_geometry(mesh_path, geo_type, geo_scale, thickness, is_solid, geo_src, mirror)
+
+        # Hide only the cache container, not the referenced prototype. This
+        # keeps instance visibility independent of the prototype's visibility.
+        base_path = mesh_path
+        suffix = 1
+        while self.stage.GetPrimAtPath(self._get_path(mesh_path)):
+            mesh_path = f"{base_path}_{suffix}"
+            suffix += 1
+        path = self._get_path(mesh_path)
+        self._ensure_scopes_for_path(self.stage, path)
+        scope = UsdGeom.Scope.Define(self.stage, path)
+        scope.GetVisibilityAttr().Set("invisible")
+        self._authoring_cached_geometry = True
+        try:
+            return super()._log_cached_geometry(
+                f"{mesh_path}/prototype", geo_type, geo_scale, thickness, is_solid, geo_src, mirror
+            )
+        finally:
+            self._authoring_cached_geometry = False
 
     @override
     def begin_frame(self, time: float):
@@ -275,6 +304,148 @@ class ViewerUSD(ViewerBase):
             return self._frame_count < self.num_frames
         return True
 
+    def _recording_export_edits(self):
+        """Find constant samples and instance roots in the viewer's generated recording."""
+        stage = self.stage
+        layer = stage.GetRootLayer()
+        # Only optimize the local recording, not a stage assembled by the caller.
+        if (
+            not layer.permissionToEdit
+            or layer.subLayerPaths
+            or not stage.GetSessionLayer().empty
+            or stage.GetMutedLayers()
+            or stage.GetLoadRules() != Usd.StageLoadRules.LoadAll()
+            or stage.GetPopulationMask() != Usd.StagePopulationMask.All()
+            or stage.GetInterpolationType() != Usd.InterpolationTypeLinear
+            or layer.HasRelocates()
+        ):
+            return [], []
+
+        refs = {}
+        instances = []
+        sampled = {}
+        instance_fields = (
+            "visibility",
+            "xformOp:translate",
+            "xformOp:orient",
+            "xformOp:scale",
+            "primvars:displayColor",
+            "primvars:displayOpacity",
+        )
+        debug_fields = (
+            "visibility",
+            "positions",
+            "orientations",
+            "scales",
+            "protoIndices",
+            "points",
+            "widths",
+            "primvars:displayColor",
+            "primvars:displayColor:indices",
+            "primvars:displayOpacity",
+            "primvars:displayOpacity:indices",
+        )
+        for state in self._layers.values():
+            cached = {Sdf.Path(self._get_path(name)) for name in state._geometry_cache.values()}
+            for path, target in state._instance_refs.items():
+                spec = layer.GetPrimAtPath(path)
+                if spec is None:
+                    continue
+                refs[path] = target
+                if target not in cached or tuple(spec.referenceList.GetAppliedItems()) != (
+                    Sdf.Reference(primPath=target),
+                ):
+                    continue
+                prototype = stage.GetPrimAtPath(target)
+                child = prototype.GetChild("geom") if prototype else None
+                if not prototype or not prototype.IsA(UsdGeom.Xform) or not child or not child.IsA(UsdGeom.Gprim):
+                    continue
+                sampled[path.GetParentPath()] = ("visibility",)
+                sampled[path] = instance_fields
+                # The cache already has a geometry child. Only native instance
+                # roots without local descendant edits are eligible.
+                if (
+                    not spec.nameChildren
+                    and not spec.typeName
+                    and not (spec.HasInfo("instanceable") and not spec.instanceable)
+                ):
+                    instances.append(spec)
+            for prim in (*state._instancers.values(), *state._points.values()):
+                if not prim:
+                    continue
+                # USD evaluates motion relative to the recorded sample times.
+                if any(
+                    attr.GetName() in ("velocities", "accelerations", "angularVelocities")
+                    for attr in prim.GetPrim().GetAuthoredAttributes()
+                ):
+                    continue
+                sampled[prim.GetPath()] = debug_fields
+
+        # Do not infer composition dependencies in arbitrary USD. Only the
+        # expected internal prototype references can participate in this pass.
+        sampled_ancestors = {prefix for path in sampled for prefix in path.GetPrefixes()}
+        paths = []
+        layer.Traverse(Sdf.Path.absoluteRootPath, paths.append)
+        for path in paths:
+            if path.ContainsPrimVariantSelection():
+                return [], []
+            spec = layer.GetPrimAtPath(path)
+            if spec is None:
+                continue
+            if any(
+                spec.HasInfo(key)
+                for key in ("payload", "inheritPaths", "specializes", "clips", "clipSets", "relocates")
+            ):
+                return [], []
+            if spec.HasInfo("references"):
+                target = refs.get(path)
+                if (
+                    target is None
+                    or target in sampled_ancestors
+                    or any(prefix in sampled for prefix in target.GetPrefixes())
+                    or tuple(spec.referenceList.GetAppliedItems()) != (Sdf.Reference(primPath=target),)
+                    or spec.referenceList.deletedItems
+                    or spec.referenceList.orderedItems
+                ):
+                    return [], []
+
+        samples = []
+        fields = {"custom", "typeName", "variability", "timeSamples", "default", "interpolation", "elementSize"}
+        for path, names in sampled.items():
+            for name in names:
+                attr_path = path.AppendProperty(name)
+                spec = layer.GetAttributeAtPath(attr_path)
+                if spec is None or not fields.issuperset(spec.ListInfoKeys()):
+                    continue
+                times = layer.ListTimeSamplesForPath(attr_path)
+                if not times:
+                    continue
+                value = layer.QueryTimeSample(attr_path, times[0])
+                if isinstance(value, (Sdf.ValueBlock, Sdf.AnimationBlock)) or hasattr(value, "ComposeOver"):
+                    continue
+                if any(layer.QueryTimeSample(attr_path, time) != value for time in times[1:]):
+                    continue
+                attr = stage.GetAttributeAtPath(attr_path)
+                if not attr:
+                    continue
+                info = attr.GetResolveInfo(Usd.TimeCode.Default())
+                if info.ValueIsBlocked() or (info.GetSource() == Usd.ResolveInfoSourceDefault and attr.Get() != value):
+                    continue
+                if spec.HasInfo("default") and spec.default != value:
+                    continue
+                # Identical non-unit quaternion samples can interpolate to a different value.
+                if len(times) > 1 and spec.typeName.scalarType in (
+                    Sdf.ValueTypeNames.Quath,
+                    Sdf.ValueTypeNames.Quatf,
+                    Sdf.ValueTypeNames.Quatd,
+                ):
+                    start, end = max(pairwise(times), key=lambda interval: interval[1] - interval[0])
+                    if attr.Get(0.5 * start + 0.5 * end) != value:
+                        continue
+                samples.append((spec, times, value, spec.HasInfo("default")))
+
+        return samples, [(spec, spec.HasInfo("instanceable"), spec.instanceable) for spec in instances]
+
     @override
     def close(self):
         """
@@ -282,8 +453,40 @@ class ViewerUSD(ViewerBase):
 
         This should be called when all logging is complete to ensure the USD file is written.
         """
-        self.stage.GetRootLayer().Save()
-        self.stage = None
+        with self._recording_lock:
+            if self.stage is None:
+                return
+            layer = self.stage.GetRootLayer()
+            if self._recording_owners.get(layer) is not self:
+                self.stage = None
+                return
+            samples, instances = self._recording_export_edits()
+            try:
+                with Sdf.ChangeBlock():
+                    for spec, times, value, _ in samples:
+                        spec.default = value
+                        for time in times:
+                            layer.EraseTimeSample(spec.path, time)
+                    for spec, _, _ in instances:
+                        spec.instanceable = True
+                if not layer.Save():
+                    raise RuntimeError(f"Failed to save USD recording '{layer.identifier}'")
+            except BaseException:
+                # A failed or interrupted save must leave the recording available for another attempt.
+                with Sdf.ChangeBlock():
+                    for spec, times, value, had_default in samples:
+                        if not had_default:
+                            spec.ClearInfo("default")
+                        for time in times:
+                            layer.SetTimeSample(spec.path, time, value)
+                    for spec, had_instanceable, instanceable in instances:
+                        if had_instanceable:
+                            spec.instanceable = instanceable
+                        else:
+                            spec.ClearInfo("instanceable")
+                raise
+            del self._recording_owners[layer]
+            self.stage = None
 
         if self.output_path:
             logger.info("USD output saved in: %s", os.path.abspath(self.output_path))
@@ -357,7 +560,9 @@ class ViewerUSD(ViewerBase):
         """
 
         name = self._qualify(name)
-        self._remove_retyped_prototype(name, UsdGeom.Mesh)
+        cached = self._authoring_cached_geometry
+        if not cached:
+            self._remove_retyped_prototype(name, UsdGeom.Mesh)
 
         # Convert warp arrays to numpy
         points_np = points.numpy().astype(np.float32)
@@ -365,23 +570,26 @@ class ViewerUSD(ViewerBase):
         face_vertex_counts = [3] * (len(indices_np) // 3)
 
         if name not in self._meshes:
-            self._ensure_scopes_for_path(self.stage, self._get_path(name))
+            path = self._get_path(name)
+            self._ensure_scopes_for_path(self.stage, path)
+            if cached:
+                self._meshes[name] = UsdGeom.Xform.Define(self.stage, path)
+                UsdGeom.Mesh.Define(self.stage, f"{path}/geom")
+            else:
+                self._meshes[name] = UsdGeom.Mesh.Define(self.stage, path)
 
-            mesh_prim = UsdGeom.Mesh.Define(self.stage, self._get_path(name))
-
-            # Store the prototype path
-            self._meshes[name] = mesh_prim
-
-        mesh_prim = self._meshes[name]
+        root = self._meshes[name]
+        mesh_prim = UsdGeom.Mesh(root.GetPrim().GetChild("geom")) if cached else root
+        time = Usd.TimeCode.Default() if cached else self._frame_index
         mesh_prim.GetDoubleSidedAttr().Set(not backface_culling)
-        topology_time = self._frame_index if dynamic else Usd.TimeCode.Default()
+        topology_time = time if dynamic else Usd.TimeCode.Default()
         mesh_prim.GetFaceVertexCountsAttr().Set(face_vertex_counts, topology_time)
         mesh_prim.GetFaceVertexIndicesAttr().Set(indices_np, topology_time)
         # These are final triangles, not subdivision control cages. USD only
         # honors the supplied shading normals on polygonal meshes.
         mesh_prim.GetSubdivisionSchemeAttr().Set(UsdGeom.Tokens.none)
-        mesh_prim.GetPointsAttr().Set(points_np, self._frame_index)
-        mesh_prim.GetExtentAttr().Set(UsdGeom.Mesh.ComputeExtent(points_np), self._frame_index)
+        mesh_prim.GetPointsAttr().Set(points_np, time)
+        mesh_prim.GetExtentAttr().Set(UsdGeom.Mesh.ComputeExtent(points_np), time)
 
         valid_texture = texture is not None and uvs is not None
         previous_texture = self._mesh_appearance.get(name, {}).get("texture")
@@ -398,7 +606,7 @@ class ViewerUSD(ViewerBase):
         normals_np = (
             normals.numpy().astype(np.float32) if normals is not None else compute_vertex_normals(points_np, indices_np)
         )
-        mesh_prim.GetNormalsAttr().Set(normals_np, self._frame_index)
+        mesh_prim.GetNormalsAttr().Set(normals_np, time)
         mesh_prim.SetNormalsInterpolation(UsdGeom.Tokens.vertex)
 
         # Set UVs if provided
@@ -435,23 +643,24 @@ class ViewerUSD(ViewerBase):
             material = None
 
         if material is not None:
-            self._bind_material(mesh_prim.GetPrim(), material)
+            self._bind_material(root.GetPrim(), material)
             material_path = str(material.GetPath())
             if material_path != appearance.get("material_path"):
                 appearance["material_path"] = material_path
                 self._refresh_mesh_instance_materials(name)
 
         # how to hide the prototype mesh but not the instances in USD?
-        mesh_prim.GetVisibilityAttr().Set("inherited" if not hidden else "invisible", self._frame_index)
+        if not cached:
+            root.GetVisibilityAttr().Set("inherited" if not hidden else "invisible", time)
 
         if opacity is not None:
-            primvars = UsdGeom.PrimvarsAPI(mesh_prim)
+            primvars = UsdGeom.PrimvarsAPI(root)
             display_opacity = primvars.GetPrimvar("displayOpacity")
             if not display_opacity:
                 display_opacity = primvars.CreatePrimvar(
                     "displayOpacity", Sdf.ValueTypeNames.FloatArray, UsdGeom.Tokens.constant, 1
                 )
-            display_opacity.Set([float(np.clip(opacity, 0.0, 1.0))], self._frame_index)
+            display_opacity.Set([float(np.clip(opacity, 0.0, 1.0))], time)
 
     @override
     def log_geo(
@@ -499,30 +708,36 @@ class ViewerUSD(ViewerBase):
         if geo_type == newton.GeoType.ELLIPSOID and not scale:
             scale = [1.0]
 
+        cached = self._authoring_cached_geometry
         is_scaled = geo_type in (newton.GeoType.BOX, newton.GeoType.ELLIPSOID)
-        if is_scaled:
-            self._remove_retyped_prototype(name, UsdGeom.Xform, child_type=schema)
-        else:
-            self._remove_retyped_prototype(name, schema)
+        if not cached:
+            if is_scaled:
+                self._remove_retyped_prototype(name, UsdGeom.Xform, child_type=schema)
+            else:
+                self._remove_retyped_prototype(name, schema)
         path = self._get_path(name)
         self._ensure_scopes_for_path(self.stage, path)
-        # Time-sample the size so re-logging a prototype animates it, like mesh points.
-        time = self._frame_index
+        # Cache entries are immutable. Directly logged geometry can be animated.
+        time = Usd.TimeCode.Default() if cached else self._frame_index
+        if cached or is_scaled:
+            root = UsdGeom.Xform.Define(self.stage, path)
+            gprim = schema.Define(self.stage, f"{path}/geom")
+        else:
+            root = gprim = schema.Define(self.stage, path)
+
         if is_scaled:
             # Instances override the prototype's xformOps, so scale a child
             # Gprim whose schema fallbacks give it unit half-extents.
-            root = UsdGeom.Xform.Define(self.stage, path)
-            gprim = schema.Define(self.stage, f"{path}/geom")
             UsdGeom.XformCommonAPI(gprim).SetScale(Gf.Vec3f(*(scale + scale[:1] * 2)[:3]), time)
         else:
             # Schema fallback axis is Z, matching Newton's shape convention.
-            root = gprim = schema.Define(self.stage, path)
             gprim.GetRadiusAttr().Set(scale[0], time)
             if geo_type != newton.GeoType.SPHERE:
                 gprim.GetHeightAttr().Set(2.0 * scale[1], time)
 
         gprim.GetExtentAttr().Set(UsdGeom.Boundable.ComputeExtentFromPlugins(gprim, time), time)
-        root.GetVisibilityAttr().Set("invisible" if hidden else "inherited", time)
+        if not cached:
+            root.GetVisibilityAttr().Set("inherited" if not hidden else "invisible", time)
         self._meshes[name] = root
         return True
 
@@ -802,7 +1017,9 @@ class ViewerUSD(ViewerBase):
 
             if not instance:
                 instance = self.stage.DefinePrim(instance_path)
-                instance.GetReferences().AddInternalReference(self._get_path(mesh))
+                prototype_path = Sdf.Path(self._get_path(mesh))
+                instance.GetReferences().AddInternalReference(prototype_path)
+                self._instance_refs[instance.GetPath()] = prototype_path
                 created_instance = True
 
                 _usd_add_xform(instance)
