@@ -4403,23 +4403,29 @@ def parse_mjcf(
             body1_name = body1_name.replace("-", "_")
             body2_name = body2_name.replace("-", "_")
 
-            # Look up body indices by raw MJCF name
-            body1_idx = body_name_to_idx.get(body1_name)
-            if body1_idx is None:
-                if verbose:
-                    logger.warning("<exclude> references unknown body '%s', skipping", body1_name)
-                continue
-
-            body2_idx = body_name_to_idx.get(body2_name)
-            if body2_idx is None:
-                if verbose:
-                    logger.warning("<exclude> references unknown body '%s', skipping", body2_name)
+            # "world" is MuJoCo's built-in body: its shapes are the worldbody geoms of this file.
+            exclude_shapes = []
+            for body_name in (body1_name, body2_name):
+                if body_name == "world":
+                    shapes = [
+                        shape
+                        for shape in range(start_shape_count, len(builder.shape_body))
+                        if builder.shape_body[shape] == -1
+                    ]
+                elif body_name in body_name_to_idx:
+                    shapes = builder.body_shapes[body_name_to_idx[body_name]]
+                else:
+                    if verbose:
+                        logger.warning("<exclude> references unknown body '%s', skipping", body_name)
+                    break
+                exclude_shapes.append(shapes)
+            if len(exclude_shapes) != 2:
                 continue
 
             # The broad phase only ever tests colliding shapes, so sites and visual-only shapes need no filter pairs.
             body1_shapes, body2_shapes = (
-                [shape for shape in builder.body_shapes[body] if builder.shape_flags[shape] & ShapeFlags.COLLIDE_SHAPES]
-                for body in (body1_idx, body2_idx)
+                [shape for shape in shapes if builder.shape_flags[shape] & ShapeFlags.COLLIDE_SHAPES]
+                for shapes in exclude_shapes
             )
 
             # Add all shape pairs from these bodies to collision filter

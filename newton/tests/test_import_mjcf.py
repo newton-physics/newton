@@ -1204,6 +1204,24 @@ class TestImportMjcfBasic(unittest.TestCase):
         self.assertTrue(collision_flags & ShapeFlags.COLLIDE_SHAPES)
         self.assertTrue(collision_flags & ShapeFlags.VISIBLE)
 
+    def test_exclude_world_body_filters_worldbody_geoms(self):
+        """<exclude> may name MuJoCo's built-in "world" body."""
+        builder = newton.ModelBuilder()
+        builder.add_mjcf("""
+<mujoco>
+    <worldbody>
+        <geom name="floor" type="plane" size="1 1 0.1"/>
+        <body name="a"><freejoint/><geom name="ga" size="0.1"/></body>
+        <body name="b"><freejoint/><geom name="gb" size="0.1"/></body>
+    </worldbody>
+    <contact><exclude body1="world" body2="b"/></contact>
+</mujoco>
+""")
+        model = builder.finalize()
+        labels = [label.split("/")[-1] for label in model.shape_label]
+        pairs = {frozenset((labels[a], labels[b])) for a, b in model.shape_contact_pairs.numpy()}
+        self.assertEqual(pairs, {frozenset(("floor", "ga")), frozenset(("ga", "gb"))})
+
     def test_massless_fixed_root_default_preserves_topology(self):
         builder = newton.ModelBuilder()
         builder.add_mjcf(MASSLESS_FIXED_ROOT_WITH_INTERNAL_FIXED_MJCF)
