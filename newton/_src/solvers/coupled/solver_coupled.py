@@ -199,6 +199,16 @@ class _CompactIndexProjection:
 
 
 @dataclass(frozen=True)
+class _SelectionIndices:
+    """Parent value indices that an entry view selects for one projection and row width."""
+
+    indices: wp.array[int]
+    max_index: int
+    is_identity: bool
+    """Whether the indices are ``0, 1, ..., count - 1``."""
+
+
+@dataclass(frozen=True)
 class _FreeRootLayout:
     """Rows of the FREE root joints synthesized in a compact entry view.
 
@@ -599,6 +609,9 @@ class SolverCoupled(SolverBase, CouplingInterface):
             raise ValueError(f"{type(self).__name__} does not yet support shared rod materials; use SolverVBD directly")
 
         self._attribute_projections = self._build_attribute_projections()
+        self._selection_indices_by_projection: dict[
+            tuple[int, int, bool], tuple[_CompactIndexProjection, _SelectionIndices]
+        ] = {}
         self._joint_constraint_starts = self._build_joint_constraint_starts()
         self._reset_state_attributes = self._build_reset_state_attributes()
         self._reset_input_attributes = self._build_reset_input_attributes()
@@ -2146,22 +2159,19 @@ class SolverCoupled(SolverBase, CouplingInterface):
                         f"frequency {attribute.frequency!r}, got {len(value)}"
                     )
                 continue
-            rows = projection.local_to_global
             has_free_root_rows = free_root_joints is not None and attribute.frequency in _FREE_ROOT_JOINT_FREQUENCIES
-            if has_free_root_rows:
-                # Synthesized rows select parent row 0 as a placeholder; the
-                # FREE joint row values replace them below.
-                rows = [max(row, 0) for row in rows]
-            indices = self._expanded_row_indices(rows, attribute.row_width)
+            # Synthesized rows select parent row 0 as a placeholder; the
+            # FREE joint row values replace them below.
+            selection = self._selection_indices(projection, attribute.row_width, clamp_synthesized=has_free_root_rows)
             if has_free_root_rows and source_value_count == 0 and not has_empty_sentinel:
                 # The parent has no rows of this frequency, e.g. joint
                 # coordinates in a model with only FIXED joints, so every view
                 # row is a synthesized FREE joint row.
-                selected = self._zero_rows(value, len(indices))
+                selected = self._zero_rows(value, selection.indices.shape[0])
             else:
-                selected = self._select_attribute_value(value, indices, preserve_empty_sentinel=has_empty_sentinel)
+                selected = self._select_attribute_value(value, selection, preserve_empty_sentinel=has_empty_sentinel)
             if selected is None:
-                raise ValueError(f"Cannot compact model attribute {full_name!r} with indices {indices!r}")
+                raise ValueError(f"Cannot compact model attribute {full_name!r} with indices {selection.indices!r}")
             if attribute.references is not None:
                 reference_projection = projections_by_frequency.get(attribute.references)
                 if reference_projection is None:
@@ -2388,6 +2398,26 @@ class SolverCoupled(SolverBase, CouplingInterface):
         if row_width == 1:
             return list(rows)
         return [int(row) * row_width + component for row in rows for component in range(row_width)]
+
+    def _selection_indices(
+        self, projection: _CompactIndexProjection, row_width: int, *, clamp_synthesized: bool
+    ) -> _SelectionIndices:
+        """Return the cached value indices of a projection, so a model change does not rebuild them."""
+        key = (id(projection), row_width, clamp_synthesized)
+        cached = self._selection_indices_by_projection.get(key)
+        if cached is not None and cached[0] is projection:
+            return cached[1]
+        rows = projection.local_to_global
+        if clamp_synthesized:
+            rows = [max(row, 0) for row in rows]
+        indices = np.asarray(self._expanded_row_indices(rows, row_width), dtype=np.int32)
+        selection = _SelectionIndices(
+            indices=wp.array(indices, dtype=int, device=self.model.device),
+            max_index=int(indices.max()) if indices.size else -1,
+            is_identity=bool(np.array_equal(indices, np.arange(indices.size))),
+        )
+        self._selection_indices_by_projection[key] = (projection, selection)
+        return selection
 
     @staticmethod
     def _raw_view_value(view: ModelView, name: str):
@@ -2660,12 +2690,13 @@ class SolverCoupled(SolverBase, CouplingInterface):
     def _select_attribute_value(
         self,
         value,
-        indices: Sequence[int],
+        selection: _SelectionIndices,
         *,
         preserve_empty_sentinel: bool = False,
     ):
+        count = selection.indices.shape[0]
         if isinstance(value, wp.array):
-            if not indices:
+            if count == 0:
                 if preserve_empty_sentinel:
                     return wp.clone(value[:1])
                 shape = (0, *value.shape[1:])
@@ -2675,32 +2706,31 @@ class SolverCoupled(SolverBase, CouplingInterface):
                     device=value.device,
                     requires_grad=value.requires_grad,
                 )
-            if value.shape[0] <= max(indices):
+            if value.shape[0] <= selection.max_index:
                 return None
-            if len(indices) == value.shape[0] and all(index == local for local, index in enumerate(indices)):
+            if count == value.shape[0] and selection.is_identity:
                 return wp.clone(value)
-            mapping = wp.array(indices, dtype=int, device=value.device)
-            shape = (len(indices), *value.shape[1:])
+            shape = (count, *value.shape[1:])
             selected = wp.empty(
                 shape,
                 dtype=value.dtype,
                 device=value.device,
                 requires_grad=value.requires_grad,
             )
-            wp.copy(selected, value[mapping])
+            wp.copy(selected, value[selection.indices])
             return selected
         if isinstance(value, list):
-            if not indices:
+            if count == 0:
                 return []
-            if len(value) <= max(indices):
+            if len(value) <= selection.max_index:
                 return None
-            return [value[int(index)] for index in indices]
+            return [value[index] for index in selection.indices.numpy().tolist()]
         if isinstance(value, np.ndarray):
-            if not indices:
+            if count == 0:
                 return value[:0]
-            if value.shape[0] <= max(indices):
+            if value.shape[0] <= selection.max_index:
                 return None
-            return value[np.asarray(indices, dtype=np.int64)]
+            return value[selection.indices.numpy()]
         return None
 
     def _after_entries_constructed(self) -> None:
