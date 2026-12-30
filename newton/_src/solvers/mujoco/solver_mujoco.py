@@ -1953,6 +1953,36 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 mjcf_attribute_name="solimp",
             )
         )
+
+        def parse_fluidshape(s: str, context: dict[str, Any] | None = None) -> int:
+            shapes = {"none": 0, "ellipsoid": 1}
+            if s not in shapes:
+                raise ValueError(f"MJCF geom fluidshape must be 'none' or 'ellipsoid'; got {s!r}.")
+            return shapes[s]
+
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="geom_fluidshape",
+                frequency=AttributeFrequency.SHAPE,
+                assignment=AttributeAssignment.MODEL,
+                dtype=wp.int32,
+                default=0,
+                namespace="mujoco",
+                mjcf_attribute_name="fluidshape",
+                mjcf_value_transformer=parse_fluidshape,
+            )
+        )
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="geom_fluidcoef",
+                frequency=AttributeFrequency.SHAPE,
+                assignment=AttributeAssignment.MODEL,
+                dtype=vec5,
+                default=vec5(0.5, 0.25, 1.5, 1.0, 1.0),
+                namespace="mujoco",
+                mjcf_attribute_name="fluidcoef",
+            )
+        )
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="geom_solmix",
@@ -8672,6 +8702,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         shape_hfield_base = get_custom_attribute("hfield_base")
         shape_priority = get_custom_attribute("geom_priority")
         shape_geom_solimp = get_custom_attribute("geom_solimp")
+        shape_geom_fluidshape = get_custom_attribute("geom_fluidshape")
+        shape_geom_fluidcoef = get_custom_attribute("geom_fluidcoef")
         shape_geom_solmix = get_custom_attribute("geom_solmix")
         if shape_geom_solmix is not None and np.any(shape_geom_solmix != 1.0):
             warnings.warn(_GEOM_SOLMIX_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=3)
@@ -9458,6 +9490,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     geom_params["priority"] = shape_priority[shape]
                 if shape_geom_solimp is not None:
                     geom_params["solimp"] = shape_geom_solimp[shape]
+                if shape_geom_fluidshape is not None and shape_geom_fluidshape[shape]:
+                    geom_params["fluid_ellipsoid"] = 1
+                    geom_params["fluid_coefs"] = [float(c) for c in shape_geom_fluidcoef[shape]]
                 geom_params["gap"] = float(shape_gap[shape])
                 geom_params["margin"] = float(shape_margin[shape])
 

@@ -12252,6 +12252,42 @@ class TestActuatorDefaultKpKv(unittest.TestCase):
                 newton.ModelBuilder().add_mjcf(mjcf.format(actuators=f'<position joint="j" kp="{text}"/>'))
 
 
+class TestMjcfGeomFluid(unittest.TestCase):
+    """Ellipsoid fluid settings on MJCF geoms reach SolverMuJoCo."""
+
+    def test_geom_fluid_matches_mujoco(self):
+        mjcf = """
+<mujoco>
+    <option density="1000" viscosity="0.001"/>
+    <default><geom fluidshape="ellipsoid" fluidcoef="0.7 0.3"/></default>
+    <worldbody>
+        <body>
+            <freejoint/>
+            <geom type="ellipsoid" size="0.3 0.2 0.1" fluidcoef="2"/>
+            <geom type="box" size="0.1 0.1 0.1" pos="1 0 0" fluidshape="none"/>
+        </body>
+    </worldbody>
+</mujoco>
+"""
+        builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        builder.add_mjcf(mjcf)
+        solver = SolverMuJoCo(builder.finalize())
+        native = SolverMuJoCo.import_mujoco()[0].MjModel.from_xml_string(mjcf)
+
+        np.testing.assert_allclose(solver.mj_model.geom_fluid, native.geom_fluid, rtol=1e-6)
+        np.testing.assert_allclose(solver.mjw_model.geom_fluid.numpy()[0], native.geom_fluid, rtol=1e-5)
+
+    def test_unknown_fluidshape_raises(self):
+        mjcf = """
+<mujoco><worldbody><body><freejoint/><geom size="0.1" fluidshape="box"/></body></worldbody></mujoco>
+"""
+        builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        with self.assertRaisesRegex(ValueError, "fluidshape"):
+            builder.add_mjcf(mjcf)
+
+
 class TestMjcfIncludeOptionMerge(unittest.TestCase):
     """Tests for <option> attribute merging across multiple elements after include expansion."""
 
