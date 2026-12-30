@@ -1204,6 +1204,39 @@ class TestImportMjcfBasic(unittest.TestCase):
         self.assertTrue(collision_flags & ShapeFlags.COLLIDE_SHAPES)
         self.assertTrue(collision_flags & ShapeFlags.VISIBLE)
 
+    @requires(*MUJOCO_MODULES)
+    def test_cylinder_actuator_defaults_match_mujoco(self):
+        """Resolve cylinder parameters from defaults the way MuJoCo does."""
+        import mujoco
+
+        cases = (
+            ('<general gainprm="2" dynprm="0.4" biasprm="1 2 3"/>', ""),
+            ('<cylinder diameter="0.5"/>', 'area="2"'),
+            ('<cylinder area="3"/>', 'diameter="0.5"'),
+            ('<cylinder area="3"/><general gainprm="5"/>', ""),
+            ('<general gainprm="5"/><cylinder diameter="0.5"/>', ""),
+        )
+        for default, attributes in cases:
+            with self.subTest(default=default, attributes=attributes):
+                mjcf = f"""
+<mujoco>
+    <default>{default}</default>
+    <worldbody><body><joint name="j" axis="0 1 0"/><geom size="0.1"/></body></worldbody>
+    <actuator><cylinder joint="j" {attributes}/></actuator>
+</mujoco>
+"""
+                native = mujoco.MjModel.from_xml_string(mjcf)
+                builder = newton.ModelBuilder()
+                newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+                builder.add_mjcf(mjcf)
+                mujoco_attrs = builder.finalize().mujoco
+                for name in ("gainprm", "dynprm", "biasprm"):
+                    np.testing.assert_allclose(
+                        getattr(mujoco_attrs, f"actuator_{name}").numpy()[0, :3],
+                        getattr(native, f"actuator_{name}")[0, :3],
+                        rtol=1e-6,
+                    )
+
     def test_cylinder_actuator_is_imported(self):
         """<cylinder> becomes a filtered actuator with MuJoCo's area, time constant and bias."""
         builder = newton.ModelBuilder()

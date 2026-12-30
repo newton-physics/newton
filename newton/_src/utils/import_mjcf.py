@@ -1256,9 +1256,28 @@ def parse_mjcf(
                 shared = {key: value for key, value in attrib.items() if key in _SHARED_ACTUATOR_DEFAULTS}
                 shared |= shortcut_default_resets(child)
                 defaults["actuator"] = merge_attrib(defaults.get("actuator", {}), shared, tag="actuator")
-                defaults[child.tag] = {
-                    key: value for key, value in attrib.items() if key not in _SHARED_ACTUATOR_DEFAULTS
-                }
+                specific = {key: value for key, value in attrib.items() if key not in _SHARED_ACTUATOR_DEFAULTS}
+                if child.tag not in ("general", "cylinder"):
+                    defaults[child.tag] = specific
+                    continue
+                # <general> and <cylinder> defaults write the same parameters, so the later element wins.
+                if child.tag == "general":
+                    defaults[child.tag] = specific
+                    cylinder = {
+                        key: " ".join(specific[source].split()[:count])
+                        for key, source, count in (
+                            ("area", "gainprm", 1),
+                            ("timeconst", "dynprm", 1),
+                            ("bias", "biasprm", 3),
+                        )
+                        if source in specific
+                    }
+                else:
+                    cylinder = dict(specific)
+                    diameter = float(cylinder.pop("diameter", -1.0))
+                    if diameter >= 0.0:
+                        cylinder["area"] = str(math.pi / 4.0 * diameter * diameter)
+                defaults["cylinder"] = defaults.get("cylinder", {}) | cylinder
             else:
                 class_defaults[class_name][child.tag] = (
                     material_attrib(child) if child.tag == "material" else child.attrib
