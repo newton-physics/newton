@@ -1018,6 +1018,7 @@ def _reset_solver_status(
     world_count: int,
     articulation_world: wp.array[int],
     mass_update_requested: wp.array[int],
+    mass_update_phase: wp.array[int],
     overflow: wp.array[wp.bool],
     disabled_tree_joint: wp.array[wp.bool],
     joint_friction_invalid: wp.array[wp.bool],
@@ -1026,7 +1027,10 @@ def _reset_solver_status(
     shape_friction_rejected: wp.array[wp.bool],
     fk_id_valid: wp.array[int],
 ):
-    """Clear the status of selected worlds, request a mass refresh of their articulations and drop their carried kinematics.
+    """Clear the status of selected worlds, restart their articulations' mass refresh and drop their carried kinematics.
+
+    A selected articulation refreshes its mass matrix on the next step and restarts its refresh cadence there,
+    as in a fresh solver.
 
     ``overflow``, ``disabled_tree_joint``, ``joint_friction_invalid``, the rows of ``overflow_causes``,
     ``shape_mu_invalid_world``, ``shape_friction_rejected`` and ``world_mask`` share the ``(world_count + 1,)`` layout.
@@ -1046,6 +1050,7 @@ def _reset_solver_status(
     if tid < mass_update_requested.shape[0]:
         if not world_mask or reset_world_selected(articulation_world[tid], world_mask, world_count):
             mass_update_requested[tid] = 1
+            mass_update_phase[tid] = 0
             fk_id_valid[tid] = 0
 
 
@@ -4933,7 +4938,8 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         The simulation state is not modified. For the selected worlds this clears the
         capacity status in :attr:`constraint_overflow`, discards the warm-start impulses
-        and the friction-patch anchors, requests a mass-matrix refresh on the next step and,
+        and the friction-patch anchors, requests a mass-matrix refresh on the next step and
+        restarts their refresh cadence from that step, as in a fresh solver, and,
         with ``reuse_kinematics`` on, drops their carried kinematics, so a teleported
         articulation does not reuse a stale factorization, anchor or pose;
         other worlds keep their refresh cadence and history. An anchor between bodies of
@@ -5012,6 +5018,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 int(self.model.world_count),
                 self._articulation_model_world,
                 self._mass_update_requested,
+                self._mass_update_phase,
                 self.constraint_overflow,
                 self._disabled_tree_joint,
                 self._joint_friction_invalid,

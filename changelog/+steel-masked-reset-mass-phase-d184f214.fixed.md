@@ -1,0 +1,1 @@
+Fix `SolverSteel.reset` with a `world_mask` keeping the solver's mass-matrix refresh phase for the selected worlds: with `update_mass_matrix_interval` above 1, a world reset by mask now restarts its refresh cadence at the next step and steps like the same world of a fresh solver, eagerly and in CUDA graphs. Unselected worlds keep their cadence.

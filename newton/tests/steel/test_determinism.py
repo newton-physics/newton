@@ -4,6 +4,7 @@
 import contextlib
 import gc
 import hashlib
+import itertools
 import os
 import re
 import subprocess
@@ -498,6 +499,124 @@ def test_warm_started_full_reset_matches_fresh_solver(test, device):
     np.testing.assert_array_equal(contact_f, fresh_contact_f)
 
 
+def _world_values(model, state, world):
+    """Body and joint coordinates and velocities of one world, as one flat array."""
+    body = model.body_world.numpy() == world
+    coord = np.repeat(model.joint_world.numpy(), np.diff(model.joint_q_start.numpy())) == world
+    dof = np.repeat(model.joint_world.numpy(), np.diff(model.joint_qd_start.numpy())) == world
+    return np.concatenate(
+        [
+            state.body_q.numpy()[body].ravel(),
+            state.body_qd.numpy()[body].ravel(),
+            state.joint_q.numpy()[coord],
+            state.joint_qd.numpy()[dof],
+        ]
+    )
+
+
+def _masked_reset_rollout(model, options, pre_steps, post_steps, graph=False):
+    """Step, write world 0 back to its initial state, reset it alone and return per-world samples after the reset.
+
+    Without ``pre_steps`` nothing is reset, so the samples are those of a fresh solver. With ``graph`` the steps
+    run as replays of a captured two-step graph and the reset as a captured graph; a sample follows each replay.
+    Returns the solver and one ``(world 0, world 1)`` sample per step or replay.
+    """
+    solver = SolverSteel(model, deterministic=RUN_TO_RUN, **options)
+    pipeline = _make_pipeline(model, options)
+    contacts = pipeline.contacts()
+    state_0, state_1, control = model.state(), model.state(), model.control()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+    _actuate(model, control)
+    initial = model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, initial)
+    mask = wp.array([True] + [False] * model.world_count, dtype=wp.bool, device=model.device)
+
+    def step(state_in, state_out):
+        state_in.clear_forces()
+        pipeline.collide(state_in, contacts)
+        solver.step(state_in, state_out, control, contacts, 0.005)
+
+    def reset():
+        solver.reset(state_0, world_mask=mask)
+        solver.notify_state_changed(state_0, world_mask=mask)
+
+    if graph:
+        with wp.ScopedCapture(device=model.device) as capture:
+            step(state_0, state_1)
+            step(state_1, state_0)
+
+        def advance():
+            wp.capture_launch(capture.graph)
+
+        steps_per_sample = 2
+    else:
+
+        def advance():
+            nonlocal state_0, state_1
+            step(state_0, state_1)
+            state_0, state_1 = state_1, state_0
+
+        steps_per_sample = 1
+    for _ in range(pre_steps // steps_per_sample):
+        advance()
+    if pre_steps:
+        # An RL environment reset: the selected world's state is written back to its initial values.
+        body = model.body_world.numpy() == 0
+        coord = np.repeat(model.joint_world.numpy(), np.diff(model.joint_q_start.numpy())) == 0
+        dof = np.repeat(model.joint_world.numpy(), np.diff(model.joint_qd_start.numpy())) == 0
+        for name, selected in (("body_q", body), ("body_qd", body), ("joint_q", coord), ("joint_qd", dof)):
+            values = getattr(state_0, name).numpy()
+            values[selected] = getattr(initial, name).numpy()[selected]
+            getattr(state_0, name).assign(values)
+        if graph:
+            with wp.ScopedCapture(device=model.device) as reset_capture:
+                reset()
+            wp.capture_launch(reset_capture.graph)
+        else:
+            reset()
+    samples = []
+    for _ in range(post_steps // steps_per_sample):
+        advance()
+        samples.append((_world_values(model, state_0, 0), _world_values(model, state_0, 1)))
+    return solver, samples
+
+
+def _check_masked_reset_matches_fresh_world(test, device, graph, pre_steps, post_steps):
+    model = _build_contact_scene(device, worlds=2, boxes=3, ants=1)
+    for interval, double_buffer in itertools.product((1, 3), (False, True)):
+        options = {**WARMSTART_OPTIONS, "update_mass_matrix_interval": interval, "double_buffer": double_buffer}
+        with test.subTest(update_mass_matrix_interval=interval, double_buffer=double_buffer):
+            reused, after_reset = _masked_reset_rollout(model, options, pre_steps, post_steps, graph=graph)
+            _, fresh = _masked_reset_rollout(model, options, 0, post_steps, graph=graph)
+            _, unreset = _masked_reset_rollout(model, options, 0, pre_steps + post_steps, graph=graph)
+            # The double-buffer ping-pong runs on CUDA only; the pre-reset steps leave the other buffer set current.
+            test.assertEqual(reused._double_buffered, double_buffer and model.device.is_cuda)
+            for sample, ((world_0, world_1), (fresh_0, _)) in enumerate(zip(after_reset, fresh, strict=True)):
+                test.assertTrue(np.isfinite(world_0).all())
+                # The reset world restarts its mass-matrix refresh cadence, as a fresh solver does.
+                np.testing.assert_array_equal(world_0, fresh_0, err_msg=f"world 0, sample {sample}")
+                # The unselected world keeps its cadence and history.
+                unreset_1 = unreset[len(unreset) - len(after_reset) + sample][1]
+                np.testing.assert_array_equal(world_1, unreset_1, err_msg=f"world 1, sample {sample}")
+
+
+def test_masked_reset_matches_fresh_world(test, device):
+    """Replay a fresh solver's world bit for bit after a masked reset, whatever the step count before it.
+
+    Seven steps before the reset do not divide the refresh interval of three, so a selected world that kept the
+    solver's refresh phase would refresh its mass matrix on a different schedule from a fresh solver.
+    """
+    _check_masked_reset_matches_fresh_world(test, device, graph=False, pre_steps=7, post_steps=8)
+
+
+def test_captured_masked_reset_matches_fresh_world(test, device):
+    """Replay a fresh solver's world bit for bit after a masked reset captured in a CUDA graph.
+
+    Eight steps (four two-step replays) before the reset do not divide the refresh interval of three.
+    """
+    _check_masked_reset_matches_fresh_world(test, device, graph=True, pre_steps=8, post_steps=8)
+
+
 def _struct_arrays(value):
     """Arrays passed directly or as fields of a Warp struct."""
     if isinstance(value, wp.array):
@@ -929,7 +1048,11 @@ class TestSteelDeterminism(unittest.TestCase):
 
 devices = get_test_devices()
 cuda_devices = get_cuda_test_devices()
-for _fn in (test_full_reset_matches_fresh_solver, test_deterministic_overflow_keeps_earliest_contacts):
+for _fn in (
+    test_full_reset_matches_fresh_solver,
+    test_masked_reset_matches_fresh_world,
+    test_deterministic_overflow_keeps_earliest_contacts,
+):
     add_function_test(TestSteelDeterminism, _fn.__name__, _fn, devices=devices)
 add_function_test(
     TestSteelDeterminism,
@@ -943,6 +1066,7 @@ for _fn in (
     test_deterministic_runs_are_bitwise_identical,
     test_deterministic_step_runs_under_an_external_capture,
     test_warm_started_full_reset_matches_fresh_solver,
+    test_captured_masked_reset_matches_fresh_world,
     test_deterministic_launches_replay_identically,
     test_deterministic_joint_rows_follow_articulation_order,
     test_deterministic_joint_friction_rows_follow_dof_order,
