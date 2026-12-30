@@ -164,6 +164,8 @@ normal force, contacts, or controller effort. If ``refsafe`` limits the requeste
 positive-format response, reduce ``dt`` or increase substeps rather than
 repeatedly raising the gains.
 
+.. _mujoco-make-harder-vs-stable:
+
 Make Harder vs. Make Stable
 ---------------------------
 
@@ -256,6 +258,8 @@ MuJoCo's `solver-setting guidance
 <https://mujoco.readthedocs.io/en/stable/XMLreference.html#option-cone>`__, and
 `friction-cone formulation
 <https://mujoco.readthedocs.io/en/stable/computation/index.html#friction-cones>`__.
+
+.. _mujoco-solver-options-capacity:
 
 Solver Options and Capacity
 ---------------------------
@@ -366,6 +370,8 @@ energy and velocity transfer.*
   timesteps.
 - Judge contact quality by energy retention and rebound height, not penetration
   alone; excessive dissipation is as wrong as excessive bounce.
+
+.. _mujoco-grasping-holding:
 
 Grasping / Holding
 ~~~~~~~~~~~~~~~~~~

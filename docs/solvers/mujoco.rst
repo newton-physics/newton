@@ -698,6 +698,8 @@ torsional and rolling rows share the same per-contact ``solreffriction`` and
 MuJoCo scales their regularization by the corresponding friction-coefficient
 ratios, so their effective damping deviates from ``kf`` accordingly.
 
+.. _mujoco-actuators:
+
 Actuators
 ---------
 
@@ -1743,6 +1745,8 @@ change the normal response. Contacts of an explicit
 :ref:`contact pair <mujoco-contact-pairs>` keep the pair's ``condim`` and friction.
 
 
+.. _mujoco-unsupported-features:
+
 Unsupported MuJoCo features
 ---------------------------
 
@@ -1788,6 +1792,8 @@ see `Caveats`_ below for collision-radius, convex-hull fallback, and
 velocity limits; and the unsupported rows in `Joint types`_ and
 `Geometry types`_.
 
+
+.. _mujoco-caveats:
 
 Caveats
 -------

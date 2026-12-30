@@ -38,8 +38,44 @@ See the :doc:`solver API reference </api/newton_solvers>` for constructor and
 method details. For symptom-driven diagnosis and parameter tuning, start with
 :ref:`Simulation Tuning`.
 
+.. _choosing-a-solver:
+
 Choosing a Solver
 -----------------
+
+Start from what you simulate:
+
+- Articulated robots, robot learning, and MJCF assets:
+  :class:`~newton.solvers.SolverMuJoCo`. It also simulates cloth and soft bodies
+  as MuJoCo flexes (see :ref:`mujoco-flexes`).
+- Cloth, soft bodies, and cables, optionally with rigid bodies:
+  :class:`~newton.solvers.SolverVBD` (experimental; limited joint support).
+- Granular material such as sand or soil:
+  :class:`~newton.solvers.SolverImplicitMPM`.
+- Mechanisms with kinematic loops and hard frictional contacts:
+  :class:`~newton.solvers.SolverKamino` (experimental).
+- Large single worlds, especially with hard contact dynamics:
+  :class:`~newton.solvers.SolverSteel` (experimental).
+  :class:`~newton.solvers.SolverMuJoCo` is best suited to many small worlds
+  simulated in parallel.
+- Gradients through the simulation: see :ref:`Differentiability`.
+- Parts that need different solvers, such as a robot handling cloth or walking
+  on sand: :ref:`Coupled Solvers`. Do not let two solvers advance the same
+  bodies or particles.
+
+For a rigid articulated robot, also decide which coordinate representation
+fits the application. :class:`~newton.solvers.SolverMuJoCo`,
+:class:`~newton.solvers.SolverFeatherstone`, and
+:class:`~newton.solvers.SolverSteel` use generalized coordinates, while
+:class:`~newton.solvers.SolverXPBD`,
+:class:`~newton.solvers.SolverSemiImplicit`, and
+:class:`~newton.solvers.SolverKamino` use maximal coordinates.
+
+Then confirm the choice against the :ref:`Supported Features`,
+:ref:`Joint feature support`, and :ref:`Contact material support` tables, and
+check experimental status and the determinism column: for example,
+:class:`~newton.solvers.SolverMuJoCo` is fully deterministic only on the CPU
+backend (see :doc:`/concepts/determinism`).
 
 MuJoCo, Kamino, VBD, Style3D and Steel currently have dedicated backend guides:
 
@@ -56,16 +92,6 @@ MuJoCo, Kamino, VBD, Style3D and Steel currently have dedicated backend guides:
 
 The other solver backends are documented through their linked API references
 and the comparison tables below.
-
-For a rigid articulated robot, first decide which coordinate representation
-fits the application. :class:`~newton.solvers.SolverMuJoCo`,
-:class:`~newton.solvers.SolverFeatherstone`, and
-:class:`~newton.solvers.SolverSteel` use generalized coordinates, while
-:class:`~newton.solvers.SolverXPBD`,
-:class:`~newton.solvers.SolverSemiImplicit`, and
-:class:`~newton.solvers.SolverKamino` use maximal coordinates. For deformable
-bodies, particles, or differentiable simulation, use the feature matrix below
-to narrow the choice, then follow the linked API documentation.
 
 .. _Supported Features:
 

@@ -173,6 +173,8 @@ impact, and abrupt motion within one substep can still cross thin geometry.
 Choose the solver timestep accordingly; see :ref:`speculative-contacts` for the
 full limitations.
 
+.. _solver-backend-changes:
+
 Solver and Backend Changes
 --------------------------
 
