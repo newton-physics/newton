@@ -686,6 +686,70 @@ class TestMujocoSpatialTendon(unittest.TestCase):
         self.assertAlmostEqual(stiffness[1], 999.0, places=1)
         self.assertAlmostEqual(damping[1], 44.0, places=1)
 
+    @requires(*MUJOCO_MODULES)
+    def test_spatial_tendon_lengths_follow_import_scale(self):
+        """Scale the range, margin, and spring length of a spatial tendon with the imported geometry."""
+        mjcf = """<?xml version="1.0" ?>
+<mujoco model="spatial_tendon_scale">
+  <worldbody>
+    <body name="base" pos="0 0 0.5">
+      <joint name="j1" type="hinge" axis="0 1 0"/>
+      <geom type="capsule" size="0.02 0.1"/>
+      <site name="s0" pos="0.1 0 0"/>
+
+      <body name="link2" pos="0 0 0.2">
+        <joint name="j2" type="hinge" axis="0 1 0"/>
+        <geom type="capsule" size="0.02 0.1"/>
+        <site name="s1" pos="0.1 0 0"/>
+      </body>
+    </body>
+  </worldbody>
+
+  <tendon>
+    <spatial name="dead_band" limited="true" range="0.1 0.3" margin="0.01" springlength="0.15 0.25" stiffness="100">
+      <site site="s0"/>
+      <site site="s1"/>
+    </spatial>
+    <spatial name="rest_length" springlength="0.15" stiffness="100">
+      <site site="s0"/>
+      <site site="s1"/>
+    </spatial>
+    <spatial name="reference_length" stiffness="100">
+      <site site="s0"/>
+      <site site="s1"/>
+    </spatial>
+  </tendon>
+</mujoco>
+"""
+        for scale in (1.0, 2.0):
+            with self.subTest(scale=scale):
+                builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                builder.add_mjcf(mjcf, scale=scale)
+                model = builder.finalize()
+
+                mujoco_attrs = model.mujoco
+                np.testing.assert_allclose(
+                    mujoco_attrs.tendon_range.numpy(), [[0.1 * scale, 0.3 * scale], [0.0, 0.0], [0.0, 0.0]], rtol=1e-6
+                )
+                np.testing.assert_allclose(mujoco_attrs.tendon_margin.numpy(), [0.01 * scale, 0.0, 0.0], rtol=1e-6)
+                # -1 is not a length: it selects the single rest length or the length at the reference pose.
+                np.testing.assert_allclose(
+                    mujoco_attrs.tendon_springlength.numpy(),
+                    [[0.15 * scale, 0.25 * scale], [0.15 * scale, -1.0], [-1.0, -1.0]],
+                    rtol=1e-6,
+                )
+
+                # The compiled tendons keep the same proportions to their own length at every scale.
+                mj_model = SolverMuJoCo(model, use_mujoco_cpu=True).mj_model
+                length = 0.2 * scale
+                np.testing.assert_allclose(mj_model.tendon_length0, [length] * 3, rtol=1e-5)
+                np.testing.assert_allclose(mj_model.tendon_range[0], [0.1 * scale, 0.3 * scale], rtol=1e-6)
+                np.testing.assert_allclose(
+                    mj_model.tendon_lengthspring,
+                    [[0.15 * scale, 0.25 * scale], [0.15 * scale, 0.15 * scale], [length, length]],
+                    rtol=1e-5,
+                )
+
     def test_spatial_tendon_pulley(self):
         """Verify that spatial tendons with pulley elements parse correctly."""
         mjcf = """<?xml version="1.0" ?>
