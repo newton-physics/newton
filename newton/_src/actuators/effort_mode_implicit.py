@@ -945,12 +945,8 @@ class _EffortModeImplicit:
         dt: float | None,
         custom_inputs: dict[str, Any] | None = None,
         bias_force: wp.array[float] | None = None,
-        supply_voltage: wp.array[float] | None = None,
-        supply_current: wp.array[float] | None = None,
-        actuator_indices: wp.array[wp.uint32] | None = None,
         motor_velocities: wp.array[float] | None = None,
         motor_vel_indices: wp.array[wp.uint32] | None = None,
-        supply_conductance: wp.array[float] | None = None,
     ) -> wp.array[float]:
         """Solve implicit effort and return the applied-effort buffer.
 
@@ -968,10 +964,8 @@ class _EffortModeImplicit:
         predicted end-of-step velocity is ``qd + A (p - h bias_force)`` instead
         of ``qd + A p``.
 
-        *supply_voltage*, *supply_current*, *actuator_indices*,
-        *supply_conductance*, *motor_velocities* and *motor_vel_indices* are
-        ignored, since implicit actuation does not support motors or
-        transmissions other than :class:`~newton.actuators.TransmissionDirect`.
+        *motor_velocities* and *motor_vel_indices* are ignored since
+        implicit actuation does not support motors.
         """
         if dt is None:
             raise ValueError("Implicit actuation requires dt")

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from .actuator import Actuator
+from .actuator_system import ActuatorSystem
 from .clamping import (
     ClampingBase,
     ClampingCurrentDuty,
@@ -47,6 +48,7 @@ __all__ = [
     "ActuatorParsed",
     "ActuatorSensorBase",
     "ActuatorSensorEncoder",
+    "ActuatorSystem",
     "ClampingBase",
     "ClampingCurrentDuty",
     "ClampingEffortSpeed",

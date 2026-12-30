@@ -1,0 +1,1 @@
+Add `newton.actuators.ActuatorSystem` to solve motor currents and bus voltage in the same step. `PowerSupplyBattery.max_discharge_current` optionally limits net discharge by reducing motor duty before applying torque.

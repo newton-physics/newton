@@ -40,6 +40,7 @@ class _EffortModeExplicit:
         self._control_output = control_output
         self._motor_voltage = motor_voltage
         self._requires_grad = requires_grad
+        self._trial = None
 
     def is_graphable(self) -> bool:
         return self._control.is_graphable() and (self._motor is None or self._motor.is_graphable())
@@ -62,36 +63,15 @@ class _EffortModeExplicit:
         dt: float | None,
         custom_inputs: dict[str, Any] | None = None,
         bias_force: wp.array[float] | None = None,
-        supply_voltage: wp.array[float] | None = None,
-        supply_current: wp.array[float] | None = None,
-        actuator_indices: wp.array[wp.uint32] | None = None,
         motor_velocities: wp.array[float] | None = None,
         motor_vel_indices: wp.array[wp.uint32] | None = None,
-        supply_conductance: wp.array[float] | None = None,
     ) -> wp.array[float]:
-        """Compute raw effort into *computed_forces*, clamp into *applied_forces*.
-
-        With a motor, the control writes the motor command into the
-        *control_output* buffer. Duty clamps write into *applied_forces*, then
-        bounded duty is converted to voltage using the actual supply. The
-        motor writes its effort into *computed_forces*, its current into
-        *supply_current* and the slope of that current over the supply
-        voltage into *supply_conductance*.
-
-        Clamps read the control's *positions* and the actuator velocity
-        *motor_velocities* at *motor_vel_indices*, the velocity of the
-        simulated joints, unchanged by a sensor; the motor reads the same
-        velocity. Both default to the control's *velocities* and
-        *vel_indices*.
-
-        Returns the buffer holding the final (clamped) effort.
-        *bias_force* is ignored.
-        """
+        """Return raw duty for a motor, or clamped effort for an effort control."""
         if motor_velocities is None:
             motor_velocities, motor_vel_indices = velocities, vel_indices
-        control_output, motor_voltage = self._control_output, self._motor_voltage
+        control_output = self._control_output
         if self._requires_grad and self._motor is not None:
-            control_output, motor_voltage = wp.empty_like(control_output), wp.empty_like(motor_voltage)
+            control_output = wp.empty_like(control_output)
         compute_kwargs: dict[str, Any] = {"device": self._device}
         if self._control.custom_inputs:
             compute_kwargs["custom_inputs"] = custom_inputs
@@ -110,39 +90,109 @@ class _EffortModeExplicit:
             dt,
             **compute_kwargs,
         )
-        forces = computed_forces if self._motor is None else control_output
-        for clamp in self._clamping:
-            clamp_kwargs = {"supply_voltage": supply_voltage} if self._motor is not None else {}
-            clamp.modify_forces(
-                forces,
-                applied_forces,
-                positions,
-                motor_velocities,
-                pos_indices,
-                motor_vel_indices,
-                self._device,
-                **clamp_kwargs,
-            )
-            forces = applied_forces
         if self._motor is not None:
-            # Preserve duty and voltage separately for their backward passes.
-            wp.launch(
-                _duty_to_voltage_kernel,
-                dim=len(forces),
-                inputs=[forces, supply_voltage],
-                outputs=[motor_voltage],
-                device=self._device,
+            return control_output
+        return self._clamp(computed_forces, applied_forces, positions, motor_velocities, pos_indices, motor_vel_indices)
+
+    def _clamp(self, forces, applied, positions, velocities, pos_indices, vel_indices, supply_voltage=None):
+        for clamp in self._clamping:
+            kwargs = {"supply_voltage": supply_voltage} if self._motor is not None else {}
+            clamp.modify_forces(
+                forces, applied, positions, velocities, pos_indices, vel_indices, self._device, **kwargs
             )
-            self._motor.compute(
-                motor_voltage,
-                computed_forces,
-                motor_velocities,
-                motor_vel_indices,
-                supply_voltage,
-                actuator_indices,
-                supply_current,
-                device=self._device,
-                supply_conductance=supply_conductance,
-            )
-            forces = computed_forces
+            forces = applied
         return forces
+
+    def apply_duty(self, step, supply_voltage, actuator_indices, supply_current, supply_conductance, scale):
+        """Apply the firmware clamps and the motor at the same bus voltage."""
+        duty = self._clamp(
+            step.output,
+            step.applied,
+            step.positions,
+            step.motor_velocities,
+            step.pos_indices,
+            step.motor_vel_indices,
+            supply_voltage,
+        )
+        motor_voltage = wp.empty_like(self._motor_voltage) if self._requires_grad else self._motor_voltage
+        wp.launch(
+            _duty_to_voltage_kernel,
+            dim=len(duty),
+            inputs=[duty, supply_voltage],
+            outputs=[motor_voltage],
+            device=self._device,
+        )
+        kwargs = {"supply_current_scale": scale} if scale is not None else {}
+        self._motor.compute(
+            motor_voltage,
+            step.computed,
+            step.motor_velocities,
+            step.motor_vel_indices,
+            supply_voltage,
+            actuator_indices,
+            supply_current,
+            device=self._device,
+            supply_conductance=supply_conductance,
+            **kwargs,
+        )
+        return step.computed
+
+    def supply_load(self, step, supply_voltage, actuator_indices, supply_current, supply_conductance):
+        """Report the supply current and its slope over the supply voltage at a trial voltage, without applying it."""
+        n = len(step.output)
+        if self._requires_grad:
+            duties = [wp.empty(n, dtype=float, device=self._device, requires_grad=True) for _ in self._clamping]
+            slopes = [wp.empty(n, dtype=float, device=self._device, requires_grad=True) for _ in self._clamping]
+            zero = wp.zeros(n, dtype=float, device=self._device)
+            motor_voltage = wp.empty(n, dtype=float, device=self._device, requires_grad=True)
+            forces = wp.empty(n, dtype=float, device=self._device, requires_grad=True)
+        else:
+            if self._trial is None:
+                pair = [wp.empty(n, dtype=float, device=self._device) for _ in range(4)]
+                self._trial = (pair[:2], pair[2:], wp.zeros(n, dtype=float, device=self._device))
+            duties, slopes, zero = self._trial
+            duties = [duties[k % 2] for k in range(len(self._clamping))]
+            slopes = [slopes[k % 2] for k in range(len(self._clamping))]
+            motor_voltage, forces = self._motor_voltage, step.computed
+        duty, slope = step.output, zero
+        for clamp, clamped, clamped_slope in zip(self._clamping, duties, slopes, strict=True):
+            clamp.modify_forces(
+                duty,
+                clamped,
+                step.positions,
+                step.motor_velocities,
+                step.pos_indices,
+                step.motor_vel_indices,
+                self._device,
+                supply_voltage=supply_voltage,
+            )
+            clamp.modify_duty_slope(
+                duty,
+                clamped,
+                slope,
+                clamped_slope,
+                supply_voltage,
+                step.motor_velocities,
+                step.motor_vel_indices,
+                self._device,
+            )
+            duty, slope = clamped, clamped_slope
+        wp.launch(
+            _duty_to_voltage_kernel,
+            dim=n,
+            inputs=[duty, supply_voltage],
+            outputs=[motor_voltage],
+            device=self._device,
+        )
+        self._motor.compute(
+            motor_voltage,
+            forces,
+            step.motor_velocities,
+            step.motor_vel_indices,
+            supply_voltage,
+            actuator_indices,
+            supply_current,
+            device=self._device,
+            supply_conductance=supply_conductance,
+            duty_slope=slope,
+        )

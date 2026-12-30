@@ -36,6 +36,7 @@ construction.
    ActuatorParsed
    ActuatorSensorBase
    ActuatorSensorEncoder
+   ActuatorSystem
    ClampingBase
    ClampingCurrentDuty
    ClampingEffortSpeed

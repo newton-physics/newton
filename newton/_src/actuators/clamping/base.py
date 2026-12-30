@@ -10,6 +10,20 @@ import warp as wp
 from ..space import OutputSpace
 
 
+@wp.kernel
+def _pass_duty_slope_kernel(
+    src_duty: wp.array[float],
+    dst_duty: wp.array[float],
+    src_slope: wp.array[float],
+    dst_slope: wp.array[float],
+):
+    i = wp.tid()
+    slope = float(0.0)
+    if dst_duty[i] == src_duty[i]:
+        slope = src_slope[i]
+    dst_slope[i] = slope
+
+
 class ClampingBase:
     """Base class for actuator output effort clamping.
 
@@ -117,3 +131,41 @@ class ClampingBase:
                 when the actuator has a motor.
         """
         raise NotImplementedError(f"{type(self).__name__} must implement modify_forces")
+
+    def modify_duty_slope(
+        self,
+        src_duty: wp.array[float],
+        dst_duty: wp.array[float],
+        src_slope: wp.array[float],
+        dst_slope: wp.array[float],
+        supply_voltage: wp.array[float],
+        velocities: wp.array[float],
+        vel_indices: wp.array[wp.uint32],
+        device: wp.Device | None = None,
+    ) -> None:
+        """Write the derivative of the clamped duty over the supply voltage to *dst_slope*.
+
+        Called for DUTY clamps by :class:`~newton.actuators.ActuatorSystem` after
+        :meth:`modify_forces` wrote *dst_duty* from *src_duty* at *supply_voltage*.
+        The motor reports its supply current slope from it. The default suits a
+        clamp whose bounds do not depend on the supply voltage: the slope passes
+        through where the duty is unchanged and is zero where the clamp acts.
+        Override it for bounds that depend on the supply voltage.
+
+        Args:
+            src_duty: Duty before this clamp, shape ``(N,)``.
+            dst_duty: Duty after this clamp, shape ``(N,)``.
+            src_slope: Derivative of *src_duty* over the supply voltage [1/V], shape ``(N,)``.
+            dst_slope: Derivative of *dst_duty* over the supply voltage [1/V], shape ``(N,)``.
+            supply_voltage: Supply voltage [V], shape ``(N,)``.
+            velocities: Actuator velocities [m/s or rad/s], as for :meth:`modify_forces`.
+            vel_indices: Index of each actuator into *velocities*.
+            device: Warp device for kernel launches.
+        """
+        wp.launch(
+            _pass_duty_slope_kernel,
+            dim=len(src_duty),
+            inputs=[src_duty, dst_duty, src_slope],
+            outputs=[dst_slope],
+            device=device,
+        )
