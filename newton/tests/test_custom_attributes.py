@@ -2498,6 +2498,21 @@ class TestCustomFrequencyAttributes(unittest.TestCase):
         scene.add_builder(source)
         np.testing.assert_array_equal(scene.finalize(device=self.device).root_body.numpy(), [5])
 
+    def test_begin_world_attributes(self):
+        """Store begin_world() attributes in that world's row."""
+        builder = ModelBuilder()
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(name="payload", dtype=wp.float32, frequency=AttributeFrequency.WORLD)
+        )
+        for payload in (5.0, 7.0):
+            builder.begin_world(attributes={"payload": payload})
+            builder.end_world()
+        with self.assertRaises(AttributeError):
+            builder.begin_world(attributes={"payload": 9.0, "missing": 1.0})
+        builder.begin_world()  # Must not inherit values from the rejected call
+        builder.end_world()
+        np.testing.assert_array_equal(builder.finalize(device=self.device).payload.numpy(), [5.0, 7.0, 0.0, 0.0])
+
     def test_world_frequency_merge_add_world(self):
         """Copy world rows, and write a global merge to the global-world entry instead of world 0."""
         sub = ModelBuilder()

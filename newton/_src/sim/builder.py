@@ -3288,7 +3288,7 @@ class ModelBuilder:
                 Keys can be "attr_name" or "namespace:attr_name". Values can be a single value or a list of values.
             expected_frequency: Expected frequency for these attributes.
         """
-        for attr_key, value in custom_attrs.items():
+        for attr_key in custom_attrs:
             # Parse namespace prefix if present (format: "namespace:attr_name" or "attr_name")
             full_key = attr_key
 
@@ -3306,6 +3306,10 @@ class ModelBuilder:
                     f"Custom attribute '{full_key}' has frequency {custom_attr.frequency}, "
                     f"but expected {expected_frequency} for this entity type"
                 )
+
+        # Assign only after every attribute is validated, so a rejected call stores nothing
+        for attr_key, value in custom_attrs.items():
+            custom_attr = self.custom_attributes[attr_key]
 
             # Set the value for this specific entity. The values container shape depends on
             # the attribute's frequency: string-frequency attributes use a dense ``list``
@@ -6156,14 +6160,16 @@ class ModelBuilder:
         Args:
             label: Optional unique identifier for this world. If None,
                 a default label "world_{index}" will be generated.
-            attributes: Optional custom attributes to associate
-                with this world for later use.
+            attributes: Optional values for this world's custom attributes, keyed by
+                attribute name. The attributes must be declared with ``WORLD`` frequency.
             gravity: Optional gravity vector [m/s^2] for this world. If None,
                 the world uses the builder's default :attr:`gravity`.
 
         Raises:
             RuntimeError: If called when already inside a world context
                 (:attr:`current_world` is not ``-1``).
+            AttributeError: If a name in ``attributes`` is not declared.
+            ValueError: If a custom attribute in ``attributes`` does not have ``WORLD`` frequency.
 
         Example::
 
@@ -6189,6 +6195,9 @@ class ModelBuilder:
                 f"Cannot begin a new world: already in world context (current_world={self.current_world}). "
                 "Call end_world() first to close the current world context."
             )
+
+        if attributes:
+            self._process_custom_attributes(self.world_count, attributes, Model.AttributeFrequency.WORLD)
 
         # Set the current world to the next available world index
         self._current_world = self.world_count
