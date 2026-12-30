@@ -240,6 +240,7 @@ _ANALYTIC_PRIMITIVE_PAIRS = frozenset(
         (int(GeoType.SPHERE), int(GeoType.CAPSULE)),
         (int(GeoType.SPHERE), int(GeoType.BOX)),
         (int(GeoType.CAPSULE), int(GeoType.CAPSULE)),
+        (int(GeoType.BOX), int(GeoType.BOX)),
     }
 )
 
@@ -2699,6 +2700,7 @@ class CollisionPipeline:
             has_heightfields = model.heightfield_count > 0
             use_lean_gjk_mpr = False
             tetrahedron_separation = False
+            has_box_pairs = True
             warp_shared_pairs = True
             warp_shared_non_plane_pairs = True
             exhaustive_hulls_only = False
@@ -2825,6 +2827,16 @@ class CollisionPipeline:
                             if mesh_sdf_identity_scale_only and runtime_scale_sdf_shapes.size > 0:
                                 unit_scale_sdf_shapes = runtime_scale_sdf_shapes
                 # Per-shape capacity masks: a variant row counts as any variant shape it can hold.
+                # Avoid the clipping stack and register cost in kernels that
+                # cannot receive box pairs. Include all reachable variants.
+                boxes = capacity(route_rows & (route_types == int(GeoType.BOX)))
+                if explicit_pairs_host is not None:
+                    a, b = explicit_pairs_host.T
+                    has_box_pairs = bool(np.any(boxes[a] & boxes[b]))
+                else:
+                    has_box_pairs = np.count_nonzero(boxes) > 1
+                    if has_box_pairs and model.world_count > 1:
+                        has_box_pairs = _compute_per_world_mask_pair_max(model, boxes) > 0
                 mesh_capacity = capacity(mesh_mask)
                 heightfield_capacity = heightfield_mask[:shape_count_routed]
                 plane_capacity = plane_mask[:shape_count_routed]
@@ -3034,6 +3046,7 @@ class CollisionPipeline:
                 has_heightfields=has_heightfields,
                 use_lean_gjk_mpr=use_lean_gjk_mpr,
                 tetrahedron_separation=tetrahedron_separation,
+                has_box_pairs=has_box_pairs,
                 warp_shared_pairs=warp_shared_pairs and (split_gjk_mpr or warp_shared_non_plane_pairs),
                 exhaustive_hulls_only=exhaustive_hulls_only,
                 convex_support_acceleration=model._convex_support_lut.shape[0] > 1,

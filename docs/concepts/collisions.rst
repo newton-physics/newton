@@ -47,18 +47,20 @@ represented:
      end
      subgraph NP ["Narrow Phase"]
        A["MPR / GJK"]
+       P["Analytic primitives<br/>including box SAT"]
        B["Distance queries<br/>+ contact reduction"]
        C["Hydroelastic<br/>+ contact reduction"]
      end
      G1 --> A --> Contacts
+     G1 --> P --> Contacts
      G2 --> B --> Contacts
      G2 -.->|"both shapes<br/>hydroelastic"| C --> Contacts
 
 **Geometry representations**
 
-1. **Convex hulls and primitives** — sphere, box, capsule, cylinder, cone, ellipsoid,
-   and convex mesh shapes expose canonical support functions. These feed directly into
-   the **MPR/GJK** narrow phase which produces contact points without further reduction.
+1. **Convex hulls and primitives** — selected primitive pairs use dedicated
+   routines. Box pairs use the separating axis theorem (SAT) and finite contact
+   features. Other convex pairs use support functions in the **MPR/GJK** narrow phase.
    See :ref:`Narrow Phase`.
 
 2. **Live BVH queries** — triangle meshes that do *not* have a precomputed SDF are
@@ -327,6 +329,12 @@ shown above.
      - Face contact forms an area-supporting manifold; edge and corner contacts
        use fewer points.
      - Newton and both MuJoCo backends generate multi-point face contacts.
+       Newton tests the face normals and edge cross products of two boxes.
+       For a face contact it clips the opposing face to the finite support.
+       Each vertex is tested against the contact gap at its own location.
+       A positive gap can retain raised corners. Up to four contacts remain
+       after reduction. For separated boxes the distance between finite
+       features can exceed the gap along any single separating axis.
      - Prefer a single box for box-like parts; it is cheaper and usually more
        stable than a tessellated mesh.
    * - Cylinder--box
