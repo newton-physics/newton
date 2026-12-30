@@ -91,8 +91,7 @@ def test_gimp_overlap_quadrature(test, device):
         if grid_type == "sparse" and not wp.get_device(device).is_cuda:
             continue
         with test.subTest(grid_type=grid_type), wp.ScopedDevice(device):
-            shift = 0.5 if grid_type == "sparse" else 0.0
-            position = np.array((0.9, 0.4, 0.4)) - shift
+            position = np.array((0.9, 0.4, 0.4))
             solver, state = _make_solver(device, grid_type=grid_type, positions=(position, position))
             flags = solver.model.particle_flags.numpy()
             flags[1] &= ~int(newton.ParticleFlags.ACTIVE)
@@ -103,7 +102,7 @@ def test_gimp_overlap_quadrature(test, device):
             space = fem.make_polynomial_space(pic.domain.geometry, degree=1)
             field = space.make_field()
             x = space.basis.node_positions().numpy()[:, 0]
-            field.dof_values.assign(np.maximum(1.0 - np.abs(x - (1.0 - shift)), 0.0))
+            field.dof_values.assign(np.maximum(1.0 - np.abs(x - 1.0), 0.0))
             integral = fem.integrate(_integrate_field, quadrature=pic, fields={"u": field})
             volume = solver._mpm_model.particle_volume.numpy()[0]
             test.assertAlmostEqual(integral / volume, 0.875, delta=2.0e-6)

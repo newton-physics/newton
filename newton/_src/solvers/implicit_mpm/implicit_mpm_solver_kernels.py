@@ -1220,6 +1220,12 @@ def positive_modn(x: int, n: int):
     return (x % n + n) % n
 
 
+def sparse_grid_translation(voxel_size: float) -> tuple[float, float, float]:
+    """Return the half-voxel translation aligning sparse Nanogrid node planes to whole voxels."""
+    half_voxel = 0.5 * float(voxel_size)
+    return (half_voxel, half_voxel, half_voxel)
+
+
 def _rebuild_capacity(
     particle_q,
     voxel_size,
@@ -1245,10 +1251,12 @@ def _rebuild_capacity(
     budget each NanoVDB hierarchy level independently. Rebuild status reports
     when any reserved capacity is exceeded.
     """
+    translation = sparse_grid_translation(voxel_size)
     if point_environment is None:
         initial = wp.Volume.allocate_by_voxels(
             voxel_points=particle_q,
             voxel_size=voxel_size,
+            translation=translation,
             point_mask=point_mask,
         )
         ijk = initial.get_voxels().numpy()
@@ -1266,6 +1274,7 @@ def _rebuild_capacity(
                 point_mask=point_mask,
                 guard_cells=guard_cells,
                 voxel_size=voxel_size,
+                translation=translation,
                 temporary_store=temporary_store,
                 device=particle_q.device,
             )
@@ -1313,6 +1322,7 @@ def allocate_by_voxels(
     max_lower_node_count: int = -1,
     max_upper_node_count: int = -1,
 ):
+    translation = sparse_grid_translation(voxel_size)
     if rebuildable:
         # Persistent capacity-sized volume refreshed in place each step so the sparse
         # grid build is CUDA-graph-capturable. Padding is unsupported here.
@@ -1334,6 +1344,7 @@ def allocate_by_voxels(
         return wp.Volume.allocate_by_voxels(
             voxel_points=particle_q,
             voxel_size=voxel_size,
+            translation=translation,
             rebuildable=True,
             **kwargs,
         )
@@ -1341,6 +1352,7 @@ def allocate_by_voxels(
     volume = wp.Volume.allocate_by_voxels(
         voxel_points=particle_q.flatten(),
         voxel_size=voxel_size,
+        translation=translation,
         point_mask=point_mask,
     )
 
@@ -1357,6 +1369,7 @@ def allocate_by_voxels(
         volume = wp.Volume.allocate_by_voxels(
             voxel_points=padded_voxels.flatten(),
             voxel_size=voxel_size,
+            translation=translation,
         )
 
     return volume
