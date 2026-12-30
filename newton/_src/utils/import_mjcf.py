@@ -37,7 +37,7 @@ from ..solvers.mujoco.constants import (
     SOLREF_MODE_MJCF_DEFAULT,
     SOLREF_MODE_RAW,
 )
-from ..solvers.mujoco.enums import EqType, _ActuatorGainType
+from ..solvers.mujoco.enums import EqType, _ActuatorDynamicsType, _ActuatorGainType
 from ..solvers.mujoco.equality import _add_equality_constraint
 from ..solvers.mujoco.solver_mujoco import SolverMuJoCo
 from ..solvers.mujoco.utils import (
@@ -973,6 +973,8 @@ def parse_mjcf(
             by ``1 / gear`` (bounds swapped for a negative ``gear``). Position/velocity actuators whose gear cannot be
             folded (a gear on a multi-DOF joint, a vector gear or a zero gear) are imported as
             :attr:`~newton.solvers.SolverMuJoCo.CtrlSource.CTRL_DIRECT` so that MuJoCo applies the gear.
+            A ``<position>`` actuator with a positive ``timeconst`` needs an activation state, so it is also imported as
+            :attr:`~newton.solvers.SolverMuJoCo.CtrlSource.CTRL_DIRECT`; command it through ``control.mujoco.ctrl``.
             For position-only joint-target drives using ``dampratio``, constructing
             :class:`~newton.solvers.SolverMuJoCo` initializes zero entries in
             :attr:`newton.Model.joint_target_kd` with the resolved damping coefficients.
@@ -1210,7 +1212,7 @@ def parse_mjcf(
         attrib = {
             key: value
             for key, value in element.attrib.items()
-            if key not in _SHARED_ACTUATOR_NUMERIC_ATTRS or value.strip(_C_WHITESPACE)
+            if (key not in _SHARED_ACTUATOR_NUMERIC_ATTRS and key != "timeconst") or value.strip(_C_WHITESPACE)
         }
         # These shortcuts force clamping, both when writing defaults and on the actual actuator.
         if element.tag in {"damper", "adhesion"}:
@@ -1764,7 +1766,7 @@ def parse_mjcf(
 
     def parse_float(attrib, key, default) -> float:
         if key in attrib:
-            if key in ("kp", "kv", "dampratio", "inheritrange"):
+            if key in ("kp", "kv", "dampratio", "inheritrange", "timeconst"):
                 return _parse_actuator_float(attrib[key])
             return float(attrib[key])
         else:
@@ -4834,7 +4836,19 @@ def parse_mjcf(
 
             ctrl_source_val = SolverMuJoCo.CtrlSource.CTRL_DIRECT
             folded_gear = 1.0
-            if actuator_type in {"position", "velocity"} and trntype == 0 and total_dofs != 0 and not ctrl_direct:
+            position_timeconst = 0.0
+            if actuator_type == "position":
+                position_timeconst = parse_float(merged_attrib, "timeconst", 0.0)
+                if position_timeconst < 0.0:
+                    raise ValueError("MJCF position actuator timeconst must be nonnegative.")
+            # A joint-target drive has no activation state, so a filtered position actuator keeps the MuJoCo actuator.
+            if (
+                actuator_type in {"position", "velocity"}
+                and trntype == 0
+                and total_dofs != 0
+                and not ctrl_direct
+                and position_timeconst == 0.0
+            ):
                 # SolverMuJoCo rebuilds JOINT_TARGET actuators with unit gear. A scalar gear on a one-DOF joint is
                 # folded into the joint-target drive below; other non-unit gears (vector gear, zero gear) cannot be
                 # folded and keep the MuJoCo actuator (CTRL_DIRECT) so MuJoCo compiles the gear in.
@@ -4966,6 +4980,9 @@ def parse_mjcf(
                 parsed_attrs["mujoco:actuator_dynprm"] = vec10(
                     float(timeconst[0]), float(timeconst[1]), tausmooth, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
                 )
+            elif position_timeconst > 0.0:
+                parsed_attrs["mujoco:actuator_dyntype"] = int(_ActuatorDynamicsType.FILTER_EXACT)
+                parsed_attrs["mujoco:actuator_dynprm"] = vec10(position_timeconst, *([0.0] * 9))
             is_dcmotor = actuator_type == "dcmotor" or (
                 actuator_type == "general" and parsed_attrs.get("mujoco:actuator_gaintype") == _ActuatorGainType.DCMOTOR
             )

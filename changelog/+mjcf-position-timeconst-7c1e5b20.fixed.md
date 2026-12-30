@@ -1,0 +1,1 @@
+Apply the `timeconst` filter of MJCF `<position>` actuators in `SolverMuJoCo` instead of ignoring it. Such actuators now use `CTRL_DIRECT`: command them through `control.mujoco.ctrl`, not `control.joint_target_q`.
