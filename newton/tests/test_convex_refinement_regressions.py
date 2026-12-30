@@ -868,22 +868,32 @@ def test_refinement_triangle_hull_boundary_vertex(test, device):
 
 def test_refinement_triangle_hull_concave_edge(test, device):
     """Keep a wall contact when moving down past its lower edge would enter the floor."""
-    # The wall and floor share a concave edge. The hull overlaps the wall by
-    # 19 mm but clears the floor by 0.5 mm. Mirror Y to exercise edge remapping.
-    hull, wall, normals = _contacts(
-        test,
-        device,
-        (0.05, 0.02, 0.005),
-        [(0, -1, 0), (0, 1, 0), (0, -1, 1), (1, -1, 0)],
-        [0, 1, 2, 1, 0, 3],
-        wp.transform((-0.031, 0.0, -0.0055), wp.quat_identity()),
-        (1.0, -1.0, 1.0),
-        triangle=True,
-        hull_box=True,
-        gap=0.0,
-    )
-    np.testing.assert_allclose(normals[:, 0], -1.0, atol=1.0e-5)
-    np.testing.assert_allclose(wall[:, 0] - hull[:, 0], 0.019, atol=2.0e-5)
+    # The hull overlaps the wall by 19 mm but clears the floor by 0.5 mm.
+    # Mirror Y to exercise edge remapping. Reverse copies must not change
+    # which side of the wall the floor blocks, even when listed first.
+    faces = [(0, 1, 2), (1, 0, 3)]
+    doubled = faces + [face[::-1] for face in faces]
+    for floor_x, indices in ((1, faces), (1, doubled), (1, [faces[0][::-1], *faces]), (-1, doubled)):
+        with test.subTest(floor_x=floor_x, indices=indices):
+            hull, wall, normals = _contacts(
+                test,
+                device,
+                (0.05, 0.02, 0.005),
+                [(0, -1, 0), (0, 1, 0), (0, -1, 1), (floor_x, -1, 0)],
+                indices,
+                wp.transform((-0.031, 0.0, -0.0055), wp.quat_identity()),
+                (1.0, -1.0, 1.0),
+                triangle=True,
+                hull_box=True,
+                gap=0.0,
+            )
+            if floor_x > 0:
+                np.testing.assert_allclose(normals[:, 0], -1.0, atol=1.0e-5)
+                np.testing.assert_allclose(wall[:, 0] - hull[:, 0], 0.019, atol=2.0e-5)
+            else:
+                # The convex rim still permits the shorter downward exit.
+                np.testing.assert_allclose(normals[:, 2], 1.0, atol=1.0e-5)
+                np.testing.assert_allclose(hull[:, 2] - wall[:, 2], 0.0105, atol=2.0e-5)
 
 
 def test_refinement_triangle_box_tilted_rest(test, device):

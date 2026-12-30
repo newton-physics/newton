@@ -394,7 +394,7 @@ def _compute_mesh_edge_flags(
         tolerance = 8.0 * np.finfo(np.float32).eps * bound
         alignment = np.einsum("ij,ij->i", normals[a], normals[b])
         coplanar = np.abs(volume) <= tolerance
-        # Only manifold pairs participate in seam and concavity handling.
+        # Only manifold pairs participate in the seam solver.
         paired = reversed_edge & (counts[group] == 2)
         flat = paired & (alignment > 0.0) & coplanar
         if np.any(counts > 2):
@@ -405,6 +405,29 @@ def _compute_mesh_edge_flags(
             covered[group, reversed_edge.astype(np.int8), (alignment < 0.0).astype(np.int8)] = True
             continuous = (covered[:, 0] == covered[:, 1]).all(axis=1)
             continuous[group[~coplanar | (alignment == 0.0)]] = False
+
+            # A doubled crease still has just two distinct opposite vertices.
+            # Exclude edges with more than two geometric triangles.
+            folded = (counts[group] > 2) & ~coplanar
+            if np.any(folded):
+                opposite_id = corners.ravel()
+                other = np.full_like(first_slot, -1)
+                other[group[folded]] = opposite_id[second[folded]]
+                slots = np.flatnonzero(other[slot_edge] >= 0)
+                edge_ids = slot_edge[slots]
+                same_face = opposite_id[slots] == opposite_id[first_slot[edge_ids]]
+                extra = ~same_face & (opposite_id[slots] != other[edge_ids])
+                other[edge_ids[extra]] = -1
+
+                # Positive volume means the first winding faces into the
+                # crease. The inward winding on the other triangle traverses
+                # the shared edge in the opposite direction.
+                inward_start = start[first_slot]
+                back = group[folded & (volume < 0.0)]
+                inward_start[back] = end[first_slot[back]]
+                directed_start = np.where(same_face, start[slots], end[slots])
+                blocked = slots[(other[edge_ids] >= 0) & (directed_start == inward_start[edge_ids])]
+                np.bitwise_or.at(masks, blocked // 3, 1 << ((blocked + 1) % 3 + 3))
         else:
             continuous = np.zeros(len(counts), dtype=bool)
             continuous[group[flat]] = True
