@@ -2993,15 +2993,8 @@ class CollisionPipeline:
             )
             # Initialize narrow phase with pre-allocated buffers
             # max_triangle_pairs is a conservative estimate for mesh collision triangle pairs
-            # Pass write_contact as custom writer to write directly to final Contacts format
-            #
-            # contact_max is passed explicitly so NarrowPhase sizes its internal
-            # deterministic sort buffers to rigid_contact_max (the same capacity
-            # the Contacts buffer uses) rather than falling back to the default
-            # max_candidate_pairs.  On SAP/NXN scenes with thousands of shapes
-            # the candidate-pair bound (N*(N-1)/2 per world) is orders of
-            # magnitude larger than the neighbor-budget contact estimate and
-            # allocating sorter scratch at that size burns multi-GB of VRAM.
+            # Pass write_contact as custom writer to write directly to final Contacts format.
+            # The pipeline sorts contacts with its own sorter, so the narrow phase allocates none.
             group_reduction = None
             if body_pair_reduction is not None:
                 if hydroelastic_sdf is not None:
@@ -3047,7 +3040,6 @@ class CollisionPipeline:
                 _mesh_edge_centers=cluster_edge_centers,
                 sdf_texture_paired_samples=model._sdf_texture_paired_samples,
                 deterministic=deterministic_mode,
-                contact_max=rigid_contact_max,
                 verify_buffers=verify_buffers,
                 contact_reduction_hashtable_size_factor=contact_reduction_hashtable_size_factor,
                 speculative=self._speculative_enabled,
@@ -3055,6 +3047,7 @@ class CollisionPipeline:
                 _group_reduction=group_reduction,
                 mesh_sdf_waves=mesh_sdf_waves,
                 mesh_sdf_wave_capacity=mesh_sdf_wave_capacity,
+                _caller_sorts_contacts=True,
             )
             self.hydroelastic_sdf = self.narrow_phase.hydroelastic_sdf
 

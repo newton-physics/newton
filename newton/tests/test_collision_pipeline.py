@@ -18,6 +18,7 @@ import warp.examples
 import newton
 from newton import GeoType
 from newton._src.geometry import broad_phase_nxn, create_mesh_terrain
+from newton._src.geometry.contact_sort import ContactSorter
 from newton._src.geometry.flags import MeshProperties, MeshSignMethod, ParticleFlags, ShapeFlags
 from newton._src.geometry.kernels import (
     create_soft_contacts,
@@ -546,6 +547,54 @@ class TestCollisionPipeline(unittest.TestCase):
             NarrowPhase(max_candidate_pairs=1, device="cpu", has_meshes=False, deterministic=mode.GPU_TO_GPU)
         with self.assertRaises(TypeError):
             newton.CollisionPipeline(model, deterministic=1)
+
+    def test_pipeline_narrow_phase_allocates_no_contact_sorter(self):
+        """Keep contact-capacity sort buffers out of the pipeline's narrow phase; the pipeline sorts."""
+        builder = newton.ModelBuilder()
+        builder.add_ground_plane()
+        body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.09), wp.quat_identity()))
+        builder.add_shape_sphere(body, radius=0.1)
+        model = builder.finalize(device="cpu")
+
+        def narrow_phase_bytes(narrow_phase):
+            owners = [narrow_phase, *(v for v in vars(narrow_phase).values() if isinstance(v, ContactSorter))]
+            return sum(v.capacity for owner in owners for v in vars(owner).values() if isinstance(v, wp.array))
+
+        mode = wp.DeterministicMode
+        for deterministic in (mode.NOT_GUARANTEED, mode.RUN_TO_RUN):
+            with self.subTest(deterministic=deterministic):
+                small, large = (
+                    newton.CollisionPipeline(
+                        model, broad_phase="nxn", deterministic=deterministic, rigid_contact_max=contact_max
+                    )
+                    for contact_max in (64, 1 << 16)
+                )
+                self.assertEqual(large._contact_sorter is not None, deterministic == mode.RUN_TO_RUN)
+                self.assertIsNone(large.narrow_phase._contact_sorter)
+                self.assertIsNone(large.narrow_phase._sort_key_array)
+                self.assertEqual(narrow_phase_bytes(small.narrow_phase), narrow_phase_bytes(large.narrow_phase))
+                with self.assertRaisesRegex(ValueError, "requires launch_custom_write"):
+                    large.narrow_phase.launch(
+                        candidate_pair=wp.zeros(1, dtype=wp.vec2i, device="cpu"),
+                        candidate_pair_count=wp.zeros(1, dtype=wp.int32, device="cpu"),
+                        shape_types=model.shape_type,
+                        shape_data=wp.zeros(model.shape_count, dtype=wp.vec4, device="cpu"),
+                        shape_transform=wp.zeros(model.shape_count, dtype=wp.transform, device="cpu"),
+                        shape_source=model.shape_source_ptr,
+                        shape_gap=model.shape_gap,
+                        shape_collision_radius=model.shape_collision_radius,
+                        shape_flags=model.shape_flags,
+                        shape_voxel_resolution=model._shape_voxel_resolution,
+                        contact_pair=wp.zeros(1, dtype=wp.vec2i, device="cpu"),
+                        contact_position=wp.zeros(1, dtype=wp.vec3, device="cpu"),
+                        contact_normal=wp.zeros(1, dtype=wp.vec3, device="cpu"),
+                        contact_penetration=wp.zeros(1, dtype=float, device="cpu"),
+                        contact_count=wp.zeros(1, dtype=wp.int32, device="cpu"),
+                    )
+                state = model.state()
+                contacts = large.contacts()
+                large.collide(state, contacts)
+                self.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
 
     def test_deterministic_bool_is_deprecated(self):
         """Map a ``bool`` ``deterministic`` to the matching mode with a deprecation warning."""

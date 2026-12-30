@@ -3448,6 +3448,7 @@ class NarrowPhase:
         _mesh_sdf_max_edges: int | None = None,
         _mesh_sdf_mean_edges: float | None = None,
         _mesh_edge_centers: wp.array[wp.vec4] | None = None,
+        _caller_sorts_contacts: bool = False,
     ) -> None:
         """
         Initialize NarrowPhase with pre-allocated buffers.
@@ -4028,7 +4029,12 @@ class NarrowPhase:
             self._shape_unit_scale_sdf = wp.zeros(0, dtype=wp.int32, device=device)
             self._unit_scale_sdf_rescaled = wp.zeros(0, dtype=wp.int32, device=device)
             det_capacity = contact_max if contact_max is not None else max_candidate_pairs
-            if deterministic:
+            # Only launch() reads the sorter; a caller that sorts its own output (CollisionPipeline) skips it.
+            self._caller_sorts_contacts = _caller_sorts_contacts
+            if _caller_sorts_contacts:
+                self._sort_key_array = None
+                self._contact_sorter = None
+            elif deterministic:
                 self._sort_key_array = wp.zeros(det_capacity, dtype=wp.int64, device=device)
                 self._contact_sorter = ContactSorter(
                     det_capacity,
@@ -5595,6 +5601,8 @@ class NarrowPhase:
         """
         if self._group_reduction is not None:
             raise ValueError("NarrowPhase with group reduction requires launch_custom_write()")
+        if self._caller_sorts_contacts:
+            raise ValueError("NarrowPhase whose caller sorts contacts has no sorter and requires launch_custom_write()")
         if device is None:
             device = self.device if self.device is not None else candidate_pair.device
 

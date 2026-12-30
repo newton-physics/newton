@@ -546,6 +546,41 @@ class TestNarrowPhase(_NarrowPhaseSetupMixin, unittest.TestCase):
         self.assertEqual(narrow_phase._contact_sort_sub_key_bits, 23)
         self.assertEqual(narrow_phase._contact_sorter._key_bit_count, 27)
 
+    def test_deterministic_launch_repeats_bitwise(self):
+        """Sort standalone deterministic contacts identically across launches, and reject launch() without a sorter."""
+        kwargs = {
+            "max_candidate_pairs": 3,
+            "max_triangle_pairs": 8,
+            "reduce_contacts": False,
+            "has_meshes": False,
+            "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+            "contact_max": 30,
+            "verify_buffers": False,
+        }
+        geom_list = [
+            {"type": GeoType.BOX, "data": ([0.5, 0.5, 0.5], 0.0)},
+            {"type": GeoType.BOX, "data": ([0.5, 0.5, 0.5], 0.0), "transform": ([0.2, 0.1, 0.9], [0, 0, 0, 1])},
+            {"type": GeoType.SPHERE, "data": ([0.3, 0.3, 0.3], 0.0), "transform": ([0.0, 0.0, -0.7], [0, 0, 0, 1])},
+        ]
+        pairs = [(1, 2), (0, 2), (0, 1)]
+        self.narrow_phase = NarrowPhase(**kwargs)
+        self.assertEqual(self.narrow_phase._sort_key_array.shape[0], 30)
+        self.assertEqual(self.narrow_phase._contact_sorter._capacity, 30)
+        first = self._run_narrow_phase(geom_list, pairs, max_contacts=30)
+        second = self._run_narrow_phase(geom_list, pairs, max_contacts=30)
+        self.assertGreater(first[0], 4)
+        self.assertEqual(first[0], second[0])
+        for a, b in zip(first[1:], second[1:], strict=True):
+            np.testing.assert_array_equal(a, b)
+        keys = first[1].astype(np.int64)
+        np.testing.assert_array_equal(np.lexsort((keys[:, 1], keys[:, 0])), np.arange(first[0]))
+
+        self.narrow_phase = NarrowPhase(**kwargs, _caller_sorts_contacts=True)
+        self.assertIsNone(self.narrow_phase._sort_key_array)
+        self.assertIsNone(self.narrow_phase._contact_sorter)
+        with self.assertRaisesRegex(ValueError, "requires launch_custom_write"):
+            self._run_narrow_phase(geom_list, pairs, max_contacts=30)
+
     def _launch_spheres_past_2_20(self):
         """Collide the sphere pairs ``(2**20, 2**20 + 1)`` and ``(2, 3)`` among ``2**20 + 2`` shapes."""
         shape_count = (1 << 20) + 2
