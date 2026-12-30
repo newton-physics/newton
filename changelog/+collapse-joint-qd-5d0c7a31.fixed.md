@@ -1,0 +1,1 @@
+Fix `ModelBuilder.collapse_fixed_joints()` overwriting the authored `joint_qd` of free, distance, and rod joints whose child body absorbs a welded body. A nonzero `joint_qd` now takes precedence over `body_qd` and is moved to the merged center of mass; an all-zero `joint_qd` is still derived from `body_qd`.
