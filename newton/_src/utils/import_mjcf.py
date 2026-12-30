@@ -1010,6 +1010,9 @@ def parse_mjcf(
     else:
         xform = wp.transform(*xform)
 
+    # Warp vectors multiply with Python floats only, not with an int or a NumPy scalar.
+    scale = float(scale)
+
     if path_resolver is None:
         path_resolver = _default_path_resolver
 
