@@ -2082,6 +2082,29 @@ class TestUSDDeformableCable(unittest.TestCase):
             shape = builder.body_shapes[body][0]
             self.assertAlmostEqual(float(model_collision_radii[shape]), 0.5 + radius, places=7)
 
+        tapered_stage = _deformable_stage()
+        UsdGeom.SetStageMetersPerUnit(tapered_stage, 1.0)
+        tapered_curves = _add_cable_curve(
+            tapered_stage,
+            "/World/TaperedCable",
+            [(i * 0.005, 0.0, 0.0) for i in range(6)],
+            thickness=None,
+        )
+        tapered_curves.GetPrim().CreateAttribute("physics:thicknesses", Sdf.ValueTypeNames.FloatArray).Set(
+            [0.020, 0.002, 0.002, 0.002, 0.002]
+        )
+        tapered_curves.GetPrim().CreateAttribute("physics:thicknesses:elementType", Sdf.ValueTypeNames.Token).Set(
+            "segment"
+        )
+        tapered_builder = newton.ModelBuilder()
+        tapered_builder.add_usd(tapered_stage)
+        tb0, _ = group_range(tapered_builder, "cable", "/World/TaperedCable", "body")
+        self.assertTrue(self._filtered(tapered_builder, tb0 + 0, tb0 + 2))
+        self.assertTrue(self._filtered(tapered_builder, tb0 + 0, tb0 + 3))
+        self.assertFalse(self._filtered(tapered_builder, tb0 + 0, tb0 + 4))
+        self.assertFalse(self._filtered(tapered_builder, tb0 + 1, tb0 + 3))
+        self.assertFalse(self._filtered(tapered_builder, tb0 + 2, tb0 + 4))
+
     def test_cable_point_thickness_samples_segments_and_vertex(self):
         """Average point thickness on segments and sample the shared point for bend."""
         stage = _deformable_stage()

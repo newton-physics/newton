@@ -1202,11 +1202,14 @@ def _deformable_prepare_cable_topology(
                 cid,
                 comp_paths[0],
             )
+        edge_radii = [curve_recs[key].segment_radii[segment] for key, segment in edge_owner]
+        varying_radii = any(edge_radius != radius for edge_radius in edge_radii)
         body_ids, graph_joint_ids = builder.add_rod(
             rod=rod,
             cfg=cfg,
             label=cid,
             wrap_in_articulation=True,
+            rest_overlap_collision_filter=not varying_radii,
         )
         point_sources = [[] for _ in node_positions]
         for key in comp_paths:
@@ -1225,10 +1228,11 @@ def _deformable_prepare_cable_topology(
             )
         if authored_self_collisions:
             ctx.articulation_has_self_collision[builder.articulation_count - 1] = all(authored_self_collisions)
-        edge_radii = [curve_recs[key].segment_radii[segment] for key, segment in edge_owner]
         body_radii = dict(zip(body_ids, edge_radii, strict=True))
         for body, edge_radius in zip(body_ids, edge_radii, strict=True):
             _set_cable_body_radius(builder, body, edge_radius)
+        if varying_radii and cfg.has_shape_collision:
+            builder._filter_rod_graph_self_overlaps(edges, body_ids)
         body_nodes = dict(zip(body_ids, edges, strict=True))
         graph_joint_radii = []
         for joint in graph_joint_ids:
@@ -1555,6 +1559,7 @@ def _deformable_import_cable(
                 radius=curve_radii[0],
                 closed=closed,
             )
+            varying_radii = any(segment_radius != curve_radii[0] for segment_radius in curve_radii)
             if not cable_bodies:
                 rod_material = _get_cable_rod_material(ctx, prim)
             if articulation_root is None:
@@ -1566,6 +1571,7 @@ def _deformable_import_cable(
                         cfg=cable_cfg,
                         label=label,
                         wrap_in_articulation=True,
+                        rest_overlap_collision_filter=not varying_radii,
                     )
             else:
                 articulation_root_joints: list[int] = []
@@ -1589,6 +1595,7 @@ def _deformable_import_cable(
                     label=label,
                     wrap_in_articulation=True,
                     junction_collision_filter=True,
+                    rest_overlap_collision_filter=not varying_radii,
                     color=None,
                     articulation_root_node=articulation_root.cable_point,
                     articulation_root_joint_factory=partial(
@@ -1608,6 +1615,12 @@ def _deformable_import_cable(
                 ctx.articulation_has_self_collision[builder.articulation_count - 1] = self_collision
             for body, segment_radius in zip(bodies, curve_radii, strict=True):
                 _set_cable_body_radius(builder, body, segment_radius)
+            if varying_radii and cable_cfg.has_shape_collision:
+                builder._filter_rod_graph_self_overlaps(
+                    [(index, index + 1) for index in range(num_seg)],
+                    bodies,
+                    closed_loop=closed,
+                )
             _apply_local_rod_material_gains(
                 builder,
                 bodies,

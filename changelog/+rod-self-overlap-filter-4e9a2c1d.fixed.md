@@ -1,0 +1,1 @@
+Filter self-collisions between non-incident rod segments whose shortest rest arc length along the rod graph does not exceed the sum of their effective capsule radii (`radius + max(0.0, cfg.margin)`) via `ModelBuilder.add_rod(..., rest_overlap_collision_filter=True)` and USD deformable cable import, so finely discretized capsules do not self-collide at rest.
