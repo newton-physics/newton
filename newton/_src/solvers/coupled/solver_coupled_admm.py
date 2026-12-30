@@ -14,6 +14,13 @@ from typing import TYPE_CHECKING, Literal
 import numpy as np
 import warp as wp
 
+try:
+    import warp.tasks as wt
+except ModuleNotFoundError as exc:
+    if exc.name != "warp.tasks":
+        raise
+    from . import _serial_tasks as wt
+
 from ...geometry.flags import ShapeFlags
 from ...math import quat_between_vectors_robust
 from ...sim import BodyFlags, JointType, ModelFlags, StateFlags
@@ -428,6 +435,11 @@ _AdmmContactGroup = _AdmmRigidRigidContactGroup | _AdmmRigidParticleContactGroup
 
 class SolverCoupledADMM(SolverCoupled):
     """Couple multiple solvers with linearized ADMM over model-derived constraints."""
+
+    #: The step records its independent phases as tasks of a Warp task group while it is
+    #: recorded in a CUDA graph (see ``warp.tasks``). Set to ``False``
+    #: on an instance to record the sequential step.
+    records_tasks = True
 
     BODY_PARTICLE_ATTACHMENT_FREQUENCY = "coupling:body_particle_attachment"
     BODY_PARTICLE_ATTACHMENT_BODY_ATTR = "coupling:body_particle_attachment_body"
@@ -2952,56 +2964,60 @@ class SolverCoupledADMM(SolverCoupled):
         del state_out
         coupling = self._coupling
         iters = int(coupling.iterations)
-        self._refresh_collision_contact_groups(state_in)
-        if float(coupling.gamma) > 0.0:
-            self._refresh_admm_proximal_masks()
-            self._refresh_admm_proximal_view_overrides(refresh_supported_solvers=True)
-
-        for name, entry in self._entries.items():
-            buf = self._admm_buffers[name]
-            if buf.body_q_n is not None:
-                wp.copy(buf.body_q_n, entry.state_0.body_q)
-                wp.copy(buf.body_qd_n, entry.state_0.body_qd)
-                wp.copy(buf.body_qd_k, entry.state_0.body_qd)
-            if buf.particle_q_n is not None:
-                wp.copy(buf.particle_q_n, entry.state_0.particle_q)
-                wp.copy(buf.particle_qd_n, entry.state_0.particle_qd)
-                wp.copy(buf.particle_qd_k, entry.state_0.particle_qd)
-            if buf.joint_q_n is not None:
-                wp.copy(buf.joint_q_n, entry.state_0.joint_q)
-                wp.copy(buf.joint_qd_n, entry.state_0.joint_qd)
-                wp.copy(buf.joint_qd_k, entry.state_0.joint_qd)
-
-        self._admm_begin_step(dt)
-
-        for k in range(iters):
-            for name, entry in self._entries.items():
-                self._prepare_admm_iteration_state(
-                    entry,
-                    self._admm_buffers[name],
-                    state_in,
-                    dt,
-                    iteration_restart=k > 0,
-                )
-
-            self._accumulate_admm_forces(k, dt, refresh_jv=k == 0, initialize_contact_u=k == 0)
-
-            for name, entry in self._entries.items():
-                self._apply_admm_force_inputs(entry, self._admm_buffers[name], dt)
-
-            for entry in self._entries.values():
-                self._step_entry(entry, control, contacts, dt)
+        # The consensus phases take the step token read-write and form the sequence of the step;
+        # the per-entry phases touch one entry each, read it, and may overlap.
+        seq = wt.Token()
+        with wt.Task(seq.rw()):
+            self._refresh_collision_contact_groups(state_in)
+            if float(coupling.gamma) > 0.0:
+                self._refresh_admm_proximal_masks()
+                self._refresh_admm_proximal_view_overrides(refresh_supported_solvers=True)
 
             for name, entry in self._entries.items():
                 buf = self._admm_buffers[name]
-                if buf.body_qd_k is not None:
-                    wp.copy(buf.body_qd_k, entry.state_1.body_qd)
-                if buf.particle_qd_k is not None:
-                    wp.copy(buf.particle_qd_k, entry.state_1.particle_qd)
-                if buf.joint_qd_k is not None:
-                    wp.copy(buf.joint_qd_k, entry.state_1.joint_qd)
+                if buf.body_q_n is not None:
+                    wp.copy(buf.body_q_n, entry.state_0.body_q)
+                    wp.copy(buf.body_qd_n, entry.state_0.body_qd)
+                    wp.copy(buf.body_qd_k, entry.state_0.body_qd)
+                if buf.particle_q_n is not None:
+                    wp.copy(buf.particle_q_n, entry.state_0.particle_q)
+                    wp.copy(buf.particle_qd_n, entry.state_0.particle_qd)
+                    wp.copy(buf.particle_qd_k, entry.state_0.particle_qd)
+                if buf.joint_q_n is not None:
+                    wp.copy(buf.joint_q_n, entry.state_0.joint_q)
+                    wp.copy(buf.joint_qd_n, entry.state_0.joint_qd)
+                    wp.copy(buf.joint_qd_k, entry.state_0.joint_qd)
 
-            self._update_admm_dual(k, dt)
+            self._admm_begin_step(dt)
+
+        for k in range(iters):
+            for name, entry in self._entries.items():
+                with wt.Task(seq.read()):
+                    self._prepare_admm_iteration_state(
+                        entry,
+                        self._admm_buffers[name],
+                        state_in,
+                        dt,
+                        iteration_restart=k > 0,
+                    )
+
+            with wt.Task(seq.rw()):
+                self._accumulate_admm_forces(k, dt, refresh_jv=k == 0, initialize_contact_u=k == 0)
+
+            for name, entry in self._entries.items():
+                with wt.Task(seq.read()):
+                    self._apply_admm_force_inputs(entry, self._admm_buffers[name], dt)
+                    self._step_entry(entry, control, contacts, dt)
+                    buf = self._admm_buffers[name]
+                    if buf.body_qd_k is not None:
+                        wp.copy(buf.body_qd_k, entry.state_1.body_qd)
+                    if buf.particle_qd_k is not None:
+                        wp.copy(buf.particle_qd_k, entry.state_1.particle_qd)
+                    if buf.joint_qd_k is not None:
+                        wp.copy(buf.joint_qd_k, entry.state_1.joint_qd)
+
+            with wt.Task(seq.rw()):
+                self._update_admm_dual(k, dt)
 
     def _refresh_collision_contact_groups(self, state_in: State) -> None:
         if (
