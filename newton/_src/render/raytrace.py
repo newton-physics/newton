@@ -31,7 +31,17 @@ class ClosestHit:
     bary_v: wp.float32
     # Mesh face index, or particle index for particle hits.
     face_idx: wp.int32
-    color: wp.vec3f
+    gaussians: gaussians.GaussianHit
+
+
+@wp.func
+def create_no_hit(max_distance: wp.float32, blend_srgb: wp.bool) -> ClosestHit:
+    closest_hit = ClosestHit()
+    closest_hit.distance = max_distance
+    closest_hit.shape_index = NO_HIT_SHAPE_ID
+    closest_hit.gaussians.is_srgb = blend_srgb
+    closest_hit.gaussians.transmittance = wp.float32(1.0)
+    return closest_hit
 
 
 @wp.func
@@ -132,9 +142,6 @@ def create_closest_hit_function(
                 if group_root < 0:
                     continue
 
-                gaussians_hit = wp.vector(length=wp.static(state.num_gaussians), dtype=wp.uint32)
-                num_gaussians_hit = wp.int32(0)
-
                 query = wp.bvh_query_ray(bvh_shapes_id, ray_origin_world, ray_dir_world, group_root)
                 shape_index = wp.int32(0)
 
@@ -176,9 +183,8 @@ def create_closest_hit_function(
                                     closest_hit.distance,
                                 )
                         elif shape_type == GeoType.GAUSSIAN:
-                            if num_gaussians_hit < wp.static(state.num_gaussians):
-                                gaussians_hit[num_gaussians_hit] = si
-                                num_gaussians_hit += 1
+                            # Blended by closest_hit_gaussians() over the nearest opaque hit.
+                            continue
                         elif wp.static(with_normal):
                             hit_distance, hit_normal = raycast.ray_intersect_shape(
                                 shape_transforms[si],
@@ -206,31 +212,62 @@ def create_closest_hit_function(
                                 closest_hit.bary_u = hit_u
                                 closest_hit.bary_v = hit_v
                                 closest_hit.face_idx = hit_face_id
-                                closest_hit.color = wp.vec3f(0.0)
 
-                # Gaussians are shaded after the traversal: nested Warp BVH queries share
-                # stack data, and this also skips Gaussians hidden behind other shapes.
-                if num_gaussians_hit > 0:
-                    for gi in range(num_gaussians_hit):
-                        si = gaussians_hit[gi]
+        return closest_hit
 
-                        gaussian_id = int(shape_source_ptr[si])
-                        hit_distance, hit_normal, hit_color = shade_gaussians(
-                            shape_transforms[si],
-                            shape_sizes[si],
-                            ray_origin_world,
-                            ray_dir_world,
-                            camera_forward,
-                            gaussians_data[gaussian_id],
-                            closest_hit.distance,
-                        )
+    @wp.func
+    def closest_hit_gaussians(
+        closest_hit: ClosestHit,
+        bvh_shapes_size: wp.int32,
+        bvh_shapes_id: wp.handle,
+        bvh_shapes_group_roots: wp.array[wp.int32],
+        world_index: wp.int32,
+        shape_enabled: wp.array[wp.uint32],
+        shape_types: wp.array[wp.int32],
+        shape_sizes: wp.array[wp.vec3f],
+        shape_transforms: wp.array[wp.transformf],
+        shape_source_ptr: wp.array[wp.handle],
+        gaussians_data: wp.array[Gaussian.Data],
+        ray_origin_world: wp.vec3f,
+        ray_dir_world: wp.vec3f,
+        camera_forward: wp.vec3f,
+        view_origin_world: wp.vec3f,
+    ) -> ClosestHit:
+        if bvh_shapes_size:
+            gaussians_hit = wp.vector(length=wp.static(state.num_gaussian_shapes), dtype=wp.uint32)
+            num_gaussians_hit = wp.int32(0)
 
-                        if hit_distance >= 0.0 and hit_distance < closest_hit.distance:
-                            closest_hit.distance = hit_distance
-                            closest_hit.shape_index = si
-                            if wp.static(with_normal):
-                                closest_hit.normal = hit_normal
-                                closest_hit.color = hit_color
+            for i in range(int(wp.static(2 if config.enable_global_world else 1))):
+                group_root = get_group_roots(bvh_shapes_group_roots, world_index, i)
+                if group_root < 0:
+                    continue
+
+                query = wp.bvh_query_ray(bvh_shapes_id, ray_origin_world, ray_dir_world, group_root)
+                shape_index = wp.int32(0)
+
+                while wp.bvh_query_next(query, shape_index, closest_hit.distance):
+                    si = shape_enabled[shape_index]
+                    if si == BVH_SHAPE_INACTIVE or shape_types[si] != GeoType.GAUSSIAN:
+                        continue
+                    if num_gaussians_hit < wp.static(state.num_gaussian_shapes):
+                        gaussians_hit[num_gaussians_hit] = si
+                        num_gaussians_hit += 1
+
+            # Shade after the traversal: nested Warp BVH queries share stack data.
+            closest_hit.gaussians = shade_gaussians(
+                gaussians_hit,
+                num_gaussians_hit,
+                shape_transforms,
+                shape_sizes,
+                shape_source_ptr,
+                gaussians_data,
+                ray_origin_world,
+                ray_dir_world,
+                camera_forward,
+                view_origin_world,
+                closest_hit.distance,
+                closest_hit.gaussians,
+            )
 
         return closest_hit
 
@@ -356,11 +393,10 @@ def create_closest_hit_function(
         ray_origin_world: wp.vec3f,
         ray_dir_world: wp.vec3f,
         camera_forward: wp.vec3f,
+        view_origin_world: wp.vec3f,
+        blend_srgb: wp.bool,
     ) -> ClosestHit:
-        closest_hit = ClosestHit()
-        closest_hit.distance = max_distance
-        closest_hit.shape_index = NO_HIT_SHAPE_ID
-        closest_hit.color = wp.vec3f(0.0)
+        closest_hit = create_no_hit(max_distance, blend_srgb)
 
         closest_hit = closest_hit_triangle_mesh(
             closest_hit, triangle_mesh_id, triangle_mesh_group_roots, world_index, ray_origin_world, ray_dir_world
@@ -397,6 +433,25 @@ def create_closest_hit_function(
                 topology_particle_mask,
                 ray_origin_world,
                 ray_dir_world,
+            )
+
+        if wp.static(state.num_gaussian_shapes > 0):
+            closest_hit = closest_hit_gaussians(
+                closest_hit,
+                bvh_shapes_size,
+                bvh_shapes_id,
+                bvh_shapes_group_roots,
+                world_index,
+                shape_enabled,
+                shape_types,
+                shape_sizes,
+                shape_transforms,
+                shape_source_ptr,
+                gaussians_data,
+                ray_origin_world,
+                ray_dir_world,
+                camera_forward,
+                view_origin_world,
             )
 
         return closest_hit

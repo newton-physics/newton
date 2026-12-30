@@ -2427,22 +2427,62 @@ class TestSensorCamera(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "views_per_row"):
             SensorCamera.Utils.flatten_color_image_to_rgba(color, views_per_row=0)
 
-    def _render_gaussian_hdr(self, color_space, positions, opacities, sh_coeffs):
-        gaussian = newton.Gaussian(
+    @staticmethod
+    def _gaussian(color_space, positions, opacities, sh_coeffs, scale=0.5, **kwargs):
+        return newton.Gaussian(
             positions=np.asarray(positions, dtype=np.float32),
-            scales=np.full((len(positions), 3), 0.5, dtype=np.float32),
+            scales=np.full((len(positions), 3), scale, dtype=np.float32),
             opacities=np.asarray(opacities, dtype=np.float32),
             sh_coeffs=np.asarray(sh_coeffs, dtype=np.float32),
             sh_color_space=color_space,
+            **kwargs,
         )
-        builder = newton.ModelBuilder()
-        builder.add_shape_gaussian(body=-1, gaussian=gaussian)
-        model = builder.finalize(device="cpu")
 
+    def _render_pixel(self, builder, *, rays=None, render_config=None, clear_data=None):
+        """Render world 0 into one pixel and return its HDR color, depth, and packed color."""
+        model = builder.finalize(device="cpu")
         camera = SensorCamera(model)
         hdr = camera.allocate_image_color_hdr(1, 1, 1)
-        camera.update(model.state(), self._identity_transforms(1), self._rays(1, 1), hdr_color_image=hdr)
-        return hdr.numpy().reshape(-1, 3)[0]
+        depth = camera.allocate_image_depth(1, 1, 1)
+        color = camera.allocate_image_color(1, 1, 1)
+        camera.update(
+            model.state(),
+            self._identity_transforms(1),
+            self._rays(1, 1) if rays is None else rays,
+            hdr_color_image=hdr,
+            depth_image=depth,
+            color_image=color,
+            render_config=render_config,
+            clear_data=clear_data,
+        )
+        return hdr.numpy().reshape(3), float(depth.numpy().reshape(-1)[0]), int(color.numpy().reshape(-1)[0])
+
+    def _render_gaussians(self, color_space, positions, opacities, sh_coeffs, **kwargs):
+        builder = newton.ModelBuilder()
+        builder.add_shape_gaussian(body=-1, gaussian=self._gaussian(color_space, positions, opacities, sh_coeffs))
+        return self._render_pixel(builder, **kwargs)
+
+    def test_shape_wins_over_particle_at_equal_depth(self):
+        """Report the rigid shape when a particle is hit at the same distance, with and without splats."""
+        for with_splat in (False, True):
+            with self.subTest(with_splat=with_splat):
+                builder = newton.ModelBuilder()
+                builder.add_particle(pos=wp.vec3(0.0, 0.0, -2.0), vel=wp.vec3(0.0), mass=1.0, radius=0.5)
+                shape = builder.add_shape_sphere(
+                    -1, xform=wp.transform((0.0, 0.0, -2.0), wp.quat_identity()), radius=0.5
+                )
+                if with_splat:
+                    gaussian = self._gaussian(
+                        newton.utils.ColorSpace.LINEAR, [[0.0, 0.0, -1.0]], [0.25], [[0.0, 0.0, 0.0]]
+                    )
+                    builder.add_shape_gaussian(body=-1, gaussian=gaussian)
+                model = builder.finalize(device="cpu")
+                camera = SensorCamera(model)
+                shape_index = camera.allocate_image_shape_index(1, 1, 1)
+                camera.update(
+                    model.state(), self._identity_transforms(1), self._rays(1, 1), shape_index_image=shape_index
+                )
+                self.assertEqual(int(shape_index.numpy().reshape(-1)[0]), shape)
 
     def test_gaussian_radiance_is_clamped_and_srgb_decoded(self):
         """Clamp negative Gaussian radiance in both color spaces and decode only sRGB radiance to linear light."""
@@ -2453,25 +2493,267 @@ class TestSensorCamera(unittest.TestCase):
             (newton.utils.ColorSpace.LINEAR, [0.0, 0.5, bright]),
         ):
             with self.subTest(color_space=color_space):
-                color = self._render_gaussian_hdr(color_space, [[0.0, 0.0, -2.0]], [1.0], [[-4.0, 0.0, 4.0]])
+                color, _, _ = self._render_gaussians(color_space, [[0.0, 0.0, -2.0]], [1.0], [[-4.0, 0.0, 4.0]])
                 np.testing.assert_allclose(color, expected, atol=1e-4)
+
+    def test_gaussian_color_depends_on_view_direction(self):
+        """Evaluate every stored SH band toward the splat's center in the asset's rotated, scaled frame."""
+        rng = np.random.default_rng(7)
+        coefficients = rng.uniform(-0.2, 0.2, (16, 3)).astype(np.float32)
+        rotation = wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 2.0, 3.0)), 0.8)
+        position = wp.vec3(0.0, 0.0, -2.0)
+        toward_splat = wp.normalize(wp.quat_rotate_inv(rotation, position))
+        x, y, z = (float(v) for v in toward_splat)
+        theta, phi = math.acos(z), math.atan2(y, x)
+        c, s = math.cos(theta), math.sin(theta)
+        legendre = {
+            (0, 0): 1.0,
+            (1, 0): c,
+            (1, 1): -s,
+            (2, 0): (3.0 * c * c - 1.0) / 2.0,
+            (2, 1): -3.0 * c * s,
+            (2, 2): 3.0 * s * s,
+            (3, 0): (5.0 * c**3 - 3.0 * c) / 2.0,
+            (3, 1): -1.5 * (5.0 * c * c - 1.0) * s,
+            (3, 2): 15.0 * c * s * s,
+            (3, 3): -15.0 * s**3,
+        }
+        basis = []
+        for band in range(4):
+            for order in range(-band, band + 1):
+                m = abs(order)
+                norm = math.sqrt((2 * band + 1) / (4 * math.pi) * math.factorial(band - m) / math.factorial(band + m))
+                angular = 1.0 if m == 0 else math.sqrt(2.0) * (math.cos if order > 0 else math.sin)(m * phi)
+                basis.append(norm * angular * legendre[band, m])
+
+        full_degree = self._gaussian(newton.utils.ColorSpace.LINEAR, [[0.0, 0.0, 5.0]], [1.0], [coefficients.flatten()])
+        for degree in range(4):
+            for sh_degree in (None, 0):
+                with self.subTest(degree=degree, sh_degree=sh_degree):
+                    count = (degree + 1) ** 2
+                    used = count if sh_degree is None else 1
+                    gaussian = self._gaussian(
+                        newton.utils.ColorSpace.LINEAR,
+                        [[0.0, 0.0, 0.0]],
+                        [1.0],
+                        [coefficients[:count].flatten()],
+                        sh_degree=sh_degree,
+                    )
+                    builder = newton.ModelBuilder()
+                    builder.add_shape_gaussian(
+                        body=-1, xform=wp.transform(position, rotation), scale=(0.5, 0.5, 0.5), gaussian=gaussian
+                    )
+                    builder.add_shape_gaussian(body=-1, gaussian=full_degree)
+                    color, _, _ = self._render_pixel(builder)
+                    expected = 0.5 + np.asarray(basis[:used]) @ coefficients[:used]
+                    np.testing.assert_allclose(color, expected, atol=1e-5)
+
+    def test_gaussian_color_ignores_near_clip(self):
+        """Keep the view-dependent color of a visible splat when the near clip plane moves toward it."""
+        coefficients = np.random.default_rng(7).uniform(-0.2, 0.2, (1, 48)).astype(np.float32)
+        gaussian = self._gaussian(newton.utils.ColorSpace.LINEAR, [[0.3, 0.1, -2.0]], [1.0], coefficients)
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        builder.add_camera(-1, fov=math.radians(45.0), label="pinhole")
+        builder.add_shape_gaussian(body=-1, gaussian=gaussian)
+        model = builder.finalize(device="cpu")
+
+        def render(near):
+            camera = SensorCamera(model, cameras="pinhole", width=1, height=1, clipping_range=(near, 10.0))
+            color = camera.allocate_image_color_hdr()
+            camera.update(model.state(), hdr_color_image=color)
+            return color.numpy().reshape(3)
+
+        unclipped = render(0.0)
+        self.assertGreater(unclipped.min(), 0.05)
+        np.testing.assert_allclose(render(1.2), unclipped, atol=1e-5)
 
     def test_gaussian_srgb_overlapping_splats_blend_in_encoded_space(self):
         """Blend overlapping sRGB splats in encoded space and decode the result once."""
         # Two coincident-axis splats with alpha 0.5 each: the near one (0.8) is blended over the far one (0.2).
         sh = [[(0.8 - 0.5) / SH_C0] * 3, [(0.2 - 0.5) / SH_C0] * 3]
-        color = self._render_gaussian_hdr(
-            newton.utils.ColorSpace.SRGB, [[0.0, 0.0, -2.0], [0.0, 0.0, -3.0]], [0.5, 0.5], sh
+        color, _, packed = self._render_gaussians(
+            newton.utils.ColorSpace.SRGB,
+            [[0.0, 0.0, -2.0], [0.0, 0.0, -3.0]],
+            [0.5, 0.5],
+            sh,
+            clear_data=SensorCamera.ClearData(clear_color=0x00FFFFFF),
         )
         # 3DGS assets are trained by blending display-encoded colors, so the blend happens in sRGB and the
-        # result is decoded once: decode((0.8 * 0.5 + 0.2 * 0.25) / 0.75).
-        expected = newton.utils.color_srgb_to_linear([0.6] * 3)[0]
+        # result is decoded once: decode(0.8 * 0.5 + 0.2 * 0.25).
+        expected = newton.utils.color_srgb_to_linear([0.45] * 3)[0]
         per_splat_decode = (
             newton.utils.color_srgb_to_linear([0.8] * 3)[0] * 0.5
             + newton.utils.color_srgb_to_linear([0.2] * 3)[0] * 0.25
-        ) / 0.75
+        )
         self.assertGreater(abs(expected - per_splat_decode), 0.05)
         np.testing.assert_allclose(color, [expected] * 3, atol=1e-4)
+        np.testing.assert_allclose([(packed >> shift) & 0xFF for shift in (0, 8, 16)], [0.7 * 255.0] * 3, atol=1)
+
+    def test_gaussian_assets_composite_front_to_back(self):
+        """Blend Gaussian assets, including instances of one asset, in one depth order and one color space."""
+        linear, srgb = newton.utils.ColorSpace.LINEAR, newton.utils.ColorSpace.SRGB
+        red = [0.5 / SH_C0, -0.5 / SH_C0, -0.5 / SH_C0]
+        blue = [-0.5 / SH_C0, -0.5 / SH_C0, 0.0]
+        builder = newton.ModelBuilder()
+        builder.add_shape_gaussian(body=-1, gaussian=self._gaussian(linear, [[0.0, 0.0, -2.0]], [0.05], [red]))
+        builder.add_shape_gaussian(body=-1, gaussian=self._gaussian(srgb, [[0.0, 0.0, -3.0]], [1.0], [blue]))
+        hdr, depth, _ = self._render_pixel(builder)
+        np.testing.assert_allclose(hdr, newton.utils.color_srgb_to_linear([0.05, 0.0, 0.95 * 0.5]), atol=1e-4)
+        self.assertAlmostEqual(depth, 3.0, places=4)
+
+        white = [0.5 / SH_C0] * 3
+        instanced = self._gaussian(linear, [[0.0, 0.0, 0.0]], [0.25], [white])
+        builder = newton.ModelBuilder()
+        for z in (-2.0, -6.0, -7.0, -8.0):
+            builder.add_shape_gaussian(body=-1, xform=wp.transform(wp.vec3(0.0, 0.0, z)), gaussian=instanced)
+        pair = self._gaussian(linear, [[0.0, 0.0, -3.0], [0.0, 0.0, -4.0]], [0.25, 0.25], [white, white])
+        builder.add_shape_gaussian(body=-1, gaussian=pair)
+        hdr, depth, _ = self._render_pixel(builder)
+        np.testing.assert_allclose(hdr, [1.0 - 0.75**6] * 3, atol=1e-4)
+        self.assertAlmostEqual(depth, 4.0, places=4)
+
+    def test_gaussian_blend_space_is_per_world(self):
+        """Blend a world's linear splats in linear light unless that world can see an sRGB asset."""
+        white = [[0.5 / SH_C0] * 3]
+        linear = self._gaussian(newton.utils.ColorSpace.LINEAR, [[0.0, 0.0, -2.0]], [0.5], white)
+        srgb = self._gaussian(newton.utils.ColorSpace.SRGB, [[0.0, 0.0, 5.0]], [0.5], white)
+        encoded = newton.utils.color_srgb_to_linear([0.5] * 3)[0]
+        no_global = SensorCamera.RenderConfig(enable_global_world=False)
+        for srgb_world, config, expected in (
+            (1, None, 0.5),
+            (0, None, encoded),
+            (-1, None, encoded),
+            (-1, no_global, 0.5),
+        ):
+            with self.subTest(srgb_world=srgb_world, config=config):
+                builder = newton.ModelBuilder()
+                if srgb_world == -1:
+                    builder.add_shape_gaussian(body=-1, gaussian=srgb)
+                for world in range(2):
+                    builder.begin_world()
+                    builder.add_shape_gaussian(body=-1, gaussian=linear)
+                    if world == srgb_world:
+                        builder.add_shape_gaussian(body=-1, gaussian=srgb)
+                    builder.end_world()
+                hdr, _, _ = self._render_pixel(builder, render_config=config)
+                np.testing.assert_allclose(hdr, [expected] * 3, atol=1e-4)
+
+    def test_gaussian_center_sorting_uses_world_distances(self):
+        """Sort splats of a rotated, nonuniformly scaled shape by world distance in the center-based modes."""
+        linear = newton.utils.ColorSpace.LINEAR
+        red = [0.5 / SH_C0, -0.5 / SH_C0, -0.5 / SH_C0]
+        blue = [-0.5 / SH_C0, -0.5 / SH_C0, 0.5 / SH_C0]
+        direction = np.array([1.0, 0.0, -1.0]) / math.sqrt(2.0)
+        rays = wp.array([[[[[0.0] * 3, direction]]]], dtype=wp.vec3f, device="cpu")
+        # The blue center lands at (2, 0, -1): 2.121 along the ray, but its depth plane is met at 1.414.
+        xform = wp.transform(wp.vec3(0.0, 0.0, -0.5), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), math.pi / 2))
+        for sorting_mode, expected, surface in (
+            (newton.Gaussian.SortingMode.CAMERA_DISTANCE, [0.5, 0.0, 0.25], 1.5 * math.sqrt(2.0)),
+            (newton.Gaussian.SortingMode.Z_DEPTH, [0.25, 0.0, 0.5], 1.9),
+        ):
+            with self.subTest(sorting_mode=sorting_mode):
+                builder = newton.ModelBuilder()
+                near = self._gaussian(linear, [1.9 * direction], [0.5], [red], 100.0, sorting_mode=sorting_mode)
+                far = self._gaussian(linear, [[0.0, -1.0, -0.5]], [0.5], [blue], 100.0, sorting_mode=sorting_mode)
+                builder.add_shape_gaussian(body=-1, gaussian=near)
+                builder.add_shape_gaussian(body=-1, xform=xform, scale=wp.vec3(1.0, 2.0, 1.0), gaussian=far)
+                hdr, depth, _ = self._render_pixel(builder, rays=rays)
+                np.testing.assert_allclose(hdr, expected, atol=1e-3)
+                self.assertAlmostEqual(depth, surface, places=4)
+
+    def test_gaussian_translucent_splat_blends_over_background(self):
+        """Blend a translucent splat over the clear background with every anti-aliasing mode."""
+        white = [[0.5 / SH_C0] * 3]
+        center_ray = self._rays(1, 1).numpy()
+        for anti_aliasing in SensorCamera.AntiAliasing:
+            sample_count = 1 if anti_aliasing == SensorCamera.AntiAliasing.NONE else 2
+            rays = wp.array(np.repeat(center_ray, sample_count, axis=2), dtype=wp.vec3f, device="cpu")
+            config = SensorCamera.RenderConfig(anti_aliasing=anti_aliasing)
+            for opacity in (0.3, 0.45, 0.5, 0.55, 0.9):
+                with self.subTest(anti_aliasing=anti_aliasing, opacity=opacity):
+                    hdr, depth, color = self._render_gaussians(
+                        newton.utils.ColorSpace.LINEAR,
+                        [[0.0, 0.0, -2.0]],
+                        [opacity],
+                        white,
+                        rays=rays,
+                        render_config=config,
+                    )
+                    np.testing.assert_allclose(hdr, [opacity] * 3, atol=1e-5)
+                    self.assertAlmostEqual(depth, 2.0 if opacity > 0.5 else 0.0, places=5)
+                    self.assertAlmostEqual(color >> 24, opacity * 255.0, delta=1.0)
+
+    def test_gaussian_partly_covered_pixel_averages_its_samples(self):
+        """Average a sample through a translucent splat with a sample that misses it in the multisample modes."""
+        rays = self._rays(1, 1).numpy().repeat(2, axis=2)
+        rays[0, 0, 1, 1] = (0.0, 0.0, 1.0)
+        rays = wp.array(rays, dtype=wp.vec3f, device="cpu")
+        clear_data = SensorCamera.ClearData(clear_color=0x00C04080)
+        for anti_aliasing in (SensorCamera.AntiAliasing.SSAA, SensorCamera.AntiAliasing.MSAA):
+            with self.subTest(anti_aliasing=anti_aliasing):
+                hdr, _, color = self._render_gaussians(
+                    newton.utils.ColorSpace.LINEAR,
+                    [[0.0, 0.0, -2.0]],
+                    [0.6],
+                    [[0.5 / SH_C0] * 3],
+                    rays=rays,
+                    render_config=SensorCamera.RenderConfig(anti_aliasing=anti_aliasing),
+                    clear_data=clear_data,
+                )
+                np.testing.assert_allclose(hdr, [0.3] * 3, atol=1e-5)
+                np.testing.assert_allclose([(color >> shift) & 0xFF for shift in (0, 8, 16)], [179, 156, 213], atol=1)
+                self.assertAlmostEqual(color >> 24, 0.3 * 255.0, delta=1.0)
+
+    def test_gaussian_splats_blend_over_shape(self):
+        """Blend translucent splats over the shaded shape behind them and report the nearer surface."""
+        ambient = np.array([0.2, 0.2, 0.225])
+        quality = SensorCamera.RenderConfig(
+            gaussians_mode=SensorCamera.GaussianRenderMode.QUALITY, gaussians_max_num_hits=1
+        )
+        cutoff = SensorCamera.RenderConfig(gaussians_min_transmittance=0.6)
+        for depths, opacity, config, coverage, transmittance, depth in (
+            ((2.0,), 0.25, None, 0.25, 0.75, 3.25),
+            ((2.0,), 0.75, None, 0.75, 0.25, 2.0),
+            ((2.0, 3.0), 0.5, quality, 0.75, 0.25, 3.0),
+            ((2.0,), 0.45, cutoff, 0.45, 0.0, 2.0),
+        ):
+            with self.subTest(depths=depths, opacity=opacity):
+                builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+                body = builder.add_body(xform=wp.transform(p=wp.vec3(0.0, 0.0, -4.0), q=wp.quat_identity()))
+                builder.add_shape_sphere(body, radius=0.75, color=(1.0, 1.0, 1.0))
+                gaussian = self._gaussian(
+                    newton.utils.ColorSpace.LINEAR,
+                    [[0.0, 0.0, -d] for d in depths],
+                    [opacity] * len(depths),
+                    [[0.5 / SH_C0] * 3] * len(depths),
+                )
+                builder.add_shape_gaussian(body=-1, gaussian=gaussian)
+                hdr, hit_depth, color = self._render_pixel(builder, render_config=config)
+                np.testing.assert_allclose(hdr, coverage + transmittance * ambient, atol=1e-4)
+                self.assertAlmostEqual(hit_depth, depth, places=4)
+                self.assertEqual(color >> 24, 255)
+
+    def test_gaussian_quality_mode_blends_each_splat_once(self):
+        """Blend every splat once, front to back, when QUALITY mode gathers the splats over several passes."""
+        red = [0.5 / SH_C0, -0.5 / SH_C0, -0.5 / SH_C0]
+        blue = [-0.5 / SH_C0, -0.5 / SH_C0, 0.5 / SH_C0]
+        white = [0.5 / SH_C0] * 3
+        fast = SensorCamera.GaussianRenderMode.FAST
+        quality = SensorCamera.GaussianRenderMode.QUALITY
+        for depths, sh_coeffs, mode, expected in (
+            ((2.0, 3.0), [red, blue], fast, [0.5, 0.0, 0.0]),
+            ((2.0, 3.0), [red, blue], quality, [0.5, 0.0, 0.25]),
+            ((2.0, 2.0), [white, white], quality, [0.75] * 3),
+        ):
+            with self.subTest(depths=depths, mode=mode):
+                hdr, _, _ = self._render_gaussians(
+                    newton.utils.ColorSpace.LINEAR,
+                    [[0.0, 0.0, -depth] for depth in depths],
+                    [0.5, 0.5],
+                    sh_coeffs,
+                    render_config=SensorCamera.RenderConfig(gaussians_mode=mode, gaussians_max_num_hits=1),
+                )
+                np.testing.assert_allclose(hdr, expected, atol=1e-5)
 
 
 def _optix_variant(test):
