@@ -2643,7 +2643,8 @@ def parse_mjcf(
             site_size *= scale
 
             if "fromto" in site_attrib:
-                if "pos" in site_attrib:
+                # MuJoCo rejects only a nonzero pos; a zero one can be inherited from a default class.
+                if any(float(value) != 0.0 for value in site_attrib.get("pos", "").split()):
                     raise ValueError(f"MJCF site '{site_name}' cannot define both pos and fromto")
                 if site_type not in {"capsule", "cylinder", "ellipsoid", "box"}:
                     raise ValueError(f"MJCF site '{site_name}' cannot use fromto with type '{site_type}'")

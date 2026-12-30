@@ -1241,6 +1241,16 @@ class TestImportMjcfBasic(unittest.TestCase):
         self.assertEqual(mujoco_attrs.actuator_dyntype.numpy()[0], 2)
         self.assertAlmostEqual(mujoco_attrs.actuator_dynprm.numpy()[0, 0], 0.3, places=6)
 
+    def test_zero_pos_default_allows_fromto_site(self):
+        """Accept a fromto site that inherits a zero pos from another default block."""
+        newton.ModelBuilder().add_mjcf("""
+<mujoco>
+    <default><site pos="0 0 0"/></default>
+    <default><site type="capsule" size="0.1" fromto="0 0 0 0 0 1"/></default>
+    <worldbody><body><joint/><geom size="0.1"/><site name="s"/></body></worldbody>
+</mujoco>
+""")
+
     def test_massless_fixed_root_default_preserves_topology(self):
         builder = newton.ModelBuilder()
         builder.add_mjcf(MASSLESS_FIXED_ROOT_WITH_INTERNAL_FIXED_MJCF)
