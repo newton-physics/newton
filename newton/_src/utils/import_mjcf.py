@@ -2871,6 +2871,7 @@ def parse_mjcf(
                 else:
                     visuals.append(geom)
 
+        first_shape = len(builder.shape_body)
         visual_shape_indices = []
 
         unloaded_geoms = []
@@ -2926,6 +2927,8 @@ def parse_mjcf(
             contribute_inertia=infer_inertia_from_geoms,
         )
         collider_shapes.extend(collider_shape_indices)
+        if body_name == "world":
+            worldbody_shapes.extend(range(first_shape, len(builder.shape_body)))
 
         return visual_shape_indices
 
@@ -4161,6 +4164,7 @@ def parse_mjcf(
     visual_shapes = []
     collider_shapes = []
     start_shape_count = len(builder.shape_type)
+    worldbody_shapes = []  # shapes of this file's worldbody geoms, for <exclude body1="world">
     joint_indices = []  # Collect joint indices as we create them
     root_body_boundaries = []  # (start_idx, body_name) for each root body under <worldbody>
     approximated_spring_rest = False
@@ -4407,11 +4411,7 @@ def parse_mjcf(
             exclude_shapes = []
             for body_name in (body1_name, body2_name):
                 if body_name == "world":
-                    shapes = [
-                        shape
-                        for shape in range(start_shape_count, len(builder.shape_body))
-                        if builder.shape_body[shape] == -1
-                    ]
+                    shapes = worldbody_shapes
                 elif body_name in body_name_to_idx:
                     shapes = builder.body_shapes[body_name_to_idx[body_name]]
                 else:

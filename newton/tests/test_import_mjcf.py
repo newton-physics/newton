@@ -1205,12 +1205,14 @@ class TestImportMjcfBasic(unittest.TestCase):
         self.assertTrue(collision_flags & ShapeFlags.VISIBLE)
 
     def test_exclude_world_body_filters_worldbody_geoms(self):
-        """<exclude> may name MuJoCo's built-in "world" body."""
+        """Filter worldbody geoms when <exclude> names MuJoCo's built-in "world" body."""
         builder = newton.ModelBuilder()
         builder.add_mjcf("""
 <mujoco>
+    <asset><hfield name="h" nrow="2" ncol="2" size="1 1 0.1 0.1"/></asset>
     <worldbody>
         <geom name="floor" type="plane" size="1 1 0.1"/>
+        <body name="c"><geom name="terrain" type="hfield" hfield="h"/></body>
         <body name="a"><freejoint/><geom name="ga" size="0.1"/></body>
         <body name="b"><freejoint/><geom name="gb" size="0.1"/></body>
     </worldbody>
@@ -1220,7 +1222,10 @@ class TestImportMjcfBasic(unittest.TestCase):
         model = builder.finalize()
         labels = [label.split("/")[-1] for label in model.shape_label]
         pairs = {frozenset((labels[a], labels[b])) for a, b in model.shape_contact_pairs.numpy()}
-        self.assertEqual(pairs, {frozenset(("floor", "ga")), frozenset(("ga", "gb"))})
+        # The heightfield belongs to body "c", so excluding "world" leaves its pair with "b".
+        self.assertIn(frozenset(("floor", "ga")), pairs)
+        self.assertIn(frozenset(("terrain", "gb")), pairs)
+        self.assertNotIn(frozenset(("floor", "gb")), pairs)
 
     def test_massless_fixed_root_default_preserves_topology(self):
         builder = newton.ModelBuilder()
