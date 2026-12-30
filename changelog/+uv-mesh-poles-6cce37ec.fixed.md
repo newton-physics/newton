@@ -1,0 +1,1 @@
+Fix collapsed pole triangles in `Mesh.create_sphere()` and `Mesh.create_ellipsoid()`. Both generators now emit two fewer triangles per longitude subdivision, changing triangle indices. The UV grid retains two unreferenced vertices, one seam endpoint per pole. Passing `num_latitudes` below 2 now raises `ValueError`.

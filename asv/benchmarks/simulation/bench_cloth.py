@@ -66,12 +66,12 @@ COARSE_CLOTH_VBD_SDF_MESH_CASES = tuple(case for case in COARSE_CLOTH_VBD_CASES 
 
 
 WRAPPED_CLOTH_PARTICLES = (81, 1089, 16641)
-WRAPPED_CLOTH_RIGID_TRIANGLES = (64, 16384)
+WRAPPED_CLOTH_RIGID_TRIANGLES = (48, 16128)
 # Offset [m] of the cloth from the mesh surface; the contact gap is 0.05 m.
 WRAPPED_CLOTH_OFFSETS = {"none": 1.0, "all": 0.02}
 WRAPPED_CLOTH_MESH_BACKENDS = ("bvh", "sdf")
 # Soft-contact capacity of the one scene whose rows exceed the default capacity.
-WRAPPED_CLOTH_SOFT_CONTACT_MAX = {(16641, 16384, "all", "bvh"): 1250000}
+WRAPPED_CLOTH_SOFT_CONTACT_MAX = {(16641, 16128, "all", "bvh"): 1250000}
 
 
 DEFORMABLE_RIGID_SCALE_CASES = (
@@ -207,7 +207,8 @@ def _make_wrapped_cloth_world(cloth_particles, rigid_triangles, offset, mesh_sdf
     same distance to the mesh at every mesh resolution.
     """
     resolution = round(np.sqrt(cloth_particles)) - 1
-    latitudes = round(np.sqrt(rigid_triangles / 4))
+    # Two longitudes per latitude, with one triangle per polar cell.
+    latitudes = round((1 + np.sqrt(1 + rigid_triangles)) / 2)
     mesh = newton.Mesh.create_sphere(1.0, num_latitudes=latitudes, num_longitudes=2 * latitudes)
     indices = np.asarray(mesh.indices).reshape(-1)
     cap = 0.8  # tangent of the cap half-angle along each cloth axis

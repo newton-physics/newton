@@ -377,9 +377,12 @@ class Mesh:
     ) -> "Mesh":
         """Create a UV sphere mesh.
 
+        The rectangular UV grid retains two unreferenced vertices, one
+        seam endpoint at each pole.
+
         Args:
             radius [m]: Sphere radius.
-            num_latitudes: Number of latitude subdivisions.
+            num_latitudes: Number of latitude subdivisions (at least 2).
             num_longitudes: Number of longitude subdivisions.
             reverse_winding: If ``True``, reverse triangle winding order.
             compute_normals: If ``True``, generate per-vertex normals.
@@ -388,6 +391,9 @@ class Mesh:
 
         Returns:
             A sphere mesh.
+
+        Raises:
+            ValueError: If ``num_latitudes`` is less than 2.
         """
         from ..utils.mesh import create_mesh_sphere  # noqa: PLC0415
 
@@ -422,11 +428,14 @@ class Mesh:
     ) -> "Mesh":
         """Create a UV ellipsoid mesh.
 
+        The rectangular UV grid retains two unreferenced vertices, one
+        seam endpoint at each pole.
+
         Args:
             rx [m]: Semi-axis length along X.
             ry [m]: Semi-axis length along Y.
             rz [m]: Semi-axis length along Z.
-            num_latitudes: Number of latitude subdivisions.
+            num_latitudes: Number of latitude subdivisions (at least 2).
             num_longitudes: Number of longitude subdivisions.
             reverse_winding: If ``True``, reverse triangle winding order.
             compute_normals: If ``True``, generate per-vertex normals.
@@ -435,6 +444,9 @@ class Mesh:
 
         Returns:
             An ellipsoid mesh.
+
+        Raises:
+            ValueError: If ``num_latitudes`` is less than 2.
         """
         from ..utils.mesh import create_mesh_ellipsoid  # noqa: PLC0415
 
