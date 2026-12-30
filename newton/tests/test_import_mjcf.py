@@ -12255,7 +12255,9 @@ class TestActuatorDefaultKpKv(unittest.TestCase):
 class TestMjcfPositionTimeconst(unittest.TestCase):
     """A position actuator ``timeconst`` filters the control like native MuJoCo."""
 
+    @requires(*MUJOCO_MODULES)
     def test_position_timeconst_adds_exact_filter(self):
+        """Filter a position actuator's control with its timeconst, as native MuJoCo does."""
         mjcf = """
 <mujoco>
     <default><position timeconst="0.2"/></default>

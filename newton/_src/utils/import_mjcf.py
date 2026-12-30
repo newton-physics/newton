@@ -973,6 +973,8 @@ def parse_mjcf(
             by ``1 / gear`` (bounds swapped for a negative ``gear``). Position/velocity actuators whose gear cannot be
             folded (a gear on a multi-DOF joint, a vector gear or a zero gear) are imported as
             :attr:`~newton.solvers.SolverMuJoCo.CtrlSource.CTRL_DIRECT` so that MuJoCo applies the gear.
+            A ``<position>`` actuator with a positive ``timeconst`` needs an activation state, so it is also imported as
+            :attr:`~newton.solvers.SolverMuJoCo.CtrlSource.CTRL_DIRECT`; command it through ``control.mujoco.ctrl``.
             For position-only joint-target drives using ``dampratio``, constructing
             :class:`~newton.solvers.SolverMuJoCo` initializes zero entries in
             :attr:`newton.Model.joint_target_kd` with the resolved damping coefficients.
@@ -1764,7 +1766,7 @@ def parse_mjcf(
 
     def parse_float(attrib, key, default) -> float:
         if key in attrib:
-            if key in ("kp", "kv", "dampratio", "inheritrange"):
+            if key in ("kp", "kv", "dampratio", "inheritrange", "timeconst"):
                 return _parse_actuator_float(attrib[key])
             return float(attrib[key])
         else:
