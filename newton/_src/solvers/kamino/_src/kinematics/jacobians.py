@@ -62,7 +62,14 @@ __all__ = [
 # Module configs
 ###
 
-wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
+_JACOBIAN_MODULE_OPTIONS = {"enable_backward": False, "default_grid_stride": False}
+wp.set_module_options(_JACOBIAN_MODULE_OPTIONS)
+
+# Keep the two joint variants separate so either layout can compile without the other.
+_JOINT_JACOBIAN_MODULE = __name__ + "_joint"
+_D6_JOINT_JACOBIAN_MODULE = __name__ + "_joint_d6"
+wp.set_module_options(_JACOBIAN_MODULE_OPTIONS, module=_JOINT_JACOBIAN_MODULE)
+wp.set_module_options(_JACOBIAN_MODULE_OPTIONS, module=_D6_JOINT_JACOBIAN_MODULE)
 
 
 ###
@@ -100,152 +107,163 @@ def _fill_joint_nzb_coordinates(
     cols[positions] = np.where(body_ids == 0, body_F_cols[joint_ids], body_B_cols[joint_ids])
 
 
-@wp.func
-def build_full_joint_jacobian(
-    joint_id: wp.int32,
-    dof_type: wp.int32,
-    bid_B: wp.int32,
-    bid_F: wp.int32,
-    model_joints_X_Bj: wp.array[wp.mat33f],
-    model_joints_X_Fj: wp.array[wp.mat33f],
-    model_joints_F_r_Fj: wp.array[wp.vec3f],
-    model_joints_d6_axes: wp.array[D6JointAxes],
-    model_joints_coords_offset: wp.array[wp.int32],
-    state_joints_p: wp.array[wp.transformf],
-    state_bodies_q: wp.array[wp.transformf],
-    state_joints_q: wp.array[wp.float32],
-):
-    """
-    Computes the full (6x6) joint Jacobian (constraint and DoFs) for a specific joint.
-    """
-    # Retrieve the pose transform of the joint
-    T_j = state_joints_p[joint_id]
-    r_j = wp.transform_get_translation(T_j)
-    R_X_j = wp.quat_to_matrix(wp.transform_get_rotation(T_j))
+def _make_build_full_joint_jacobian(has_d6: bool, module: str):
+    @wp.func(module=module)
+    def build_full_joint_jacobian(
+        joint_id: wp.int32,
+        dof_type: wp.int32,
+        bid_B: wp.int32,
+        bid_F: wp.int32,
+        model_joints_X_Bj: wp.array[wp.mat33f],
+        model_joints_X_Fj: wp.array[wp.mat33f],
+        model_joints_F_r_Fj: wp.array[wp.vec3f],
+        model_joints_d6_axes: wp.array[D6JointAxes],
+        model_joints_coords_offset: wp.array[wp.int32],
+        state_joints_p: wp.array[wp.transformf],
+        state_bodies_q: wp.array[wp.transformf],
+        state_joints_q: wp.array[wp.float32],
+    ):
+        """
+        Computes the full (6x6) joint Jacobian (constraint and DoFs) for a specific joint.
+        """
+        # Retrieve the pose transform of the joint
+        T_j = state_joints_p[joint_id]
+        r_j = wp.transform_get_translation(T_j)
+        R_X_j = wp.quat_to_matrix(wp.transform_get_rotation(T_j))
 
-    # Retrieve the pose transforms of each body
-    T_B_j = wp.transform_identity()
-    if bid_B > -1:
-        T_B_j = state_bodies_q[bid_B]
-    T_F_j = state_bodies_q[bid_F]
-    r_B_j = wp.transform_get_translation(T_B_j)
-    r_F_j = wp.transform_get_translation(T_F_j)
+        # Retrieve the pose transforms of each body
+        T_B_j = wp.transform_identity()
+        if bid_B > -1:
+            T_B_j = state_bodies_q[bid_B]
+        T_F_j = state_bodies_q[bid_F]
+        r_B_j = wp.transform_get_translation(T_B_j)
+        r_F_j = wp.transform_get_translation(T_F_j)
 
-    if dof_type == JointDoFType.D6:
-        axes = model_joints_d6_axes[joint_id]
-        follower_anchor = wp.transform_point(T_F_j, model_joints_F_r_Fj[joint_id])
-        rel_q = compute_joint_relative_quaternion(
-            T_B_j, T_F_j, model_joints_X_Bj[joint_id], model_joints_X_Fj[joint_id]
-        )
-        reference = d6_angular_reference(axes, model_joints_coords_offset[joint_id], state_joints_q)
-        _, angular = d6_angular_coordinates(axes, rel_q, reference, True)
-        linear = R_X_j @ axes.linear
-        angular = R_X_j @ angular
-        count = axes.linear_count + axes.angular_count
-        JT_B_j = mat66f(0.0)
-        JT_F_j = mat66f(0.0)
-        for column in range(6):
-            axis = int(0)
-            if column < count:
-                axis = d6_dof_axis(axes.linear_count, column)
-            else:
-                axis = d6_locked_axis(axes.linear_count, axes.angular_count, column - count)
-            if axis < 3:
-                direction = wp.vec3f(linear[:, axis])
-                torque_B = wp.cross(follower_anchor - r_B_j, direction)
-                torque_F = wp.cross(follower_anchor - r_F_j, direction)
-                for i in range(3):
-                    JT_B_j[i, column] = -direction[i]
-                    JT_F_j[i, column] = direction[i]
-                    JT_B_j[3 + i, column] = -torque_B[i]
-                    JT_F_j[3 + i, column] = torque_F[i]
-            else:
-                for i in range(3):
-                    JT_B_j[3 + i, column] = -angular[i, axis - 3]
-                    JT_F_j[3 + i, column] = angular[i, axis - 3]
+        if wp.static(has_d6):
+            if dof_type == JointDoFType.D6:
+                axes = model_joints_d6_axes[joint_id]
+                follower_anchor = wp.transform_point(T_F_j, model_joints_F_r_Fj[joint_id])
+                rel_q = compute_joint_relative_quaternion(
+                    T_B_j, T_F_j, model_joints_X_Bj[joint_id], model_joints_X_Fj[joint_id]
+                )
+                reference = d6_angular_reference(axes, model_joints_coords_offset[joint_id], state_joints_q)
+                _, angular = d6_angular_coordinates(axes, rel_q, reference, True)
+                linear = R_X_j @ axes.linear
+                angular = R_X_j @ angular
+                count = axes.linear_count + axes.angular_count
+                JT_B_j = mat66f(0.0)
+                JT_F_j = mat66f(0.0)
+                for column in range(6):
+                    axis = int(0)
+                    if column < count:
+                        axis = d6_dof_axis(axes.linear_count, column)
+                    else:
+                        axis = d6_locked_axis(axes.linear_count, axes.angular_count, column - count)
+                    if axis < 3:
+                        direction = wp.vec3f(linear[:, axis])
+                        torque_B = wp.cross(follower_anchor - r_B_j, direction)
+                        torque_F = wp.cross(follower_anchor - r_F_j, direction)
+                        for i in range(3):
+                            JT_B_j[i, column] = -direction[i]
+                            JT_F_j[i, column] = direction[i]
+                            JT_B_j[3 + i, column] = -torque_B[i]
+                            JT_F_j[3 + i, column] = torque_F[i]
+                    else:
+                        for i in range(3):
+                            JT_B_j[3 + i, column] = -angular[i, axis - 3]
+                            JT_F_j[3 + i, column] = angular[i, axis - 3]
+                return JT_B_j, JT_F_j
 
-    elif dof_type == JointDoFType.FREE:
-        # By Newton's convention, a free joint's wrench (`joint_f`) acts at the child's center of mass,
-        # with world-aligned axes. Since Kamino avoids a conversion, the change of reference point
-        # needs to be taken into account in the Jacobian. The joint velocity (`joint_qd`) is the
-        # child's center-of-mass twist too, but in the parent joint frame (see `com_relative_twist`).
-        JT_F_j = wp.identity(n=6, dtype=wp.float32)
-        JT_B_j = -screw_transform_matrix_from_points(r_F_j, r_B_j)
+        if dof_type == JointDoFType.FREE:
+            # By Newton's convention, a free joint's wrench (`joint_f`) acts at the child's center of mass,
+            # with world-aligned axes. Since Kamino avoids a conversion, the change of reference point
+            # needs to be taken into account in the Jacobian. The joint velocity (`joint_qd`) is the
+            # child's center-of-mass twist too, but in the parent joint frame (see `com_relative_twist`).
+            JT_F_j = wp.identity(n=6, dtype=wp.float32)
+            JT_B_j = -screw_transform_matrix_from_points(r_F_j, r_B_j)
 
-    else:
-        # Compute the wrench matrices
-        # TODO: Since the lever-arm is a relative position, can we just use B_r_Bj and F_r_Fj instead?
-        W_j_B = screw_transform_matrix_from_points(r_j, r_B_j)
-        W_j_F = screw_transform_matrix_from_points(r_j, r_F_j)
-
-        # General case: Compute the effective projector to joint frame and expand to 6D
-        if (
-            dof_type != JointDoFType.UNIVERSAL
-            and dof_type != JointDoFType.GIMBAL
-            and dof_type != JointDoFType.GIMBAL_LEFT_HANDED
-        ):
-            R_X_bar_j = expand6d(R_X_j)
-        # Universal joint: replace R_X_j with the frame of the intermediate body for rotation constraints
-        elif dof_type == JointDoFType.UNIVERSAL:
-            j_q_j = compute_joint_relative_quaternion(
-                T_B_j, T_F_j, model_joints_X_Bj[joint_id], model_joints_X_Fj[joint_id]
-            )
-            R_X_bar_j = concat6d(R_X_j, R_X_j @ universal_intermediary_axes(j_q_j))
-        # Gimbal joint: replace R_X_j with the frame of the reciprocal axes
         else:
-            third_axis_sign = -1.0 if dof_type == JointDoFType.GIMBAL_LEFT_HANDED else 1.0
-            coords_offset = model_joints_coords_offset[joint_id]
-            coords = wp.vec3f(
-                state_joints_q[coords_offset], state_joints_q[coords_offset + 1], state_joints_q[coords_offset + 2]
-            )
-            reciprocal = gimbal_reciprocal_axes(coords, third_axis_sign)
-            R_X_bar_j = concat6d(R_X_j, R_X_j @ reciprocal)
+            # Compute the wrench matrices
+            # TODO: Since the lever-arm is a relative position, can we just use B_r_Bj and F_r_Fj instead?
+            W_j_B = screw_transform_matrix_from_points(r_j, r_B_j)
+            W_j_F = screw_transform_matrix_from_points(r_j, r_F_j)
 
-        # Compute the extended jacobians, i.e. without the selection-matrix multiplication
-        JT_B_j = -W_j_B @ R_X_bar_j  # Reaction is on the Base body body ; (6 x 6)
-        JT_F_j = W_j_F @ R_X_bar_j  # Action is on the Follower body    ; (6 x 6)
+            # General case: Compute the effective projector to joint frame and expand to 6D
+            if (
+                dof_type != JointDoFType.UNIVERSAL
+                and dof_type != JointDoFType.GIMBAL
+                and dof_type != JointDoFType.GIMBAL_LEFT_HANDED
+            ):
+                R_X_bar_j = expand6d(R_X_j)
+            # Universal joint: replace R_X_j with the frame of the intermediate body for rotation constraints
+            elif dof_type == JointDoFType.UNIVERSAL:
+                j_q_j = compute_joint_relative_quaternion(
+                    T_B_j, T_F_j, model_joints_X_Bj[joint_id], model_joints_X_Fj[joint_id]
+                )
+                R_X_bar_j = concat6d(R_X_j, R_X_j @ universal_intermediary_axes(j_q_j))
+            # Gimbal joint: replace R_X_j with the frame of the reciprocal axes
+            else:
+                third_axis_sign = -1.0 if dof_type == JointDoFType.GIMBAL_LEFT_HANDED else 1.0
+                coords_offset = model_joints_coords_offset[joint_id]
+                coords = wp.vec3f(
+                    state_joints_q[coords_offset], state_joints_q[coords_offset + 1], state_joints_q[coords_offset + 2]
+                )
+                reciprocal = gimbal_reciprocal_axes(coords, third_axis_sign)
+                R_X_bar_j = concat6d(R_X_j, R_X_j @ reciprocal)
 
-        if (
-            dof_type == JointDoFType.PRISMATIC
-            or dof_type == JointDoFType.CYLINDRICAL
-            or dof_type == JointDoFType.CARTESIAN
-        ):
-            follower_anchor = wp.transform_point(T_F_j, model_joints_F_r_Fj[joint_id])
-            for k in range(3):
-                direction = wp.vec3f(R_X_j[:, k])
-                torque_B = wp.cross(follower_anchor - r_B_j, direction)
-                torque_F = wp.cross(follower_anchor - r_F_j, direction)
-                for i in range(3):
-                    JT_B_j[3 + i, k] = -torque_B[i]
-                    JT_F_j[3 + i, k] = torque_F[i]
+            # Compute the extended jacobians, i.e. without the selection-matrix multiplication
+            JT_B_j = -W_j_B @ R_X_bar_j  # Reaction is on the Base body body ; (6 x 6)
+            JT_F_j = W_j_F @ R_X_bar_j  # Action is on the Follower body    ; (6 x 6)
 
-        # Rod joint: measure the shear and stretch at the follower anchor, which the anchor separation in
-        # the joint coordinates places away from the joint frame, and replace the angular axes with the
-        # bend and twist strain rates of the discrete rod measure
-        if dof_type == JointDoFType.ROD:
-            coords_offset = model_joints_coords_offset[joint_id]
-            j_r_j = wp.vec3f(
-                state_joints_q[coords_offset], state_joints_q[coords_offset + 1], state_joints_q[coords_offset + 2]
-            )
-            r_Fj = r_j + R_X_j @ j_r_j
-            JT_B_shear_stretch = -screw_transform_matrix_from_points(r_Fj, r_B_j) @ R_X_bar_j
-            JT_F_shear_stretch = screw_transform_matrix_from_points(r_Fj, r_F_j) @ R_X_bar_j
-            q_B_j = wp.transform_get_rotation(T_B_j) * wp.quat_from_matrix(model_joints_X_Bj[joint_id])
-            q_F_j = wp.transform_get_rotation(T_F_j) * wp.quat_from_matrix(model_joints_X_Fj[joint_id])
-            measure = measure_rod_bend_twist_z(q_B_j, q_F_j)
-            J_B_bend_twist = rod_bend_twist_jacobian_z_from_measure(measure, True)
-            J_F_bend_twist = rod_bend_twist_jacobian_z_from_measure(measure, False)
-            for k in range(3):
-                for i in range(6):
-                    JT_B_j[i, k] = JT_B_shear_stretch[i, k]
-                    JT_F_j[i, k] = JT_F_shear_stretch[i, k]
-                for i in range(3):
-                    JT_B_j[i, 3 + k] = 0.0
-                    JT_F_j[i, 3 + k] = 0.0
-                    JT_B_j[3 + i, 3 + k] = J_B_bend_twist[k, i]
-                    JT_F_j[3 + i, 3 + k] = J_F_bend_twist[k, i]
+            if (
+                dof_type == JointDoFType.PRISMATIC
+                or dof_type == JointDoFType.CYLINDRICAL
+                or dof_type == JointDoFType.CARTESIAN
+            ):
+                follower_anchor = wp.transform_point(T_F_j, model_joints_F_r_Fj[joint_id])
+                for k in range(3):
+                    direction = wp.vec3f(R_X_j[:, k])
+                    torque_B = wp.cross(follower_anchor - r_B_j, direction)
+                    torque_F = wp.cross(follower_anchor - r_F_j, direction)
+                    for i in range(3):
+                        JT_B_j[3 + i, k] = -torque_B[i]
+                        JT_F_j[3 + i, k] = torque_F[i]
 
-    return JT_B_j, JT_F_j
+            # Rod joint: measure the shear and stretch at the follower anchor, which the anchor separation in
+            # the joint coordinates places away from the joint frame, and replace the angular axes with the
+            # bend and twist strain rates of the discrete rod measure
+            if dof_type == JointDoFType.ROD:
+                coords_offset = model_joints_coords_offset[joint_id]
+                j_r_j = wp.vec3f(
+                    state_joints_q[coords_offset], state_joints_q[coords_offset + 1], state_joints_q[coords_offset + 2]
+                )
+                r_Fj = r_j + R_X_j @ j_r_j
+                JT_B_shear_stretch = -screw_transform_matrix_from_points(r_Fj, r_B_j) @ R_X_bar_j
+                JT_F_shear_stretch = screw_transform_matrix_from_points(r_Fj, r_F_j) @ R_X_bar_j
+                q_B_j = wp.transform_get_rotation(T_B_j) * wp.quat_from_matrix(model_joints_X_Bj[joint_id])
+                q_F_j = wp.transform_get_rotation(T_F_j) * wp.quat_from_matrix(model_joints_X_Fj[joint_id])
+                measure = measure_rod_bend_twist_z(q_B_j, q_F_j)
+                J_B_bend_twist = rod_bend_twist_jacobian_z_from_measure(measure, True)
+                J_F_bend_twist = rod_bend_twist_jacobian_z_from_measure(measure, False)
+                for k in range(3):
+                    for i in range(6):
+                        JT_B_j[i, k] = JT_B_shear_stretch[i, k]
+                        JT_F_j[i, k] = JT_F_shear_stretch[i, k]
+                    for i in range(3):
+                        JT_B_j[i, 3 + k] = 0.0
+                        JT_F_j[i, 3 + k] = 0.0
+                        JT_B_j[3 + i, 3 + k] = J_B_bend_twist[k, i]
+                        JT_F_j[3 + i, 3 + k] = J_F_bend_twist[k, i]
+
+        return JT_B_j, JT_F_j
+
+    return build_full_joint_jacobian
+
+
+_build_full_joint_jacobian = (
+    _make_build_full_joint_jacobian(False, _JOINT_JACOBIAN_MODULE),
+    _make_build_full_joint_jacobian(True, _D6_JOINT_JACOBIAN_MODULE),
+)
 
 
 def make_store_joint_jacobian_dense_func(axes: Any):
@@ -668,163 +686,169 @@ def compute_joint_relative_quaternion(
 ###
 
 
-@wp.kernel
-def _build_joint_jacobians_dense(
-    # Inputs
-    model_info_bodies_offset: wp.array[wp.int32],
-    model_info_joint_dofs_offset: wp.array[wp.int32],
-    model_info_joint_dynamic_cts_offset: wp.array[wp.int32],
-    model_info_joint_kinematic_cts_offset: wp.array[wp.int32],
-    model_info_joint_friction_cts_offset: wp.array[wp.int32],
-    model_info_joint_effort_cts_offset: wp.array[wp.int32],
-    model_info_joint_dynamic_cts_group_offset: wp.array[wp.int32],
-    model_info_joint_kinematic_cts_group_offset: wp.array[wp.int32],
-    model_info_joint_friction_cts_group_offset: wp.array[wp.int32],
-    model_info_joint_effort_cts_group_offset: wp.array[wp.int32],
-    model_joints_wid: wp.array[wp.int32],
-    model_joints_dof_type: wp.array[wp.int32],
-    model_joints_coords_offset: wp.array[wp.int32],
-    model_joints_dofs_offset: wp.array[wp.int32],
-    model_joints_num_dynamic_cts: wp.array[wp.int32],
-    model_joints_num_kinematic_cts: wp.array[wp.int32],
-    model_joints_num_friction_cts: wp.array[wp.int32],
-    model_joints_num_effort_cts: wp.array[wp.int32],
-    model_joints_dynamic_cts_offset: wp.array[wp.int32],
-    model_joints_kinematic_cts_offset: wp.array[wp.int32],
-    model_joints_friction_cts_offset: wp.array[wp.int32],
-    model_joints_effort_cts_offset: wp.array[wp.int32],
-    model_joints_dynamic_cts_axis: wp.array[wp.int32],
-    model_joints_friction_cts_axis: wp.array[wp.int32],
-    model_joints_effort_cts_axis: wp.array[wp.int32],
-    model_joints_bid_B: wp.array[wp.int32],
-    model_joints_bid_F: wp.array[wp.int32],
-    model_joints_X_Bj: wp.array[wp.mat33f],
-    model_joints_X_Fj: wp.array[wp.mat33f],
-    model_joints_F_r_Fj: wp.array[wp.vec3f],
-    model_joints_d6_axes: wp.array[D6JointAxes],
-    state_joints_p: wp.array[wp.transformf],
-    state_bodies_q: wp.array[wp.transformf],
-    state_joints_q: wp.array[wp.float32],
-    # Outputs
-    jac_cts_data_storage: wp.array2d[wp.float32],
-    jac_dofs_data_storage: wp.array2d[wp.float32],
-):
-    """
-    A kernel to compute the Jacobians (constraints and actuated DoFs) for the joints in a model.
-    """
-    # Retrieve the thread index as the joint index
-    jid = wp.tid()
+def _make_build_joint_jacobians_dense(has_d6: bool, module: str):
+    build_full_joint_jacobian = _build_full_joint_jacobian[has_d6]
 
-    # Retrieve the joint model data
-    wid = model_joints_wid[jid]
-    jac_cts_data = jac_cts_data_storage[wid]
-    jac_dofs_data = jac_dofs_data_storage[wid]
-    dof_type = model_joints_dof_type[jid]
-    bid_B = model_joints_bid_B[jid]
-    bid_F = model_joints_bid_F[jid]
-    dofs_offset = model_joints_dofs_offset[jid]
-    num_dyn_cts = model_joints_num_dynamic_cts[jid]
-    num_kin_cts = model_joints_num_kinematic_cts[jid]
-    num_friction_cts = model_joints_num_friction_cts[jid]
-    num_effort_cts = model_joints_num_effort_cts[jid]
-    dyn_cts_offset = model_joints_dynamic_cts_offset[jid]
-    kin_cts_offset = model_joints_kinematic_cts_offset[jid]
-    friction_cts_offset = model_joints_friction_cts_offset[jid]
-    effort_cts_offset = model_joints_effort_cts_offset[jid]
+    @wp.kernel(module=module)
+    def build_joint_jacobians_dense(
+        # Inputs
+        model_info_bodies_offset: wp.array[wp.int32],
+        model_info_joint_dofs_offset: wp.array[wp.int32],
+        model_info_joint_dynamic_cts_offset: wp.array[wp.int32],
+        model_info_joint_kinematic_cts_offset: wp.array[wp.int32],
+        model_info_joint_friction_cts_offset: wp.array[wp.int32],
+        model_info_joint_effort_cts_offset: wp.array[wp.int32],
+        model_info_joint_dynamic_cts_group_offset: wp.array[wp.int32],
+        model_info_joint_kinematic_cts_group_offset: wp.array[wp.int32],
+        model_info_joint_friction_cts_group_offset: wp.array[wp.int32],
+        model_info_joint_effort_cts_group_offset: wp.array[wp.int32],
+        model_joints_wid: wp.array[wp.int32],
+        model_joints_dof_type: wp.array[wp.int32],
+        model_joints_coords_offset: wp.array[wp.int32],
+        model_joints_dofs_offset: wp.array[wp.int32],
+        model_joints_num_dynamic_cts: wp.array[wp.int32],
+        model_joints_num_kinematic_cts: wp.array[wp.int32],
+        model_joints_num_friction_cts: wp.array[wp.int32],
+        model_joints_num_effort_cts: wp.array[wp.int32],
+        model_joints_dynamic_cts_offset: wp.array[wp.int32],
+        model_joints_kinematic_cts_offset: wp.array[wp.int32],
+        model_joints_friction_cts_offset: wp.array[wp.int32],
+        model_joints_effort_cts_offset: wp.array[wp.int32],
+        model_joints_dynamic_cts_axis: wp.array[wp.int32],
+        model_joints_friction_cts_axis: wp.array[wp.int32],
+        model_joints_effort_cts_axis: wp.array[wp.int32],
+        model_joints_bid_B: wp.array[wp.int32],
+        model_joints_bid_F: wp.array[wp.int32],
+        model_joints_X_Bj: wp.array[wp.mat33f],
+        model_joints_X_Fj: wp.array[wp.mat33f],
+        model_joints_F_r_Fj: wp.array[wp.vec3f],
+        model_joints_d6_axes: wp.array[D6JointAxes],
+        state_joints_p: wp.array[wp.transformf],
+        state_bodies_q: wp.array[wp.transformf],
+        state_joints_q: wp.array[wp.float32],
+        # Outputs
+        jac_cts_data_storage: wp.array2d[wp.float32],
+        jac_dofs_data_storage: wp.array2d[wp.float32],
+    ):
+        """
+        A kernel to compute the Jacobians (constraints and actuated DoFs) for the joints in a model.
+        """
+        # Retrieve the thread index as the joint index
+        jid = wp.tid()
 
-    # Retrieve the number of body DoFs for corresponding world
-    bio = model_info_bodies_offset[wid]
-    nbd = 6 * (model_info_bodies_offset[wid + 1] - bio)
-    jdcgo = model_info_joint_dynamic_cts_group_offset[wid]
-    jkcgo = model_info_joint_kinematic_cts_group_offset[wid]
-    jfcgo = model_info_joint_friction_cts_group_offset[wid]
-    jecgo = model_info_joint_effort_cts_group_offset[wid]
+        # Retrieve the joint model data
+        wid = model_joints_wid[jid]
+        jac_cts_data = jac_cts_data_storage[wid]
+        jac_dofs_data = jac_dofs_data_storage[wid]
+        dof_type = model_joints_dof_type[jid]
+        bid_B = model_joints_bid_B[jid]
+        bid_F = model_joints_bid_F[jid]
+        dofs_offset = model_joints_dofs_offset[jid]
+        num_dyn_cts = model_joints_num_dynamic_cts[jid]
+        num_kin_cts = model_joints_num_kinematic_cts[jid]
+        num_friction_cts = model_joints_num_friction_cts[jid]
+        num_effort_cts = model_joints_num_effort_cts[jid]
+        dyn_cts_offset = model_joints_dynamic_cts_offset[jid]
+        kin_cts_offset = model_joints_kinematic_cts_offset[jid]
+        friction_cts_offset = model_joints_friction_cts_offset[jid]
+        effort_cts_offset = model_joints_effort_cts_offset[jid]
 
-    # Compute local (within-world) offsets for Jacobian matrix indexing
-    dofs_offset_world = dofs_offset - model_info_joint_dofs_offset[wid]
-    dyn_cts_offset_world = dyn_cts_offset - model_info_joint_dynamic_cts_offset[wid]
-    kin_cts_offset_world = kin_cts_offset - model_info_joint_kinematic_cts_offset[wid]
-    friction_cts_offset_world = friction_cts_offset - model_info_joint_friction_cts_offset[wid]
-    effort_cts_offset_world = effort_cts_offset - model_info_joint_effort_cts_offset[wid]
+        # Retrieve the number of body DoFs for corresponding world
+        bio = model_info_bodies_offset[wid]
+        nbd = 6 * (model_info_bodies_offset[wid + 1] - bio)
+        jdcgo = model_info_joint_dynamic_cts_group_offset[wid]
+        jkcgo = model_info_joint_kinematic_cts_group_offset[wid]
+        jfcgo = model_info_joint_friction_cts_group_offset[wid]
+        jecgo = model_info_joint_effort_cts_group_offset[wid]
 
-    # Constraint Jacobian row offsets for this joint
-    J_jdof_row_start = nbd * dofs_offset_world
-    J_jdc_row_start = nbd * (jdcgo + dyn_cts_offset_world)
-    J_jkc_row_start = nbd * (jkcgo + kin_cts_offset_world)
-    J_jfc_row_start = nbd * (jfcgo + friction_cts_offset_world)
-    J_jec_row_start = nbd * (jecgo + effort_cts_offset_world)
+        # Compute local (within-world) offsets for Jacobian matrix indexing
+        dofs_offset_world = dofs_offset - model_info_joint_dofs_offset[wid]
+        dyn_cts_offset_world = dyn_cts_offset - model_info_joint_dynamic_cts_offset[wid]
+        kin_cts_offset_world = kin_cts_offset - model_info_joint_kinematic_cts_offset[wid]
+        friction_cts_offset_world = friction_cts_offset - model_info_joint_friction_cts_offset[wid]
+        effort_cts_offset_world = effort_cts_offset - model_info_joint_effort_cts_offset[wid]
 
-    # Compute the full jacobians, i.e. without the selection-matrix multiplication
-    JT_B_j, JT_F_j = build_full_joint_jacobian(
-        jid,
-        dof_type,
-        bid_B,
-        bid_F,
-        model_joints_X_Bj,
-        model_joints_X_Fj,
-        model_joints_F_r_Fj,
-        model_joints_d6_axes,
-        model_joints_coords_offset,
-        state_joints_p,
-        state_bodies_q,
-        state_joints_q,
-    )
+        # Constraint Jacobian row offsets for this joint
+        J_jdof_row_start = nbd * dofs_offset_world
+        J_jdc_row_start = nbd * (jdcgo + dyn_cts_offset_world)
+        J_jkc_row_start = nbd * (jkcgo + kin_cts_offset_world)
+        J_jfc_row_start = nbd * (jfcgo + friction_cts_offset_world)
+        J_jec_row_start = nbd * (jecgo + effort_cts_offset_world)
 
-    # Store joint dynamic constraint jacobians if applicable
-    # NOTE: We use the extraction method for DoFs since dynamic constraints are in DoF-space
-    if num_dyn_cts > 0:
-        for row in range(num_dyn_cts):
-            axis = model_joints_dynamic_cts_axis[dyn_cts_offset + row]
-            J_row_offset = J_jdc_row_start + nbd * row
-            store_joint_dof_jacobian_dense(
-                dof_type, axis, J_row_offset, bio, bid_B, bid_F, JT_B_j, JT_F_j, jac_cts_data
-            )
-
-    # Store joint kinematic constraint jacobians
-    if dof_type == JointDoFType.D6:
-        count = model_joints_dofs_offset[jid + 1] - dofs_offset
-        for row in range(num_kin_cts):
-            store_joint_dof_jacobian_dense(
-                dof_type, count + row, J_jkc_row_start + nbd * row, bio, bid_B, bid_F, JT_B_j, JT_F_j, jac_cts_data
-            )
-        for row in range(count):
-            store_joint_dof_jacobian_dense(
-                dof_type, row, J_jdof_row_start + nbd * row, bio, bid_B, bid_F, JT_B_j, JT_F_j, jac_dofs_data
-            )
-    elif num_kin_cts > 0:
-        store_joint_cts_jacobian_dense(
+        # Compute the full jacobians, i.e. without the selection-matrix multiplication
+        JT_B_j, JT_F_j = build_full_joint_jacobian(
+            jid,
             dof_type,
-            J_jkc_row_start,
-            nbd,
-            bio,
             bid_B,
             bid_F,
-            JT_B_j,
-            JT_F_j,
-            jac_cts_data,
+            model_joints_X_Bj,
+            model_joints_X_Fj,
+            model_joints_F_r_Fj,
+            model_joints_d6_axes,
+            model_joints_coords_offset,
+            state_joints_p,
+            state_bodies_q,
+            state_joints_q,
         )
 
-    # Friction rows use the DoF-direction Jacobian.
-    if num_friction_cts > 0:
-        for row in range(num_friction_cts):
-            axis = model_joints_friction_cts_axis[friction_cts_offset + row]
-            J_row_offset = J_jfc_row_start + nbd * row
-            store_joint_dof_jacobian_dense(
-                dof_type, axis, J_row_offset, bio, bid_B, bid_F, JT_B_j, JT_F_j, jac_cts_data
-            )
-    if num_effort_cts > 0:
-        for row in range(num_effort_cts):
-            axis = model_joints_effort_cts_axis[effort_cts_offset + row]
-            J_row_offset = J_jec_row_start + nbd * row
-            store_joint_dof_jacobian_dense(
-                dof_type, axis, J_row_offset, bio, bid_B, bid_F, JT_B_j, JT_F_j, jac_cts_data
+        # Store joint dynamic constraint jacobians if applicable
+        # NOTE: We use the extraction method for DoFs since dynamic constraints are in DoF-space
+        if num_dyn_cts > 0:
+            for row in range(num_dyn_cts):
+                axis = model_joints_dynamic_cts_axis[dyn_cts_offset + row]
+                J_row_offset = J_jdc_row_start + nbd * row
+                store_joint_dof_jacobian_dense(
+                    dof_type, axis, J_row_offset, bio, bid_B, bid_F, JT_B_j, JT_F_j, jac_cts_data
+                )
+
+        # Store joint kinematic constraint jacobians
+        is_d6 = wp.static(has_d6) and dof_type == JointDoFType.D6
+        if is_d6:
+            count = model_joints_dofs_offset[jid + 1] - dofs_offset
+            for row in range(num_kin_cts):
+                store_joint_dof_jacobian_dense(
+                    dof_type, count + row, J_jkc_row_start + nbd * row, bio, bid_B, bid_F, JT_B_j, JT_F_j, jac_cts_data
+                )
+            for row in range(count):
+                store_joint_dof_jacobian_dense(
+                    dof_type, row, J_jdof_row_start + nbd * row, bio, bid_B, bid_F, JT_B_j, JT_F_j, jac_dofs_data
+                )
+        elif num_kin_cts > 0:
+            store_joint_cts_jacobian_dense(
+                dof_type,
+                J_jkc_row_start,
+                nbd,
+                bio,
+                bid_B,
+                bid_F,
+                JT_B_j,
+                JT_F_j,
+                jac_cts_data,
             )
 
-    # Store the actuation Jacobian block if the joint is actuated
-    if dof_type != JointDoFType.D6:
-        store_joint_dofs_jacobian_dense(
-            dof_type, J_jdof_row_start, nbd, bio, bid_B, bid_F, JT_B_j, JT_F_j, jac_dofs_data
-        )
+        # Friction rows use the DoF-direction Jacobian.
+        if num_friction_cts > 0:
+            for row in range(num_friction_cts):
+                axis = model_joints_friction_cts_axis[friction_cts_offset + row]
+                J_row_offset = J_jfc_row_start + nbd * row
+                store_joint_dof_jacobian_dense(
+                    dof_type, axis, J_row_offset, bio, bid_B, bid_F, JT_B_j, JT_F_j, jac_cts_data
+                )
+        if num_effort_cts > 0:
+            for row in range(num_effort_cts):
+                axis = model_joints_effort_cts_axis[effort_cts_offset + row]
+                J_row_offset = J_jec_row_start + nbd * row
+                store_joint_dof_jacobian_dense(
+                    dof_type, axis, J_row_offset, bio, bid_B, bid_F, JT_B_j, JT_F_j, jac_cts_data
+                )
+
+        # Store the actuation Jacobian block if the joint is actuated
+        if not is_d6:
+            store_joint_dofs_jacobian_dense(
+                dof_type, J_jdof_row_start, nbd, bio, bid_B, bid_F, JT_B_j, JT_F_j, jac_dofs_data
+            )
+
+    return build_joint_jacobians_dense
 
 
 @wp.kernel
@@ -847,129 +871,161 @@ def _configure_jacobians_sparse(
     )
 
 
-@wp.kernel
-def _build_joint_jacobians_sparse(
-    # Inputs
-    model_joints_dof_type: wp.array[wp.int32],
-    model_joints_coords_offset: wp.array[wp.int32],
-    model_joints_num_dynamic_cts: wp.array[wp.int32],
-    model_joints_num_kinematic_cts: wp.array[wp.int32],
-    model_joints_num_friction_cts: wp.array[wp.int32],
-    model_joints_num_effort_cts: wp.array[wp.int32],
-    model_joints_bid_B: wp.array[wp.int32],
-    model_joints_bid_F: wp.array[wp.int32],
-    model_joints_X_Bj: wp.array[wp.mat33f],
-    model_joints_X_Fj: wp.array[wp.mat33f],
-    model_joints_F_r_Fj: wp.array[wp.vec3f],
-    model_joints_d6_axes: wp.array[D6JointAxes],
-    model_joints_dynamic_cts_offset: wp.array[wp.int32],
-    model_joints_friction_cts_offset: wp.array[wp.int32],
-    model_joints_effort_cts_offset: wp.array[wp.int32],
-    model_joints_dynamic_cts_axis: wp.array[wp.int32],
-    model_joints_friction_cts_axis: wp.array[wp.int32],
-    model_joints_effort_cts_axis: wp.array[wp.int32],
-    state_joints_p: wp.array[wp.transformf],
-    state_bodies_q: wp.array[wp.transformf],
-    state_joints_q: wp.array[wp.float32],
-    jacobian_cts_nzb_offsets: wp.array[wp.int32],
-    jacobian_dofs_nzb_offsets: wp.array[wp.int32],
-    # Outputs
-    jacobian_cts_nzb_values: wp.array[vec6f],
-    jacobian_dofs_nzb_values: wp.array[vec6f],
-):
-    """
-    A kernel to compute the Jacobians (constraints and actuated DoFs) for the joints in a model.
-    """
-    # Retrieve the thread index as the joint index
-    jid = wp.tid()
+def _make_build_joint_jacobians_sparse(has_d6: bool, module: str):
+    build_full_joint_jacobian = _build_full_joint_jacobian[has_d6]
 
-    # Retrieve the joint model data
-    dof_type = model_joints_dof_type[jid]
-    num_dyn_cts = model_joints_num_dynamic_cts[jid]
-    num_kin_cts = model_joints_num_kinematic_cts[jid]
-    num_friction_cts = model_joints_num_friction_cts[jid]
-    num_effort_cts = model_joints_num_effort_cts[jid]
-    bid_B = model_joints_bid_B[jid]
-    bid_F = model_joints_bid_F[jid]
+    @wp.kernel(module=module)
+    def build_joint_jacobians_sparse(
+        # Inputs
+        model_joints_dof_type: wp.array[wp.int32],
+        model_joints_coords_offset: wp.array[wp.int32],
+        model_joints_num_dynamic_cts: wp.array[wp.int32],
+        model_joints_num_kinematic_cts: wp.array[wp.int32],
+        model_joints_num_friction_cts: wp.array[wp.int32],
+        model_joints_num_effort_cts: wp.array[wp.int32],
+        model_joints_bid_B: wp.array[wp.int32],
+        model_joints_bid_F: wp.array[wp.int32],
+        model_joints_X_Bj: wp.array[wp.mat33f],
+        model_joints_X_Fj: wp.array[wp.mat33f],
+        model_joints_F_r_Fj: wp.array[wp.vec3f],
+        model_joints_d6_axes: wp.array[D6JointAxes],
+        model_joints_dynamic_cts_offset: wp.array[wp.int32],
+        model_joints_friction_cts_offset: wp.array[wp.int32],
+        model_joints_effort_cts_offset: wp.array[wp.int32],
+        model_joints_dynamic_cts_axis: wp.array[wp.int32],
+        model_joints_friction_cts_axis: wp.array[wp.int32],
+        model_joints_effort_cts_axis: wp.array[wp.int32],
+        state_joints_p: wp.array[wp.transformf],
+        state_bodies_q: wp.array[wp.transformf],
+        state_joints_q: wp.array[wp.float32],
+        jacobian_cts_nzb_offsets: wp.array[wp.int32],
+        jacobian_dofs_nzb_offsets: wp.array[wp.int32],
+        # Outputs
+        jacobian_cts_nzb_values: wp.array[vec6f],
+        jacobian_dofs_nzb_values: wp.array[vec6f],
+    ):
+        """
+        A kernel to compute the Jacobians (constraints and actuated DoFs) for the joints in a model.
+        """
+        # Retrieve the thread index as the joint index
+        jid = wp.tid()
 
-    # Compute the full jacobians, i.e. without the selection-matrix multiplication
-    JT_B_j, JT_F_j = build_full_joint_jacobian(
-        jid,
-        dof_type,
-        bid_B,
-        bid_F,
-        model_joints_X_Bj,
-        model_joints_X_Fj,
-        model_joints_F_r_Fj,
-        model_joints_d6_axes,
-        model_joints_coords_offset,
-        state_joints_p,
-        state_bodies_q,
-        state_joints_q,
-    )
+        # Retrieve the joint model data
+        dof_type = model_joints_dof_type[jid]
+        num_dyn_cts = model_joints_num_dynamic_cts[jid]
+        num_kin_cts = model_joints_num_kinematic_cts[jid]
+        num_friction_cts = model_joints_num_friction_cts[jid]
+        num_effort_cts = model_joints_num_effort_cts[jid]
+        bid_B = model_joints_bid_B[jid]
+        bid_F = model_joints_bid_F[jid]
 
-    is_binary = bid_B > -1
-    nzb_offset = jacobian_cts_nzb_offsets[jid]
-    nzb_advance = 2 if is_binary else 1
-
-    # Store joint dynamic constraint jacobians if applicable
-    # NOTE: We use the extraction method for DoFs since dynamic constraints are in DoF-space
-    if num_dyn_cts > 0:
-        for row in range(num_dyn_cts):
-            axis = model_joints_dynamic_cts_axis[model_joints_dynamic_cts_offset[jid] + row]
-            store_joint_dof_jacobian_sparse(
-                dof_type, axis, is_binary, JT_B_j, JT_F_j, nzb_offset + row, num_dyn_cts, jacobian_cts_nzb_values
-            )
-        nzb_offset += num_dyn_cts * nzb_advance
-
-    if dof_type == JointDoFType.D6:
-        axes = model_joints_d6_axes[jid]
-        count = axes.linear_count + axes.angular_count
-        for row in range(num_kin_cts):
-            store_joint_dof_jacobian_sparse(
-                dof_type, count + row, is_binary, JT_B_j, JT_F_j, nzb_offset + row, num_kin_cts, jacobian_cts_nzb_values
-            )
-        dofs_start = jacobian_dofs_nzb_offsets[jid]
-        for row in range(count):
-            store_joint_dof_jacobian_sparse(
-                dof_type, row, is_binary, JT_B_j, JT_F_j, dofs_start + row, count, jacobian_dofs_nzb_values
-            )
-    elif num_kin_cts > 0:
-        store_joint_cts_jacobian_sparse(
+        # Compute the full jacobians, i.e. without the selection-matrix multiplication
+        JT_B_j, JT_F_j = build_full_joint_jacobian(
+            jid,
             dof_type,
-            is_binary,
-            JT_B_j,
-            JT_F_j,
-            nzb_offset,
-            jacobian_cts_nzb_values,
+            bid_B,
+            bid_F,
+            model_joints_X_Bj,
+            model_joints_X_Fj,
+            model_joints_F_r_Fj,
+            model_joints_d6_axes,
+            model_joints_coords_offset,
+            state_joints_p,
+            state_bodies_q,
+            state_joints_q,
         )
-    nzb_offset += num_kin_cts * nzb_advance
 
-    if num_friction_cts > 0:
-        for row in range(num_friction_cts):
-            axis = model_joints_friction_cts_axis[model_joints_friction_cts_offset[jid] + row]
-            store_joint_dof_jacobian_sparse(
-                dof_type, axis, is_binary, JT_B_j, JT_F_j, nzb_offset + row, num_friction_cts, jacobian_cts_nzb_values
+        is_binary = bid_B > -1
+        nzb_offset = jacobian_cts_nzb_offsets[jid]
+        nzb_advance = 2 if is_binary else 1
+
+        # Store joint dynamic constraint jacobians if applicable
+        # NOTE: We use the extraction method for DoFs since dynamic constraints are in DoF-space
+        if num_dyn_cts > 0:
+            for row in range(num_dyn_cts):
+                axis = model_joints_dynamic_cts_axis[model_joints_dynamic_cts_offset[jid] + row]
+                store_joint_dof_jacobian_sparse(
+                    dof_type, axis, is_binary, JT_B_j, JT_F_j, nzb_offset + row, num_dyn_cts, jacobian_cts_nzb_values
+                )
+            nzb_offset += num_dyn_cts * nzb_advance
+
+        is_d6 = wp.static(has_d6) and dof_type == JointDoFType.D6
+        if is_d6:
+            axes = model_joints_d6_axes[jid]
+            count = axes.linear_count + axes.angular_count
+            for row in range(num_kin_cts):
+                store_joint_dof_jacobian_sparse(
+                    dof_type,
+                    count + row,
+                    is_binary,
+                    JT_B_j,
+                    JT_F_j,
+                    nzb_offset + row,
+                    num_kin_cts,
+                    jacobian_cts_nzb_values,
+                )
+            dofs_start = jacobian_dofs_nzb_offsets[jid]
+            for row in range(count):
+                store_joint_dof_jacobian_sparse(
+                    dof_type, row, is_binary, JT_B_j, JT_F_j, dofs_start + row, count, jacobian_dofs_nzb_values
+                )
+        elif num_kin_cts > 0:
+            store_joint_cts_jacobian_sparse(
+                dof_type,
+                is_binary,
+                JT_B_j,
+                JT_F_j,
+                nzb_offset,
+                jacobian_cts_nzb_values,
             )
-        nzb_offset += num_friction_cts * nzb_advance
+        nzb_offset += num_kin_cts * nzb_advance
 
-    if num_effort_cts > 0:
-        for row in range(num_effort_cts):
-            axis = model_joints_effort_cts_axis[model_joints_effort_cts_offset[jid] + row]
-            store_joint_dof_jacobian_sparse(
-                dof_type, axis, is_binary, JT_B_j, JT_F_j, nzb_offset + row, num_effort_cts, jacobian_cts_nzb_values
+        if num_friction_cts > 0:
+            for row in range(num_friction_cts):
+                axis = model_joints_friction_cts_axis[model_joints_friction_cts_offset[jid] + row]
+                store_joint_dof_jacobian_sparse(
+                    dof_type,
+                    axis,
+                    is_binary,
+                    JT_B_j,
+                    JT_F_j,
+                    nzb_offset + row,
+                    num_friction_cts,
+                    jacobian_cts_nzb_values,
+                )
+            nzb_offset += num_friction_cts * nzb_advance
+
+        if num_effort_cts > 0:
+            for row in range(num_effort_cts):
+                axis = model_joints_effort_cts_axis[model_joints_effort_cts_offset[jid] + row]
+                store_joint_dof_jacobian_sparse(
+                    dof_type, axis, is_binary, JT_B_j, JT_F_j, nzb_offset + row, num_effort_cts, jacobian_cts_nzb_values
+                )
+
+        # Store the actuation Jacobian block if the joint is actuated
+        if not is_d6:
+            store_joint_dofs_jacobian_sparse(
+                dof_type,
+                is_binary,
+                JT_B_j,
+                JT_F_j,
+                jacobian_dofs_nzb_offsets[jid],
+                jacobian_dofs_nzb_values,
             )
 
-    # Store the actuation Jacobian block if the joint is actuated
-    if dof_type != JointDoFType.D6:
-        store_joint_dofs_jacobian_sparse(
-            dof_type,
-            is_binary,
-            JT_B_j,
-            JT_F_j,
-            jacobian_dofs_nzb_offsets[jid],
-            jacobian_dofs_nzb_values,
-        )
+    return build_joint_jacobians_sparse
+
+
+# Conversion allocates D6 axis storage only for models with at least one D6
+# joint. Select the variant from that host-side shape at launch.
+_build_joint_jacobians_dense = (
+    _make_build_joint_jacobians_dense(False, _JOINT_JACOBIAN_MODULE),
+    _make_build_joint_jacobians_dense(True, _D6_JOINT_JACOBIAN_MODULE),
+)
+_build_joint_jacobians_sparse = (
+    _make_build_joint_jacobians_sparse(False, _JOINT_JACOBIAN_MODULE),
+    _make_build_joint_jacobians_sparse(True, _D6_JOINT_JACOBIAN_MODULE),
+)
 
 
 @wp.kernel
@@ -1699,8 +1755,9 @@ class DenseSystemJacobians:
 
         # Build the joint constraints and actuation Jacobians
         if model.size.sum_of_num_joints > 0:
+            has_d6 = model.joints.d6_axes.shape[0] > 0
             wp.launch(
-                _build_joint_jacobians_dense,
+                _build_joint_jacobians_dense[has_d6],
                 dim=model.size.sum_of_num_joints,
                 inputs=[
                     # Inputs:
@@ -2149,8 +2206,9 @@ class SparseSystemJacobians:
 
         # Build the joint constraints and actuation Jacobians
         if model.size.sum_of_num_joints > 0:
+            has_d6 = model.joints.d6_axes.shape[0] > 0
             wp.launch(
-                _build_joint_jacobians_sparse,
+                _build_joint_jacobians_sparse[has_d6],
                 dim=model.size.sum_of_num_joints,
                 inputs=[
                     # Inputs:
