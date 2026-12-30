@@ -11067,22 +11067,34 @@ def _step_particles(model, solver, steps: int, dt: float) -> np.ndarray:
 
 
 def test_triangle_aerodynamics_normal_motion(test, device):
-    """Drag and lift decelerate a triangle moving along its normal by the semi-implicit model's amounts."""
+    """Implicit drag and lift decelerate a triangle moving along its normal."""
     dt = 1.0e-3
     speed = 2.0
     area = 0.5
     k_drag, k_lift = 0.4, 0.3
-    for drag, lift, force_z in (
-        (k_drag, 0.0, k_drag * area * speed * speed),
-        (0.0, k_lift, k_lift * area * 0.5 * math.pi * speed * speed),
-        (k_drag, k_lift, (k_drag + 0.5 * math.pi * k_lift) * area * speed * speed),
+    for drag, lift, damping in (
+        (k_drag, 0.0, k_drag * area * speed),
+        (0.0, k_lift, k_lift * area * 0.5 * math.pi * speed),
+        (k_drag, k_lift, (k_drag + 0.5 * math.pi * k_lift) * area * speed),
     ):
         model = _aerodynamic_triangle_model(device, drag, lift, (0.0, 0.0, -speed))
-        qd = _step_particles(model, newton.solvers.SolverVBD(model), 1, dt)
+        qd = _step_particles(model, newton.solvers.SolverVBD(model, iterations=20), 1, dt)
         mass = model.particle_mass.numpy()
         expected = np.zeros((3, 3))
-        expected[:, 2] = -speed + force_z / mass * dt
+        expected[:, 2] = -speed / (1.0 + dt * damping / mass)
         np.testing.assert_allclose(qd, expected, rtol=0.0, atol=1.0e-5)
+
+
+def test_triangle_aerodynamics_strong_drag(test, device):
+    """Strong drag at a large time step slows the triangle without reversing its velocity."""
+    dt = 1.0e-2
+    model = _aerodynamic_triangle_model(device, 30.0, 0.0, (0.0, 0.0, 10.0))
+    mass = model.particle_mass.numpy()
+    qd = _step_particles(model, newton.solvers.SolverVBD(model, iterations=10), 1, dt)
+    expected = 10.0 / (1.0 + dt * 30.0 * 0.5 * 10.0 / mass)
+    test.assertTrue(np.all(qd[:, 2] > 0.0))
+    test.assertTrue(np.all(qd[:, 2] < 10.0))
+    np.testing.assert_allclose(qd[:, 2], expected, rtol=0.0, atol=1.0e-3)
 
 
 def test_triangle_aerodynamics_edge_on_and_disabled(test, device):
@@ -11095,21 +11107,24 @@ def test_triangle_aerodynamics_edge_on_and_disabled(test, device):
 
     disabled = _aerodynamic_triangle_model(device, 0.0, 0.0, (0.3, 0.2, -2.0))
     solver = newton.solvers.SolverVBD(disabled)
-    test.assertIsNone(solver.particle_aerodynamic_forces)
+    test.assertIsNone(solver.triangle_aerodynamic_damping)
     np.testing.assert_allclose(_step_particles(disabled, solver, 10, dt), [[0.3, 0.2, -2.0]] * 3, atol=1.0e-4)
 
 
 def test_triangle_aerodynamics_match_semi_implicit(test, device):
-    """With no elastic forces, VBD follows SolverSemiImplicit's lift and drag for an oblique tilted triangle."""
-    dt = 1.0e-2
+    """VBD approaches SolverSemiImplicit's lift and drag as the time step decreases."""
     rot = wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 1.0, 0.0)), 0.6)
     velocity = (0.8, -0.3, -1.5)
-    results = []
-    for solver_type in (newton.solvers.SolverVBD, newton.solvers.SolverSemiImplicit):
-        model = _aerodynamic_triangle_model(device, 2.0, 1.5, velocity, rot=rot)
-        results.append(_step_particles(model, solver_type(model), 10, dt))
-    test.assertGreater(np.abs(results[1] - np.array(velocity)).max(), 0.3)
-    np.testing.assert_allclose(results[0], results[1], rtol=0.0, atol=1.0e-3)
+    errors = []
+    for steps in (10, 40):
+        results = []
+        for solver_type in (newton.solvers.SolverVBD, newton.solvers.SolverSemiImplicit):
+            model = _aerodynamic_triangle_model(device, 2.0, 1.5, velocity, rot=rot)
+            results.append(_step_particles(model, solver_type(model), steps, 0.1 / steps))
+        test.assertGreater(np.abs(results[1] - np.array(velocity)).max(), 0.3)
+        errors.append(float(np.abs(results[0] - results[1]).max()))
+    test.assertLess(errors[1], errors[0])
+    test.assertLess(errors[1], 1.0e-2)
 
 
 def test_triangle_aerodynamics_kinematic_vertex(test, device):
@@ -11149,8 +11164,8 @@ def test_triangle_aerodynamics_kinematic_vertex(test, device):
             state_0, state_1 = state_1, state_0
         results.append((state_0.particle_q.numpy(), state_0.particle_qd.numpy()))
     test.assertGreater(np.abs(results[1][1][1:] - np.array([0.0, 0.0, -1.0])).max(), 1.0e-3)
-    np.testing.assert_allclose(results[0][0], results[1][0], rtol=0.0, atol=1.0e-4)
-    np.testing.assert_allclose(results[0][1], results[1][1], rtol=0.0, atol=1.0e-4)
+    np.testing.assert_allclose(results[0][0], results[1][0], rtol=0.0, atol=5.0e-4)
+    np.testing.assert_allclose(results[0][1], results[1][1], rtol=0.0, atol=1.5e-2)
 
 
 class TestVBDTriangleAerodynamics(unittest.TestCase):
@@ -11159,6 +11174,7 @@ class TestVBDTriangleAerodynamics(unittest.TestCase):
 
 for _name, _func in (
     ("test_triangle_aerodynamics_normal_motion", test_triangle_aerodynamics_normal_motion),
+    ("test_triangle_aerodynamics_strong_drag", test_triangle_aerodynamics_strong_drag),
     ("test_triangle_aerodynamics_edge_on_and_disabled", test_triangle_aerodynamics_edge_on_and_disabled),
     ("test_triangle_aerodynamics_match_semi_implicit", test_triangle_aerodynamics_match_semi_implicit),
     ("test_triangle_aerodynamics_kinematic_vertex", test_triangle_aerodynamics_kinematic_vertex),
