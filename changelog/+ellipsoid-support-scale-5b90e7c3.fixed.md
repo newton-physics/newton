@@ -1,0 +1,1 @@
+Fix overlapping ellipsoids reporting no contact, or a contact with a zero normal and zero depth, so that no force pushed them apart. Small ellipsoids that overlap other convex shapes were also affected.

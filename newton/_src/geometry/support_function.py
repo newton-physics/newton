@@ -672,21 +672,19 @@ def support_map(geom: GenericShapeData, direction: wp.vec3, data_provider: Any) 
         a = geom.scale[0]
         b = geom.scale[1]
         c = geom.scale[2]
-        dir_len_sq = wp.length_sq(direction)
-        if dir_len_sq > eps:
-            adx = a * direction[0]
-            bdy = b * direction[1]
-            cdz = c * direction[2]
-            denom_sq = adx * adx + bdy * bdy + cdz * cdz
-            if denom_sq > eps:
-                inv_denom = _support_rsqrt_rn(denom_sq)
-                result = wp.vec3(
-                    (a * a) * direction[0] * inv_denom,
-                    (b * b) * direction[1] * inv_denom,
-                    (c * c) * direction[2] * inv_denom,
-                )
-            else:
-                result = wp.vec3(a, 0.0, 0.0)
+        adx = a * direction[0]
+        bdy = b * direction[1]
+        cdz = c * direction[2]
+        denom_sq = adx * adx + bdy * bdy + cdz * cdz
+        # MPR queries unnormalized portal normals that shrink with the portal and the shape,
+        # so only an exact zero selects the fallback point.
+        if denom_sq > 0.0:
+            inv_denom = _support_rsqrt_rn(denom_sq)
+            result = wp.vec3(
+                (a * a) * direction[0] * inv_denom,
+                (b * b) * direction[1] * inv_denom,
+                (c * c) * direction[2] * inv_denom,
+            )
         else:
             result = wp.vec3(a, 0.0, 0.0)
 
