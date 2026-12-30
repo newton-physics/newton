@@ -137,7 +137,7 @@ class Collision:
         body_qd_0: wp.array[wp.spatial_vector],
         particle_q: wp.array[wp.vec3],
         particle_forces: wp.array[wp.vec3],
-        particle_q_prev: wp.array[wp.vec3],
+        particle_displacement: wp.array[wp.vec3],
         particle_stiff: wp.array[wp.vec3] = None,
         *,
         include_body_contacts: bool = True,
@@ -156,7 +156,7 @@ class Collision:
             body_qd_0: Current body velocities used when collider poses are held fixed.
             particle_q: Current position
             particle_forces: Output array for computed contact forces.
-            particle_q_prev: Previous positions for velocity-based damping.
+            particle_displacement: Particle motion since the start of the step for friction and damping.
             particle_stiff: Optional stiffness array for particles.
             include_body_contacts: Include the legacy particle-only response when
                 rigid contacts are not assembled by the shared solver.
@@ -223,7 +223,7 @@ class Collision:
             body_q_1,
             body_qd_0,
             particle_q,
-            particle_q_prev,
+            particle_displacement,
             particle_forces,
             self.contact_hessian_diags,
         )
@@ -236,7 +236,7 @@ class Collision:
         body_q_1: wp.array[wp.transform],
         body_qd_0: wp.array[wp.spatial_vector],
         particle_q: wp.array[wp.vec3],
-        particle_q_prev: wp.array[wp.vec3],
+        particle_displacement: wp.array[wp.vec3],
         particle_forces: wp.array[wp.vec3] | None,
         particle_hessians: wp.array[wp.mat33] | None,
         *,
@@ -252,7 +252,7 @@ class Collision:
             dim=min(self.body_contact_max, contacts.soft_contact_max),
             inputs=[
                 dt,
-                particle_q_prev,
+                particle_displacement,
                 particle_q,
                 # body-particle contact
                 self.model.soft_contact_ke,
