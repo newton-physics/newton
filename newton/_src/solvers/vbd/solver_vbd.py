@@ -316,6 +316,32 @@ _SCENE_ATTRIBUTES = {
 }
 
 
+def _launch_rigid_color(
+    commands: dict[tuple[wp.Kernel, int], wp.Launch] | None,
+    color: int,
+    *,
+    kernel: wp.Kernel,
+    dim: int,
+    inputs: list,
+    outputs: list,
+    block_dim: int,
+    device: wp.Device,
+) -> None:
+    """Reuse the packed arguments of a color kernel across sweeps of one eager step."""
+    if commands is None:
+        wp.launch(kernel, dim, inputs=inputs, outputs=outputs, block_dim=block_dim, device=device)
+        return
+
+    key = (kernel, color)
+    command = commands.get(key)
+    if command is None:
+        command = wp.launch(
+            kernel, dim, inputs=inputs, outputs=outputs, block_dim=block_dim, device=device, record_cmd=True
+        )
+        commands[key] = command
+    command.launch()
+
+
 def _select_rigid_block_dim(launch_dim: int, device: wp.Device) -> int:
     """Expose more blocks on small rigid launches, allowing sub-warp blocks.
 
@@ -3180,6 +3206,17 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             residual_history = observables.solver_residual_history
             residual_history.zero_()
 
+        # Pack invariant rigid kernel arguments once per color. Keep commands local to this
+        # step so a new state, contact buffer, control or timestep always gets fresh bindings.
+        color_commands = None
+        if (
+            self._integrates_rigid_bodies
+            and self.iterations > 1
+            and not self.device.is_capturing
+            and self.device.runtime.tape is None
+        ):
+            color_commands = {}
+
         for iter_num in range(self.iterations):
             rigid_due = self.collision_pipeline is not None and self._rigid_collision_is_due(iter_num)
             soft_due = self.particle_enable_self_contact and self._self_contact_is_due(iter_num)
@@ -3209,7 +3246,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             self._rigid_contact_sweep = iter_num
             if 1 <= iter_num <= 3:
                 self._refresh_rigid_contact_normal_weight(state_in, contacts, dt)
-            self._solve_rigid_body_iteration(state_in, control, contacts, dt, residual_out)
+            if rigid_due and color_commands is not None:
+                color_commands.clear()
+            self._solve_rigid_body_iteration(state_in, control, contacts, dt, residual_out, color_commands)
             self._solve_particle_iteration(state_in, state_out, contacts, dt, residual_out)
             if self.model.attachment_particle_body_count > 0:
                 wp.launch(
@@ -5133,6 +5172,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         contacts: Contacts | None,
         dt: float,
         world_residual: wp.array[float] | None = None,
+        color_commands: dict[tuple[wp.Kernel, int], wp.Launch] | None = None,
     ):
         """Solve one rigid-body VBD iteration (per-iteration phase).
 
@@ -5153,12 +5193,14 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 state_in.particle_q,
                 state_in.body_q,
             )
-            if contacts is not None
+            if model.particle_count > 0 and contacts is not None
             else None
         )
         # Zero out forces and hessians
         self._body_contact_scratch.zero_()
 
+        # The tracking policy is shared by all colors and the subsequent dual update.
+        track_applied = self.rigid_contact_history or self._rigid_contact_sweep < 3
         body_color_groups = model.body_color_groups
 
         # Gauss-Seidel-style per-color updates
@@ -5263,9 +5305,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
 
             # Accumulate body-body (rigid-rigid) contact forces and Hessians on bodies (per-body, per-color)
             if contacts is not None and model.shape_count > 0:
-                # Without contact history: the first three sweeps. With it: every sweep.
-                track_applied = self.rigid_contact_history or self._rigid_contact_sweep < 3
-                wp.launch(
+                _launch_rigid_color(
+                    color_commands,
+                    color,
                     kernel=create_accumulate_body_body_contacts_per_body(track_applied),
                     dim=color_group.size * _NUM_CONTACT_THREADS_PER_BODY,
                     inputs=[
@@ -5317,7 +5359,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     device=self.device,
                 )
 
-            wp.launch(
+            # A refresh changes a scalar input, and each residual view has its own output.
+            _launch_rigid_color(
+                color_commands if not refresh_contact_angular_conditioning and world_residual is None else None,
+                color,
                 kernel=self._solve_rigid_body_kernel,
                 inputs=[
                     dt,
@@ -5422,8 +5467,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             )
 
         if contacts is not None and contacts.rigid_contact_max > 0 and model.shape_count > 0:
-            # Without contact history: the first three sweeps. With it: every sweep.
-            track_applied = self.rigid_contact_history or self._rigid_contact_sweep < 3
             track_support_changes = (
                 self._rigid_contact_sweep < 3
                 and self._rigid_contact_sweep + 1 < self.iterations

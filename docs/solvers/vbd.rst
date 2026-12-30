@@ -1014,7 +1014,10 @@ The solver limits the rotational response of the combined load using
 the spread of the contact points and the fraction of closing travel
 after touch.
 The floor is capped by the smaller of the spring and damping slopes.
-Tilted impacts and moving supports can require more iterations or smaller timesteps.
+For tilted impacts or moving supports, compare more solver iterations with smaller timesteps
+that rebuild contacts at each substep. A small final iteration residual can
+coexist with a missed impact. Check penetration and rebound as well as the
+residual, especially when a thin body rotates appreciably during a step.
 
 Without contact history, support can increase after any of the first three sweeps
 if another sweep follows. The solver revisits a contact when a new load affects a

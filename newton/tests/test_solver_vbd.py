@@ -4557,7 +4557,10 @@ def _body_body_contact_damping_impact_weight_scope(test, device):
             pipeline.collide(state_0, contacts)
             solver.step(state_0, state_1, control, contacts, 0.002)
             state_0, state_1 = state_1, state_0
-            deepest = max(deepest, support_top - (float(state_0.body_q.numpy()[body, 2]) - hz_body))
+            pose = state_0.body_q.numpy()[body]
+            test.assertTrue(np.isfinite(pose).all(), "Drop pose must remain finite")
+            test.assertTrue(np.isfinite(state_0.body_qd.numpy()[body]).all(), "Drop velocity must remain finite")
+            deepest = max(deepest, support_top - (float(pose[2]) - hz_body))
         return deepest
 
     with test.subTest(case="thick_box"):
@@ -12856,6 +12859,12 @@ def test_solver_residual_decreases_with_iterations(test, device):
     test.assertEqual(few[-1], 0.0)
     test.assertTrue(np.all(few[:2] > 0.0))
     test.assertLess(many[:2].max(), 0.1 * few[:2].min())
+
+    # Reusing a color launch must never pin every sweep to the first residual buffer.
+    last, history = _vbd_world_residual(stack, 10, use_contacts=True, with_history=True)
+    np.testing.assert_array_equal(last, history[-1])
+    test.assertTrue(np.all(history[0, :2] > history[-1, :2]))
+    np.testing.assert_allclose(last, many, rtol=1.0e-4, atol=1.0e-8)
 
 
 class TestVBDSolverResidual(unittest.TestCase):

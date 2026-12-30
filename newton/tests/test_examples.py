@@ -641,7 +641,7 @@ add_example_batch(
         },
         {
             "devices": test_devices,
-            "test_options": {"num-frames": 200, "solver": "vbd"},
+            "test_options": {"num-frames": 400, "solver": "vbd"},
             "test_options_cpu": {"world_count": 16},
             "test_options_cuda": {"world_count": 64},
             "test_suffix": "vbd",

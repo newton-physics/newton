@@ -5540,13 +5540,16 @@ def _body_impact_support(
     Scale each contribution by its stiffness up to the reference cap. A very soft
     pad then changes the weight gradually. Exclude active mesh recovery rows.
     """
+    num_c = wp.min(body_contact_counts[body_id], body_contact_buffer_pre_alloc)
+    # The impact floor requires strictly more than one effective supporting point.
+    if num_c <= 1:
+        return 0.0
     twist = body_qd[body_id]
     vel = wp.spatial_top(twist)
     omega = wp.spatial_bottom(twist)
     pose = body_q[body_id]
     rot = wp.transform_get_rotation(pose)
     com_world = wp.transform_point(pose, body_com[body_id])
-    num_c = wp.min(body_contact_counts[body_id], body_contact_buffer_pre_alloc)
     has_recovery = recovery.keys.shape[0] > 0
     gen = contact_generation[0] if has_recovery else 0
     eff_cnt = float(0.0)
@@ -6312,6 +6315,7 @@ def create_accumulate_body_body_contacts_per_body(track_applied: bool = False):
         h_al_acc = wp.mat33(0.0)
         h_aa_acc = wp.mat33(0.0)
 
+        contributed = bool(False)
         i = thread_id_within_body
         while i < num_contacts:
             # The list entry carries the contact's two bodies and the same-color flag.
@@ -6438,6 +6442,7 @@ def create_accumulate_body_body_contacts_per_body(track_applied: bool = False):
                 # ||u-v||_K^2 <= 2 ||u||_K^2 + 2 ||v||_K^2 for PSD K.
                 pair_hessian_scale = 2.0
 
+            contributed = True
             force_acc += force_own
             torque_acc += torque_own
             h_ll_acc += pair_hessian_scale * h_ll_own
@@ -6446,6 +6451,9 @@ def create_accumulate_body_body_contacts_per_body(track_applied: bool = False):
 
             i += _NUM_CONTACT_THREADS_PER_BODY
 
+        # A lane with only inactive rows has nothing to add to the shared body blocks.
+        if not contributed:
+            return
         wp.atomic_add(body_forces, body_id, force_acc)
         wp.atomic_add(body_torques, body_id, torque_acc)
         wp.atomic_add(body_hessian_ll, body_id, h_ll_acc)
