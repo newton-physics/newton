@@ -7035,6 +7035,7 @@ def test_particle_only_usd_mesh_sdf_near_surface_contacts(test, device):
     prim.CreateFaceVertexIndicesAttr(mesh.indices.tolist())
     prim.AddScaleOp().Set((1.0, 1.0, 2.0))
     UsdPhysics.CollisionAPI.Apply(prim.GetPrim())
+    prim.GetPrim().AddAppliedSchema("NewtonSDFCollisionAPI")
     resolution_attr = prim.GetPrim().CreateAttribute("newton:sdfMaxResolution", Sdf.ValueTypeNames.Int)
 
     for resolution in (32, 64, 128):

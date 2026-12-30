@@ -79,6 +79,75 @@ class TestSchemaResolver(unittest.TestCase):
         self.ant_usda_path = test_dir / "assets" / "ant.usda"
         self.assertTrue(self.ant_usda_path.exists(), f"Ant USDA file not found: {self.ant_usda_path}")
 
+    @requires("newton_usd_schemas")
+    def test_newton_schema_attributes_require_owning_api(self):
+        """Check lookup, collection, and fallback before and after applying each owning API."""
+        import newton_usd_schemas  # noqa: F401, PLC0415
+
+        stage = Usd.Stage.CreateInMemory()
+        cases = (
+            (
+                UsdGeom.Mesh.Define(stage, "/Mesh").GetPrim(),
+                PrimType.SHAPE,
+                "max_hull_vertices",
+                "newton:maxHullVertices",
+                Sdf.ValueTypeNames.Int,
+                8,
+                "NewtonMeshCollisionAPI",
+            ),
+            (
+                UsdGeom.Mesh.Define(stage, "/Cloth").GetPrim(),
+                PrimType.SHAPE,
+                "mass_model",
+                "newton:massModel",
+                Sdf.ValueTypeNames.Token,
+                "shell",
+                "NewtonMassAPI",
+            ),
+            (
+                UsdGeom.Mesh.Define(stage, "/Shell").GetPrim(),
+                PrimType.SHAPE,
+                "shell_thickness",
+                "newton:shellThickness",
+                Sdf.ValueTypeNames.Float,
+                0.02,
+                "NewtonMassAPI",
+            ),
+            (
+                UsdGeom.BasisCurves.Define(stage, "/Cable").GetPrim(),
+                PrimType.ARTICULATION,
+                "self_collision_enabled",
+                "newton:selfCollisionEnabled",
+                Sdf.ValueTypeNames.Bool,
+                False,
+                "NewtonArticulationRootAPI",
+            ),
+        )
+        resolver = SchemaResolverNewton()
+        manager = SchemaResolverManager([resolver])
+        self.assertEqual(resolver.collect_prim_attrs(None), {})
+        for prim, prim_type, key, name, value_type, value, schema in cases:
+            with self.subTest(key=key):
+                with self.assertNoLogs("newton", level="WARNING"):
+                    self.assertIsNone(resolver.get_value(prim, prim_type, key))
+                prim.CreateAttribute(name, value_type).Set(value)
+                other_prim = stage.DefinePrim(f"{prim.GetPath()}Other", prim.GetTypeName())
+                other_prim.CreateAttribute(name, value_type).Set(value)
+                with self.assertLogs("newton", level="WARNING") as logs:
+                    self.assertIsNone(resolver.get_value(prim, prim_type, key))
+                    self.assertNotIn(name, resolver.collect_prim_attrs(prim))
+                    self.assertEqual(manager.get_value(other_prim, prim_type, key, default="fallback"), "fallback")
+                self.assertEqual(len(logs.records), 1)
+                self.assertIn(name, logs.records[0].getMessage())
+                self.assertIn(schema, logs.records[0].getMessage())
+                prim.AddAppliedSchema(schema)
+                if isinstance(value, float):
+                    self.assertAlmostEqual(manager.get_value(prim, prim_type, key), value)
+                    self.assertAlmostEqual(resolver.collect_prim_attrs(prim)[name], value)
+                else:
+                    self.assertEqual(manager.get_value(prim, prim_type, key), value)
+                    self.assertEqual(resolver.collect_prim_attrs(prim)[name], value)
+
     def test_basic_newton_physx_priority(self):
         """
         Test basic USD import functionality with Newton-PhysX schema priority.
@@ -285,6 +354,50 @@ class TestSchemaResolver(unittest.TestCase):
         source.GetAttribute("solver:value").Set(12.0)
         expected["solver:value"] = 12.0
         self.assertEqual(resolver.collect_prim_attrs(instance), expected)
+
+    def test_collect_custom_attributes_requires_owning_api(self):
+        """Filter owned custom attributes in both lookup and collection."""
+
+        class Resolver(SchemaResolver):
+            name = "custom"
+            mapping: ClassVar = {
+                PrimType.SHAPE: {
+                    "margin": SchemaResolver.SchemaAttribute("custom:margin", owning_schema="MyAPI"),
+                    "derived": SchemaResolver.SchemaAttribute(
+                        "outside:left", attribute_names=("outside:left", "outside:right"), owning_schema="MyAPI"
+                    ),
+                    "alternate": SchemaResolver.SchemaAttribute("outside:right", owning_schema="OtherAPI"),
+                    "owned_legacy": SchemaResolver.SchemaAttribute("outside:legacy", owning_schema="OtherAPI"),
+                    "legacy": SchemaResolver.SchemaAttribute("outside:legacy"),
+                }
+            }
+
+        stage = Usd.Stage.CreateInMemory()
+        prim = stage.DefinePrim("/Shape")
+        values = {"custom:margin": 0.125, "outside:left": 1.0, "outside:right": 2.0, "outside:legacy": 3.0}
+        for name, value in values.items():
+            prim.CreateAttribute(name, Sdf.ValueTypeNames.Float).Set(value)
+
+        resolver = Resolver()
+        manager = SchemaResolverManager([resolver])
+        with self.assertLogs("newton", level="WARNING") as logs:
+            self.assertIsNone(resolver.get_value(prim, PrimType.SHAPE, "margin"))
+            manager.collect_prim_attrs(prim)
+        self.assertEqual(manager.schema_attrs["custom"]["/Shape"], {"outside:legacy": 3.0})
+        self.assertCountEqual(
+            [record.args for record in logs.records],
+            [
+                ("custom:margin", "MyAPI"),
+                ("outside:left", "MyAPI"),
+                ("outside:right", "MyAPI"),
+                ("outside:right", "OtherAPI"),
+            ],
+        )
+
+        prim.AddAppliedSchema("MyAPI")
+        with self.assertNoLogs("newton", level="WARNING"):
+            self.assertEqual(resolver.get_value(prim, PrimType.SHAPE, "margin"), 0.125)
+            self.assertEqual(resolver.collect_prim_attrs(prim), values)
 
     def test_collect_sparse_attributes_avoids_missing_name_probes(self):
         """Bound USD attribute lookups by authored data rather than the schema's possible names."""
@@ -1575,6 +1688,7 @@ class TestSchemaResolver(unittest.TestCase):
         stage = Usd.Stage.CreateInMemory()
         articulation_prim = UsdGeom.Xform.Define(stage, "/articulation").GetPrim()
         UsdPhysics.ArticulationRootAPI.Apply(articulation_prim)
+        articulation_prim.AddAppliedSchema("NewtonArticulationRootAPI")
 
         resolver = SchemaResolverManager([SchemaResolverPhysx(), SchemaResolverNewton()])
 
@@ -1745,6 +1859,7 @@ class TestSchemaResolver(unittest.TestCase):
         self.assertEqual(mass_model, "solid")
 
         # newton:massModel authored
+        collider.AddAppliedSchema("NewtonMassAPI")
         collider.CreateAttribute("newton:massModel", Sdf.ValueTypeNames.Token).Set("shell")
         mass_model = resolver.get_value(collider, PrimType.SHAPE, "mass_model")
         self.assertEqual(mass_model, "shell")
@@ -2014,6 +2129,7 @@ class TestSchemaResolver(unittest.TestCase):
 
         stage = Usd.Stage.CreateInMemory()
         joint = UsdPhysics.RevoluteJoint.Define(stage, "/joint").GetPrim()
+        joint.AddAppliedSchema("NewtonJointAPI")
 
         # --- Mapping defaults when nothing is authored ---
         resolver_n = SchemaResolverManager([N])
@@ -2129,6 +2245,7 @@ class TestSchemaResolver(unittest.TestCase):
         # --- Mixed: Newton has armature but not friction; MuJoCo has friction but not armature ---
         stage_mix = Usd.Stage.CreateInMemory()
         joint_mix = UsdPhysics.RevoluteJoint.Define(stage_mix, "/joint").GetPrim()
+        joint_mix.AddAppliedSchema("NewtonJointAPI")
         joint_mix.CreateAttribute("newton:armature", Sdf.ValueTypeNames.Float).Set(0.11)
         joint_mix.CreateAttribute("mjc:frictionloss", Sdf.ValueTypeNames.Float).Set(0.33)
 
