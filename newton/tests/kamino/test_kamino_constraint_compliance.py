@@ -425,17 +425,21 @@ class TestKaminoConstraintCompliance(NewtonTestCase):
                     self.assertAlmostEqual(float(state_out.body_qd.numpy()[0, 2]), -0.08, delta=2.0e-5)
 
     def test_legacy_model_configuration(self):
-        """Preserve legacy model recovery fractions when Python supplies new recovery settings."""
+        """Preserve legacy recovery fractions alongside the new recovery settings."""
         model = self._sphere(gap=-0.02, gravity=0.0, register_attributes=True)
-        for name, value in (("alpha", 0.2), ("beta", 0.3), ("gamma", 0.25)):
-            getattr(model.kamino, f"constraints_{name}").fill_(value)
         config = SolverKamino.Config.from_model(
             model,
             dynamics_solver="scc",
             compute_solution_metrics=True,
-            constraints=ConstraintStabilizationConfig(
-                joint_recovery_time=0.02, limit_recovery_speed=0.1, contact_recovery_speed=1.0, delta=0.0
-            ),
+            constraints={
+                "alpha": 0.2,
+                "beta": 0.3,
+                "gamma": 0.25,
+                "joint_recovery_time": 0.02,
+                "limit_recovery_speed": 0.1,
+                "contact_recovery_speed": 1.0,
+                "delta": 0.0,
+            },
         )
         self.assertAlmostEqual(config.constraints.alpha, 0.2)
         self.assertAlmostEqual(config.constraints.beta, 0.3)

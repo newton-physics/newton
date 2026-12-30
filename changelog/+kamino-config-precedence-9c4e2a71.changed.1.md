@@ -1,0 +1,1 @@
+Warn with a `NewtonWarning` when a keyword value passed to `SolverKamino.Config.from_model()` overrides a setting authored in USD, listing each overridden setting with its authored and keyword values. Omit the keyword to keep the authored value.

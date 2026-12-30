@@ -1,0 +1,1 @@
+Fix `SolverKamino.Config.from_model()` discarding the keyword values for the constraint stabilization fractions, preconditioning, PADMM tolerances, warm-starting, acceleration, and rotation correction once `SolverKamino.register_custom_attributes()` had been called, even when the USD scene did not author them.

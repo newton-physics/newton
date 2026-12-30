@@ -1,0 +1,1 @@
+Warn with a `NewtonWarning` when `SolverKamino` ignores `newton:kamino:constraints:usePreconditioning = true` authored in USD because SCC is selected. Author `false`, or pass `dynamics={"preconditioning": False}` to `SolverKamino.Config.from_model()`, to silence the warning.

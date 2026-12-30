@@ -1,0 +1,3 @@
+Let keyword values passed to `SolverKamino.Config.from_model()` take precedence over `NewtonKaminoSceneAPI` and `NewtonKaminoSccSceneAPI` settings authored in USD, which now only replace the runtime defaults. Sub-configuration keywords accept a mapping that overrides single fields while keeping the other authored settings, for example `padmm={"max_iterations": 50}`; a config instance replaces the whole group. To keep an authored value, omit the matching keyword.
+
+The `model.kamino` attributes for these settings now exist only when the scene authors them; pass the values to `from_model()` instead of writing them into the model after finalization.
