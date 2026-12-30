@@ -315,7 +315,9 @@ def triangle_seam_normal(
     u, v, face, area = triangle_barycentric(ab, ac, point)
     if area <= 0.0:
         return False, normal
-    if wp.dot(face, interior) < 0.0:
+    # Heightfield faces point up even when the other shape's center is below them.
+    side = face[2] if geom.shape_type == int(GeoTypeEx.TRIANGLE_PRISM) else wp.dot(face, interior)
+    if side < 0.0:
         face = -face
     # Match MPR's world-distance witness accuracy, rather than using a
     # dimensionless barycentric tolerance that varies with triangle size.

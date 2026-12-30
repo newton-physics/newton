@@ -357,6 +357,40 @@ def sample_sdf_grad_heightfield(
 
 
 @wp.func
+def _samples_coplanar(h: wp.array[wp.float32], a: int, b: int, c: int, d: int, slope_scale: float) -> wp.bool:
+    """Whether four samples lie in one plane to within 1 mrad, given that ``ab`` and ``cd`` share a midpoint."""
+    return wp.abs((h[a] + h[b]) - (h[c] + h[d])) * slope_scale <= 1.0e-3
+
+
+@wp.func
+def _heightfield_smooth_edges(
+    hfd: HeightfieldData, elevation_data: wp.array[wp.float32], row: int, col: int, tri_sub: int
+) -> int:
+    """Return the AB/BC/CA bits of the triangle edges whose neighbor is coplanar."""
+    n = hfd.ncol
+    i = hfd.data_offset + row * n + col
+    cells_per_meter = 0.5 * wp.max(wp.float32(n - 1) / hfd.hx, wp.float32(hfd.nrow - 1) / hfd.hy)
+    scale = wp.abs(hfd.max_z - hfd.min_z) * cells_per_meter
+    diagonal = _samples_coplanar(elevation_data, i, i + n + 1, i + 1, i + n, scale)
+    edges = 0
+    if tri_sub == 0:
+        if row > 0 and _samples_coplanar(elevation_data, i - n, i + n + 1, i, i + 1, scale):
+            edges |= 1
+        if col < n - 2 and _samples_coplanar(elevation_data, i, i + n + 2, i + 1, i + n + 1, scale):
+            edges |= 2
+        if diagonal:
+            edges |= 4
+    else:
+        if diagonal:
+            edges |= 1
+        if row < hfd.nrow - 2 and _samples_coplanar(elevation_data, i, i + 2 * n + 1, i + n, i + n + 1, scale):
+            edges |= 2
+        if col > 0 and _samples_coplanar(elevation_data, i - 1, i + n + 1, i, i + n, scale):
+            edges |= 4
+    return edges
+
+
+@wp.func
 def get_triangle_shape_from_heightfield(
     hfd: HeightfieldData,
     elevation_data: wp.array[wp.float32],
@@ -438,6 +472,7 @@ def get_triangle_shape_from_heightfield(
     shape_data.scale = v1_local - v0_local  # B - A in local space
     shape_data.auxiliary = v2_local - v0_local  # C - A in local space
     shape_data.center = wp.vec3(0.0, 0.0, 0.0)
+    shape_data.smooth_edges = _heightfield_smooth_edges(hfd, elevation_data, row, col, tri_sub)
 
     return shape_data, v0_world
 
