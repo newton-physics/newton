@@ -2584,7 +2584,12 @@ class CollisionPipeline:
 
         needs_routing = narrow_phase is None or (self.broad_phase_mode == "explicit" and narrow_phase.has_meshes)
         if self.broad_phase_mode == "explicit":
+            pair_counts = None
             if shape_pairs_filtered is None:
+                if not _shape_contact_pair_override(model)[0]:
+                    # Check default pairs from exact counts before first access enumerates them.
+                    pair_counts = _shape_contact_pair_counts(model)
+                    self.broad_phase._warn_large_pair_count(None, None, model.world_count, pair_counts=pair_counts)
                 shape_pairs_filtered = getattr(model, "shape_contact_pairs", None)
             if shape_pairs_filtered is None:
                 raise ValueError(
@@ -2596,11 +2601,12 @@ class CollisionPipeline:
             self.shape_pairs_excluded_count = 0
             if needs_routing or immovable_shapes is not None:
                 explicit_pairs_host = shape_pairs_filtered.numpy().reshape(-1, 2)
-            self.broad_phase._warn_large_pair_count(
-                shape_pairs_filtered if explicit_pairs_host is None else explicit_pairs_host,
-                shape_world,
-                model.world_count,
-            )
+            if pair_counts is None:
+                self.broad_phase._warn_large_pair_count(
+                    shape_pairs_filtered if explicit_pairs_host is None else explicit_pairs_host,
+                    shape_world,
+                    model.world_count,
+                )
         else:
             self.shape_pairs_filtered = None
             self.shape_pairs_max = _resolve_shape_pairs_max(model, None if using_expert_components else shape_pairs_max)

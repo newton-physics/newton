@@ -253,6 +253,20 @@ class TestShapeContactPairs(unittest.TestCase):
         expected = np.concatenate((local_pairs.reshape((-1, 2)), global_pairs))
         np.testing.assert_array_equal(_sorted_pairs(pairs), _sorted_pairs(expected))
 
+    def test_oversized_default_array_raises_before_enumeration(self):
+        """Reject a default pair array above the Warp size limit without enumerating it."""
+        builder = newton.ModelBuilder()
+        for _ in range(4):
+            builder.add_shape_sphere(builder.add_body())
+        model = builder.finalize(device="cpu")
+        with (
+            mock.patch("newton._src.sim.model._MAX_PAIR_COUNT", 5),
+            mock.patch.object(_ShapeContactPairs, "build_pairs", side_effect=AssertionError("Enumerated pairs")),
+            self.assertRaisesRegex(ValueError, "6 shape pairs, more than its limit of 5"),
+        ):
+            _ = model.shape_contact_pairs
+        self.assertIsNone(model._shape_contact_pairs)
+
     def test_explicit_override_defers_default_array(self):
         """Use caller-supplied explicit pairs without constructing the default array."""
         model = _make_builder().finalize(device="cpu")
