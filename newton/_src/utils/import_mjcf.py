@@ -83,7 +83,18 @@ _ACTUATOR_SHORTCUT_DEFAULTS = {
 # All shortcut elements write the same default actuator's mechanical fields.
 # Activation and gain/bias parameters also depend on the shortcut's dynamics.
 _SHARED_ACTUATOR_NUMERIC_ATTRS = frozenset(
-    {"gear", "damping", "armature", "ctrlrange", "forcerange", "cranklength", "lengthrange"}
+    {
+        "gear",
+        "damping",
+        "armature",
+        "ctrlrange",
+        "forcerange",
+        "cranklength",
+        "lengthrange",
+        "delay",
+        "nsample",
+        "interp",
+    }
 )
 _SHARED_ACTUATOR_DEFAULTS = _SHARED_ACTUATOR_NUMERIC_ATTRS | {"ctrllimited", "forcelimited"}
 
@@ -1210,7 +1221,8 @@ def parse_mjcf(
         attrib = {
             key: value
             for key, value in element.attrib.items()
-            if key not in _SHARED_ACTUATOR_NUMERIC_ATTRS or value.strip(_C_WHITESPACE)
+            # ``interp`` is a keyword, so MuJoCo rejects an empty value instead of treating it as unset.
+            if key == "interp" or key not in _SHARED_ACTUATOR_NUMERIC_ATTRS or value.strip(_C_WHITESPACE)
         }
         # These shortcuts force clamping, both when writing defaults and on the actual actuator.
         if element.tag in {"damper", "adhesion"}:

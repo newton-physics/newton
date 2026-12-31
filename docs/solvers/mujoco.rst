@@ -801,6 +801,21 @@ their low-level arrays remain runtime-editable, including after saving and
 reimporting compiled MJCF. Compilation preserves the dynamics, not the shortcut's
 authoring-time parameter ownership.
 
+Actuator delay is kept in ``model.mujoco.actuator_delay`` [s], with
+``actuator_nsample`` (the length of the control history) and ``actuator_interp``
+(0 holds the previous sample, 1 is linear, 2 is cubic), as in MJCF ``delay``,
+``nsample`` and ``interp``. These are MuJoCo's own actuator delays, applied
+inside the solver; they are separate from delays that Newton actuators apply to
+their commands. They are read when the solver is constructed, so
+``notify_model_changed`` does not apply later edits, and replicated worlds must
+use the same values. When actuators keep a history, ``reset`` also restarts the
+MuJoCo clock of the selected worlds.
+
+MuJoCo's USD schema does not define these three settings, so USD files author them
+with Newton's attributes ``newton:mujoco:actuator_delay``,
+``newton:mujoco:actuator_nsample`` and ``newton:mujoco:actuator_interp`` (an ``int``)
+on the ``MjcActuator`` prim.
+
 Actuator damping and armature are preserved on both backends, for all actuator
 types. MJCF ``damping`` accepts one, two, or three coefficients:
 the first is stored in ``mujoco:actuator_damping`` and the remaining two in

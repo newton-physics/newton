@@ -274,6 +274,21 @@ class TestMuJoCoActuators(unittest.TestCase):
     """Test MuJoCo actuator parsing through builder, Newton model, and MuJoCo model."""
 
     @requires("pxr.Usd", *MUJOCO_MODULES)
+    def test_usd_actuator_delay_attributes(self):
+        """Import actuator delay, history size and interpolation from Newton's USD attributes."""
+        motor = USD_MJC_DIRECT_ACTUATOR.replace(
+            "rel mjc:target",
+            "custom float newton:mujoco:actuator_delay = 0.02\n"
+            "            custom int newton:mujoco:actuator_nsample = 4\n"
+            "            custom int newton:mujoco:actuator_interp = 1\n"
+            "            rel mjc:target",
+        )
+        mj_model = SolverMuJoCo(load_usd_mjc_actuator_builder(motor).finalize()).mj_model
+
+        self.assertAlmostEqual(float(mj_model.actuator_delay[0]), 0.02, places=6)
+        np.testing.assert_array_equal(mj_model.actuator_history[0], [4, 1])
+
+    @requires("pxr.Usd", *MUJOCO_MODULES)
     def test_usd_mjc_position_actuator_sets_position_target(self):
         """USD MjcActuator position shortcuts drive Newton position targets."""
         builder = load_usd_mjc_actuator_builder(USD_MJC_POSITION_ACTUATOR)
