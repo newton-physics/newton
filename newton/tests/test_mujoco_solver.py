@@ -11325,6 +11325,167 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
                 np.testing.assert_allclose(forcerange[1 - authored_world], [[-5.0, 5.0]] * 3)
 
 
+class TestMuJoCoBallPositionDrive(unittest.TestCase):
+    """Ball-joint position drives act on the rotation from the joint's orientation to its target."""
+
+    KP = 30.0
+    KD = 0.7
+
+    def _build(self, mode=newton.JointTargetMode.POSITION, kd=KD, world_count=1, **solver_args):
+        # A preceding hinge and rotated anchors tell the joint's frames and index arrays apart.
+        template = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        base = template.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.1))
+        tip = template.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01))
+        hinge = template.add_joint_revolute(-1, base, axis=(0.0, 0.0, 1.0))
+        ball = template.add_joint_ball(
+            base,
+            tip,
+            parent_xform=wp.transform(wp.vec3(0.0), wp.quat_rpy(0.4, -0.9, 0.2)),
+            child_xform=wp.transform(wp.vec3(0.0), wp.quat_rpy(-0.7, 0.5, 1.1)),
+            actuator_mode=mode,
+        )
+        template.add_articulation([hinge, ball])
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        builder.replicate(template, world_count)
+        model = builder.finalize()
+        model.joint_target_ke.fill_(self.KP)
+        model.joint_target_kd.fill_(kd)
+        return model, SolverMuJoCo(model, disable_contacts=True, **solver_args)
+
+    @staticmethod
+    def _state(model, ball_q, ball_qd=(0.0, 0.0, 0.0)):
+        state = model.state()
+        joint_q = state.joint_q.numpy().reshape(model.world_count, -1)
+        joint_qd = state.joint_qd.numpy().reshape(model.world_count, -1)
+        joint_q[:, 1:] = ball_q
+        joint_qd[:, 1:] = ball_qd
+        state.joint_q.assign(joint_q.ravel())
+        state.joint_qd.assign(joint_qd.ravel())
+        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+        return state
+
+    @staticmethod
+    def _target(model, ball_q):
+        control = model.control()
+        target_q = control.joint_target_q.numpy().reshape(model.world_count, -1)
+        target_q[:, 1:] = ball_q
+        control.joint_target_q.assign(target_q.ravel())
+        return control
+
+    @staticmethod
+    def _torque(solver, state, control):
+        """Return the actuator torque on the ball joint of each world for a negligible step."""
+        observables = solver.observables(kinds={solver.ObservableKind.QFRC_ACTUATOR})
+        solver.step(state, solver.model.state(), control, None, 1.0e-7, observables=observables)
+        return observables.qfrc_actuator.numpy().reshape(solver.model.world_count, -1)[:, 1:]
+
+    @staticmethod
+    def _error(q, target):
+        """Return ``log(target * q^-1)``, the shortest rotation to the target in the parent anchor frame."""
+        delta = wp.normalize(wp.quat(*target) * wp.quat_inverse(wp.quat(*q)))
+        if delta[3] < 0.0:
+            delta = -delta
+        axis = wp.vec3(delta[0], delta[1], delta[2])
+        return np.array(wp.normalize(axis) * (2.0 * math.atan2(wp.length(axis), delta[3])))
+
+    @requires(*MUJOCO_MODULES)
+    def test_torque_is_along_rotation_to_target(self):
+        """The torque is ``kp * log(target * q^-1) - kd * w`` for any orientation, target and quaternion sign."""
+        rng = np.random.default_rng(1)
+        for args in ({}, {"integrator": "rk4"}, {"use_mujoco_cpu": True}):
+            for mode in (newton.JointTargetMode.POSITION, newton.JointTargetMode.POSITION_VELOCITY):
+                with self.subTest(mode=mode, **args):
+                    world_count = 1 if args.get("use_mujoco_cpu") else 8
+                    model, solver = self._build(mode, world_count=world_count, **args)
+                    q, target = rng.normal(size=(2, world_count, 4))
+                    q /= np.linalg.norm(q, axis=1, keepdims=True)
+                    target /= np.linalg.norm(target, axis=1, keepdims=True)
+                    w = rng.normal(size=(world_count, 3))
+                    torque = self._torque(solver, self._state(model, q, w), self._target(model, target))
+                    error = np.array([self._error(*pair) for pair in zip(q, target, strict=True)])
+                    np.testing.assert_allclose(torque, self.KP * error - self.KD * w, atol=5.0e-3)
+
+    @requires(*MUJOCO_MODULES)
+    def test_undamped_drive_holds_rotated_pose(self):
+        """A joint next to its target stays there without damping, also far from the reference pose."""
+        axis = wp.normalize(wp.vec3(0.3, 0.6, 0.74))
+        for integrator in ("implicitfast", "rk4"):
+            with self.subTest(integrator=integrator):
+                model, solver = self._build(kd=0.0, integrator=integrator)
+                target = wp.quat_from_axis_angle(axis, math.radians(120.0))
+                state_0 = self._state(model, target * wp.quat_rpy(0.01, 0.0, 0.0))
+                state_1 = model.state()
+                control = self._target(model, target)
+                worst = 0.0
+                for _ in range(240):
+                    solver.step(state_0, state_1, control, None, 1.0 / 480.0)
+                    state_0, state_1 = state_1, state_0
+                    worst = max(worst, np.linalg.norm(self._error(state_0.joint_q.numpy()[1:], target)))
+                self.assertLess(worst, 0.02)
+
+    @requires(*MUJOCO_MODULES)
+    def test_rk4_follows_rotation_within_step(self):
+        """RK4 evaluates the drive at the pose of each stage, also where the axis-angle of the joint wraps at pi."""
+        dt = 0.01
+        for use_mujoco_cpu in (False, True):
+            for degrees in (0.0, 120.0, 180.0):
+                with self.subTest(use_mujoco_cpu=use_mujoco_cpu, degrees=degrees):
+                    model, solver = self._build(kd=0.0, integrator="rk4", use_mujoco_cpu=use_mujoco_cpu)
+                    target = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), math.radians(degrees))
+                    state_0 = self._state(model, target * wp.quat_rpy(0.02, 0.01, -0.015))
+                    state_1 = model.state()
+                    control = self._target(model, target)
+                    speed, amplitude = [], []
+                    for _ in range(300):
+                        solver.step(state_0, state_1, control, None, dt)
+                        state_0, state_1 = state_1, state_0
+                        speed.append(np.linalg.norm(state_0.joint_qd.numpy()[1:]))
+                        amplitude.append(np.linalg.norm(self._error(state_0.joint_q.numpy()[1:], target)))
+                    # The oscillation neither jumps nor grows.
+                    self.assertLess(max(amplitude), 0.028)
+                    self.assertLess(max(speed[150:]), 1.02 * max(speed[:150]))
+
+    @requires(*MUJOCO_MODULES)
+    def test_target_is_held_without_control(self):
+        """Without a control the drive keeps following its last target; a reset returns it to the reference pose."""
+        for use_mujoco_cpu in (False, True):
+            with self.subTest(use_mujoco_cpu=use_mujoco_cpu):
+                model, solver = self._build(kd=0.0, use_mujoco_cpu=use_mujoco_cpu)
+                target = wp.quat_rpy(1.0, -0.6, 2.0)
+                self._torque(solver, self._state(model, wp.quat_identity()), self._target(model, target))
+                q = wp.quat_rpy(-0.3, 1.2, 0.5)
+                state = self._state(model, q)
+                torque = self._torque(solver, state, None)[0]
+                np.testing.assert_allclose(torque, self.KP * self._error(q, target), atol=5.0e-3)
+
+                solver.reset(state)
+                torque = self._torque(solver, self._state(model, q), None)[0]
+                np.testing.assert_allclose(torque, self.KP * self._error(q, wp.quat_identity()), atol=5.0e-3)
+
+    @requires(*MUJOCO_MODULES)
+    def test_unsynchronized_steps_use_live_pose(self):
+        """Without a state sync, the drive acts on the pose that MuJoCo steps from, not on ``state_in``."""
+        for use_mujoco_cpu in (False, True):
+            with self.subTest(use_mujoco_cpu=use_mujoco_cpu):
+                with self.assertWarnsRegex(DeprecationWarning, "update_data_interval"):
+                    model, solver = self._build(kd=0.0, use_mujoco_cpu=use_mujoco_cpu, update_data_interval=2)
+                live, target = wp.quat_rpy(0.3, -0.8, 1.5), wp.quat_rpy(1.0, -0.6, 2.0)
+                control = self._target(model, target)
+                self._torque(solver, self._state(model, live), control)  # Synchronizes the state.
+                torque = self._torque(solver, self._state(model, wp.quat_identity()), control)[0]
+                np.testing.assert_allclose(torque, self.KP * self._error(live, target), atol=5.0e-3)
+
+    @requires(*MUJOCO_MODULES)
+    def test_export_keeps_position_drive(self):
+        """The exported MJCF keeps MuJoCo's position drive, whose ctrl is the target."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "ball.xml")
+            self._build(save_to_mjcf=path)
+            exported = SolverMuJoCo.import_mujoco()[0].MjModel.from_xml_path(path)
+        np.testing.assert_allclose(exported.actuator_gainprm[-3:, 0], self.KP)
+        np.testing.assert_allclose(exported.actuator_biasprm[-3:, :3], [[0.0, -self.KP, -self.KD]] * 3, rtol=1.0e-6)
+
+
 class TestMuJoCoSolverNotifyFlags(unittest.TestCase):
     """Declared notify flags of the model attributes SolverMuJoCo consumes."""
 
@@ -18165,7 +18326,8 @@ class TestMuJoCoWithoutBodyForces(unittest.TestCase):
                 np.testing.assert_array_equal(results[1], results[0])
                 np.testing.assert_array_equal(results[2], results[0])
 
-                # Without targets, the actuator controls keep the previous step's values.
+                # Without targets, the actuator controls keep the previous step's values, except the position
+                # controls of a ball joint, which are the rotation left to the target it keeps.
                 solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu)
                 control = model.control()
                 control.joint_target_q.fill_(0.5)
@@ -18176,7 +18338,9 @@ class TestMuJoCoWithoutBodyForces(unittest.TestCase):
                 self.assertTrue(np.all(previous != 0.0))
                 solver.step(states[1], states[0], newton.Control(), None, self.DT)
                 mj_ctrl = solver.mj_data.ctrl if use_mujoco_cpu else solver.mjw_data.ctrl.numpy()[0]
-                np.testing.assert_array_equal(mj_ctrl, previous)
+                ball_position = solver.mjc_actuator_to_newton_ball_jnt.numpy() >= 0
+                ball_position &= solver.mjc_actuator_to_newton_idx.numpy() >= 0
+                np.testing.assert_array_equal(mj_ctrl[~ball_position], previous[~ball_position])
 
 
 @requires(*MUJOCO_MODULES)

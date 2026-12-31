@@ -3,6 +3,7 @@
 
 """Tests for MuJoCo actuator parsing and propagation."""
 
+import math
 import os
 import tempfile
 import unittest
@@ -1119,7 +1120,28 @@ class TestMuJoCoActuators(unittest.TestCase):
                         np.testing.assert_allclose(mj_model.actuator_forcerange[mj_idx], [-3.0, 3.0], atol=1e-5)
                         np.testing.assert_allclose(mj_model.actuator_ctrlrange[mj_idx], [-5.0, 5.0], atol=1e-5)
                     self.assertTrue(bool(mj_model.actuator_forcelimited[mj_idx]))
-                    self.assertTrue(bool(mj_model.actuator_ctrllimited[mj_idx]))
+                    # Newton clamps the position target itself, because the control is the rotation to it.
+                    self.assertEqual(bool(mj_model.actuator_ctrllimited[mj_idx]), mjc_to_newton[mj_idx] < 0)
+
+                def position_ctrl(solver, model, use_mujoco_cpu, joint_angle, target_angle):
+                    state = model.state()
+                    state.joint_q.assign([math.sin(0.5 * joint_angle), 0.0, 0.0, math.cos(0.5 * joint_angle)])
+                    control = model.control()
+                    control.joint_target_q.assign(
+                        [math.sin(0.5 * target_angle), 0.0, 0.0, math.cos(0.5 * target_angle)]
+                    )
+                    solver.step(state, model.state(), control, None, 0.001)
+                    return solver.mj_data.ctrl[0] if use_mujoco_cpu else solver.mjw_data.ctrl.numpy()[0, 0]
+
+                # The range [-2, 2] limits the target of 2.5 rad, not the rotation of 4 - 2 pi rad to it.
+                ctrl = position_ctrl(solver, model, use_mujoco_cpu, -1.5, 2.5)
+                self.assertAlmostEqual(ctrl, 3.5 - 2.0 * math.pi, places=4)
+                self.assertAlmostEqual(position_ctrl(solver, model, use_mujoco_cpu, -1.5, 1.5), 3.0, places=4)
+                options = solver.mj_model.opt if use_mujoco_cpu else solver.mjw_model.opt
+                options.disableflags |= int(solver._mujoco.mjtDisableBit.mjDSBL_CLAMPCTRL)
+                ctrl = position_ctrl(solver, model, use_mujoco_cpu, -1.5, 2.5)
+                self.assertAlmostEqual(ctrl, 4.0 - 2.0 * math.pi, places=4)
+                options.disableflags &= ~int(solver._mujoco.mjtDisableBit.mjDSBL_CLAMPCTRL)
 
                 model.mujoco.actuator_ctrlrange.assign([[-4.0, 4.0], [-6.0, 6.0]])
                 model.mujoco.actuator_forcerange.assign([[-1.0, 2.0], [-3.0, 4.0]])
