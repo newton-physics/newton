@@ -1215,6 +1215,10 @@ def parse_mjcf(
         # These shortcuts force clamping, both when writing defaults and on the actual actuator.
         if element.tag in {"damper", "adhesion"}:
             attrib["ctrllimited"] = "true"
+        # An explicit range ends an inheritrange inherited from an earlier default.
+        range_key = {"position": "ctrlrange", "intvelocity": "actrange"}.get(element.tag)
+        if range_key in attrib:
+            attrib.setdefault("inheritrange", "0")
         return attrib
 
     def shortcut_default_resets(element: ET.Element) -> dict[str, str]:
