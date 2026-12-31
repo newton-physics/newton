@@ -811,6 +811,11 @@ their commands. They are read when the solver is constructed, so
 use the same values. When actuators keep a history, ``reset`` also restarts the
 MuJoCo clock of the selected worlds.
 
+MuJoCo's USD schema does not define these three settings, so USD files author them
+with Newton's attributes ``newton:mujoco:actuator_delay``,
+``newton:mujoco:actuator_nsample`` and ``newton:mujoco:actuator_interp`` (an ``int``)
+on the ``MjcActuator`` prim.
+
 Actuator damping and armature are preserved on both backends, for all actuator
 types. MJCF ``damping`` accepts one, two, or three coefficients:
 the first is stored in ``mujoco:actuator_damping`` and the remaining two in
