@@ -6805,6 +6805,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
         if flags & ModelFlags.SHAPE_PROPERTIES:
             self._validate_compiled_mesh_scales()
+            self._validate_fluid_geom_scales()
 
         if flags & ModelFlags.BODY_INERTIAL_PROPERTIES:
             self._update_model_inertial_properties()
@@ -7028,6 +7029,20 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             raise ValueError(
                 "SolverMuJoCo does not support changing shape_scale for mesh or cone shapes after construction. "
                 f"Recreate the solver after resizing. Shapes: {changed_labels}."
+            )
+
+    def _validate_fluid_geom_scales(self) -> None:
+        """Reject resizing ellipsoid fluid geoms, whose fluid constants are compiled from their size."""
+        if not self._fluid_shape_indices.size or self.model.device.is_capturing:
+            return
+
+        current = self.model.shape_scale.numpy()[self._fluid_shape_indices]
+        changed = np.any(current != self._fluid_shape_scales, axis=1)
+        if np.any(changed):
+            labels = [self.model.shape_label[i] for i in self._fluid_shape_indices[changed][:5]]
+            raise ValueError(
+                "SolverMuJoCo does not support changing shape_scale for ellipsoid fluid geoms after construction. "
+                f"Recreate the solver after resizing. Shapes: {labels}."
             )
 
     def _sync_equality_properties_to_mujoco_cpu(self) -> None:
@@ -8704,6 +8719,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         shape_geom_solimp = get_custom_attribute("geom_solimp")
         shape_geom_fluidshape = get_custom_attribute("geom_fluidshape")
         shape_geom_fluidcoef = get_custom_attribute("geom_fluidcoef")
+        self._fluid_shape_indices = (
+            np.flatnonzero(shape_geom_fluidshape) if shape_geom_fluidshape is not None else np.zeros(0, dtype=int)
+        )
+        self._fluid_shape_scales = model.shape_scale.numpy()[self._fluid_shape_indices].copy()
         shape_geom_solmix = get_custom_attribute("geom_solmix")
         if shape_geom_solmix is not None and np.any(shape_geom_solmix != 1.0):
             warnings.warn(_GEOM_SOLMIX_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=3)
@@ -9118,6 +9137,20 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 match_collision_flags=self._use_mujoco_contacts and not disable_contacts,
             )
             selected_shapes = shape_layout.representative_shapes
+            if shape_geom_fluidshape is not None and np.any(shape_geom_fluidshape):
+                # One MuJoCo geom serves a slot in every world, so its fluid settings must match.
+                slots = shape_layout.world_shapes
+                representatives = np.broadcast_to(selected_shapes, slots.shape)
+                enabled = shape_geom_fluidshape[representatives]
+                differs = (shape_geom_fluidshape[slots] != enabled) | (
+                    (enabled != 0)
+                    & np.any(shape_geom_fluidcoef[slots] != shape_geom_fluidcoef[representatives], axis=-1)
+                )
+                if np.any(differs & (slots >= 0)):
+                    raise ValueError(
+                        "SolverMuJoCo requires identical mujoco:geom_fluidshape and mujoco:geom_fluidcoef "
+                        "for corresponding geoms across worlds."
+                    )
             # Newton contacts in any world reach MuJoCo through the slot's geom.
             shape_flags = shape_flags.copy()
             shape_flags[selected_shapes[shape_layout.colliders]] |= int(ShapeFlags.COLLIDE_SHAPES)
@@ -13469,14 +13502,19 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         if fluid_shape is not None and np.any(fluid_shape.numpy()):
             # One MuJoCo geom serves every world, so fluid settings cannot differ between them.
             shape_world = model.shape_world.numpy()
-            rows = np.flatnonzero((shape_world >= 0) & (shape_world < world_count))
-            row_counts = np.bincount(shape_world[rows], minlength=world_count)
-            if np.any(row_counts != row_counts[0]):
-                raise ValueError("SolverMuJoCo requires matching shape layouts across worlds with fluid geoms.")
-            rows = rows[np.argsort(shape_world[rows], kind="stable")].reshape(world_count, row_counts[0])
-            enabled = fluid_shape.numpy()[rows]
-            coefficients = np.where(enabled[..., None] != 0, mujoco_attrs.geom_fluidcoef.numpy()[rows], 0.0)
-            if np.any(enabled != enabled[0]) or np.any(coefficients != coefficients[0]):
+            shape_body = model.shape_body.numpy()
+            shape_type = model.shape_type.numpy()
+            enabled = fluid_shape.numpy()
+            coefficients = mujoco_attrs.geom_fluidcoef.numpy()
+            bodies_per_world = model.body_count // world_count
+            settings = [[] for _ in range(world_count)]
+            for shape in np.flatnonzero(enabled):
+                world = int(shape_world[shape])
+                if 0 <= world < world_count:
+                    body = int(shape_body[shape])
+                    local_body = body % bodies_per_world if body >= 0 else body
+                    settings[world].append((local_body, int(shape_type[shape]), *coefficients[shape].tolist()))
+            if any(sorted(other) != sorted(settings[0]) for other in settings[1:]):
                 raise ValueError(
                     "SolverMuJoCo requires identical mujoco:geom_fluidshape and mujoco:geom_fluidcoef across worlds."
                 )

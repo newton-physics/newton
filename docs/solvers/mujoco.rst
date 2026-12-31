@@ -266,6 +266,9 @@ with defaults ``0.5 0.25 1.5 1.0 1.0``. Fluid forces depend on the model's
 fluid density and viscosity. These values are read when the solver is
 constructed, so ``notify_model_changed`` does not apply later edits, and
 replicated worlds must use the same values.
+MuJoCo computes the fluid constants from the geom size, so changing
+``shape_scale`` of an ellipsoid fluid geom after construction raises
+``ValueError``.
 
 
 Geometry types
