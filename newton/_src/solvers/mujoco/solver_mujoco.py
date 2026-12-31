@@ -6125,6 +6125,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         left alone: the solver overwrites it from ``qacc_warmstart`` at the start
         of every step.)
 
+        When actuators have a delay history, the MuJoCo time of the selected worlds
+        is also restarted so that the history is reset consistently.
+
         In addition, the requested entries of the Newton :class:`~newton.State`
         are reset to the model defaults (``model.joint_q`` / ``model.joint_qd``)
         for the selected worlds, controlled by *flags*:
