@@ -399,6 +399,7 @@ def bending_constraint(
     x: wp.array[wp.vec3],
     v: wp.array[wp.vec3],
     invmass: wp.array[float],
+    particle_hinge_count: wp.array[float],
     indices: wp.array2d[int],
     rest: wp.array[float],
     bending_properties: wp.array2d[float],
@@ -470,11 +471,14 @@ def bending_constraint(
     grad_x3 = -n1_grad * wp.dot(x1 - x4, e_hat) - n2_grad * wp.dot(x2 - x4, e_hat)
     grad_x4 = -n1_grad * wp.dot(x3 - x1, e_hat) - n2_grad * wp.dot(x3 - x2, e_hat)
 
+    # All hinges are solved from the same positions and their corrections are summed per particle.
+    # Counting each particle once per hinge that moves it bounds that sum, so stiff hinges do not
+    # overshoot together. The converged solution does not depend on the counts.
     denominator = (
-        w1 * wp.length_sq(grad_x1)
-        + w2 * wp.length_sq(grad_x2)
-        + w3 * wp.length_sq(grad_x3)
-        + w4 * wp.length_sq(grad_x4)
+        particle_hinge_count[i] * w1 * wp.length_sq(grad_x1)
+        + particle_hinge_count[j] * w2 * wp.length_sq(grad_x2)
+        + particle_hinge_count[k] * w3 * wp.length_sq(grad_x3)
+        + particle_hinge_count[l] * w4 * wp.length_sq(grad_x4)
     )
 
     # Note strict inequality for damping -- 0 damping is ok

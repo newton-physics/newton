@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import numpy as np
 import warp as wp
 
 from ...core.types import override
@@ -268,6 +269,14 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
 
         self._init_kinematic_state()
         self._particle_inv_mass_eff = wp.empty_like(model.particle_inv_mass) if model.particle_count else None
+
+        self._particle_hinge_count = None
+        if model.edge_count:
+            hinges = model.edge_indices.numpy()
+            hinges = hinges[(hinges >= 0).all(axis=1)]
+            self._particle_hinge_count = wp.array(
+                np.bincount(hinges.ravel(), minlength=model.particle_count), dtype=float, device=model.device
+            )
 
         # helper variables to track constraint resolution vars
         self._particle_delta_counter = 0
@@ -840,6 +849,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                                     particle_q,
                                     particle_qd,
                                     particle_inv_mass,
+                                    self._particle_hinge_count,
                                     model.edge_indices,
                                     model.edge_rest_angle,
                                     model.edge_bending_properties,

@@ -1303,6 +1303,57 @@ def test_cloth_enable_tri_contact(test, device, solver):
     test.assertTrue(final_pos[-1, 1] < 0.0)
 
 
+def test_cloth_xpbd_stiff_bending_stays_bounded(test, device):
+    """Stiff hinges that share particles flatten a cloth together and do not overshoot.
+
+    The fan gives one particle many more hinges than a grid does.
+    """
+
+    def rms_angle(model, positions):
+        hinges = model.edge_indices.numpy()
+        hinges = hinges[(hinges >= 0).all(axis=1)]
+        x1, x2, x3, x4 = (positions[hinges[:, i]].astype(np.float64) for i in range(4))
+        n1, n2 = np.cross(x3 - x1, x4 - x1), np.cross(x4 - x2, x3 - x2)
+        return np.sqrt(np.mean(np.arctan2(np.linalg.norm(np.cross(n1, n2), axis=1), np.sum(n1 * n2, axis=1)) ** 2))
+
+    spokes, radius = 24, 0.05
+    angles = np.linspace(0.0, 2.0 * np.pi, spokes, endpoint=False)
+    rim = [wp.vec3(float(radius * np.cos(angle)), float(radius * np.sin(angle)), 0.0) for angle in angles]
+    fan = {
+        "vertices": [wp.vec3(0.0), *rim],
+        "indices": [index for i in range(spokes) for index in (0, 1 + i, 1 + (i + 1) % spokes)],
+    }
+    for shape in ("grid", "fan"):
+        for edge_ke in (newton.ModelBuilder().default_edge_ke, 1.0e8):
+            with test.subTest(shape=shape, edge_ke=edge_ke):
+                builder = newton.ModelBuilder(gravity=wp.vec3(0.0))
+                common = {"rot": wp.quat_identity(), "pos": wp.vec3(0.0), "vel": wp.vec3(0.0), "edge_ke": edge_ke}
+                if shape == "grid":
+                    builder.add_cloth_grid(
+                        dim_x=8, dim_y=8, cell_x=0.05, cell_y=0.05, mass=0.01, particle_radius=0.01, **common
+                    )
+                else:
+                    builder.add_cloth_mesh(
+                        scale=1.0, density=1.0, tri_ke=0.0, tri_ka=0.0, particle_radius=1.0e-3, **fan, **common
+                    )
+                model = builder.finalize(device=device)
+                solver = newton.solvers.SolverXPBD(model, iterations=4)
+                state_0, state_1 = model.state(), model.state()
+                rest = state_0.particle_q.numpy().copy()
+                offset = 1.0e-4
+                noise = np.random.default_rng(0).uniform(-offset, offset, len(rest))
+                positions = rest.copy()
+                positions[:, 2] += noise
+                state_0.particle_q.assign(positions)
+                for _ in range(60):
+                    state_0.clear_forces()
+                    solver.step(state_0, state_1, None, None, 1.0 / 600.0)
+                    state_0, state_1 = state_1, state_0
+                result = state_0.particle_q.numpy()
+                test.assertLess(np.abs(result - rest).max(), 20.0 * offset)
+                test.assertLess(rms_angle(model, result), 0.5 * rms_angle(model, positions))
+
+
 # Cloth solver coverage is intentionally single-GPU here to keep CI time bounded.
 devices = get_test_devices(mode="basic")
 
@@ -1357,6 +1408,13 @@ for solver, tests in tests_to_run.items():
         add_function_test(
             TestCloth, f"{test.__name__}_{solver}", partial(test, solver=solver), devices=devices, check_output=False
         )
+
+add_function_test(
+    TestCloth,
+    "test_cloth_xpbd_stiff_bending_stays_bounded",
+    test_cloth_xpbd_stiff_bending_stays_bounded,
+    devices=devices,
+)
 
 
 # ============================================================================
