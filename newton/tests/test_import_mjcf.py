@@ -3479,6 +3479,40 @@ class TestImportMjcfMeshInertia(unittest.TestCase):
 class TestImportMjcfInlineMesh(unittest.TestCase):
     """Tests for MJCF mesh assets authored with inline arrays."""
 
+    @requires(*MUJOCO_MODULES)
+    def test_builtin_mesh_matches_mujoco(self):
+        """Import MuJoCo built-in meshes with the same size and mass as MuJoCo."""
+        import mujoco
+
+        for builtin, params in (
+            ("sphere", "2"),
+            ("hemisphere", "3"),
+            ("cone", "8 0.5"),
+            ("supersphere", "8 1 1"),
+            ("supertorus", "8 0.3 1 1"),
+            ("wedge", "6 6 40 60 0"),
+        ):
+            with self.subTest(builtin=builtin):
+                mjcf = f"""
+                <mujoco>
+                  <asset><mesh name="m" builtin="{builtin}" params="{params}" scale="1 2 3"/></asset>
+                  <worldbody>
+                    <body><freejoint/><geom type="mesh" mesh="m"/></body>
+                  </worldbody>
+                </mujoco>
+                """
+                native = mujoco.MjModel.from_xml_string(mjcf)
+                builder = newton.ModelBuilder()
+                SolverMuJoCo.register_custom_attributes(builder)
+                builder.add_mjcf(mjcf)
+                solver = SolverMuJoCo(builder.finalize())
+
+                self.assertEqual(solver.mj_model.nmeshvert, native.nmeshvert)
+                np.testing.assert_allclose(solver.mj_model.body_mass, native.body_mass, rtol=1e-5)
+                np.testing.assert_allclose(
+                    np.sort(solver.mj_model.body_inertia[1]), np.sort(native.body_inertia[1]), rtol=1e-5
+                )
+
     @requires("scipy")
     def test_inline_mesh_builds_convex_hull_without_faces(self):
         """Build a convex hull when inline mesh faces are absent or empty."""
