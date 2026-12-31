@@ -148,6 +148,7 @@ def Xform "cartpole"
             apiSchemas = ["PhysicsCollisionAPI"]
         )
         {
+            bool physics:collisionEnabled = false
             float3[] extent = [(-1, -1, -1), (1, 1, 1)]
             quatd xformOp:orient = (1, 0, 0, 0)
             double3 xformOp:translate = (0, 0, 0)
