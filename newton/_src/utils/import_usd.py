@@ -455,6 +455,8 @@ def parse_usd(
             outside this subtree are resolved without importing unrelated bodies
             or shapes.
         joint_ordering: The ordering of the joints in the simulation. Can be either "bfs" or "dfs" for breadth-first or depth-first search, or ``None`` to keep joints in the order in which they appear in the USD; an articulation that is split into several parts lists its joints part by part, the part attached to the world first. Default is "dfs".
+            Joints outside authored articulations are imported afterward. With ``None``, they follow stage
+            traversal order, with each merged joint placed at its first imported member.
         bodies_follow_joint_ordering: If True, the bodies are added to the builder in the same order as the joints (parent then child body). Otherwise, bodies are added in the order they appear in the USD. Default is True.
         skip_mesh_approximation: If True, mesh approximation is skipped. Otherwise, meshes are approximated according to the ``physics:approximation`` attribute defined on the UsdPhysicsMeshCollisionAPI (if it is defined), using the settings from :attr:`~newton.ModelBuilder.default_mesh_approximation_cfg`. Default is False.
         load_sites: If True, sites (prims with ``NewtonSiteAPI`` or ``MjcSiteAPI``) are loaded as non-colliding reference points. If False, sites are ignored. Default is True.
@@ -2068,11 +2070,14 @@ def parse_usd(
             return
         _deformable_import_cable(_deformable_ctx, set(), roots, cable_prims=cable_prims)
 
-    authored_articulation_root_paths = [
-        str(prim.GetPath())
-        for prim in Usd.PrimRange(stage.GetPrimAtPath(root_path), Usd.TraverseInstanceProxies())
-        if prim.HasAPI(UsdPhysics.ArticulationRootAPI)
-    ]
+    authored_articulation_root_paths = []
+    joint_stage_order: dict[str, int] = {}
+    for prim in Usd.PrimRange(stage.GetPrimAtPath(root_path), Usd.TraverseInstanceProxies()):
+        if prim.HasAPI(UsdPhysics.ArticulationRootAPI):
+            authored_articulation_root_paths.append(str(prim.GetPath()))
+        # UsdPhysics returns descriptors grouped by type, losing order across joint types.
+        if joint_ordering is None and prim.IsA(UsdPhysics.Joint):
+            joint_stage_order[str(prim.GetPath())] = len(joint_stage_order)
     authored_articulation_root_paths.sort(key=len, reverse=True)
 
     if articulation_entries:
@@ -2171,6 +2176,12 @@ def parse_usd(
         else:
             # Normalize non-mergeable joints to singleton groups for the parsing pass below.
             orphan_joint_groups.extend([[joint_path] for joint_path in joint_group])
+
+    if joint_ordering is None:
+        # Place a compound joint at its earliest surviving prim without changing
+        # the representative frame or the order of axes within the group.
+        unranked = len(joint_stage_order)
+        orphan_joint_groups.sort(key=lambda group: min(joint_stage_order.get(path, unranked) for path in group))
 
     orphan_joint_ids: list[int] = []
     for joint_group in orphan_joint_groups:

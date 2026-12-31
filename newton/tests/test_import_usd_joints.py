@@ -1228,6 +1228,68 @@ def Xform "Articulation" (
             self.assertTrue(builder_bfs.joint_label[i + 1].endswith(expected[i]))
 
     @requires("pxr.Usd")
+    def test_orphan_joint_ordering(self):
+        """Preserve USD traversal order across joint types outside authored articulations (#1604)."""
+        from pxr import Usd, UsdGeom, UsdPhysics
+
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+        UsdGeom.Xform.Define(stage, "/Source")
+        for path, joint_type in (
+            ("/Source/slider_b", UsdPhysics.PrismaticJoint),
+            ("/Source/hinge", UsdPhysics.RevoluteJoint),
+            ("/Source/slider_a", UsdPhysics.PrismaticJoint),
+        ):
+            body = UsdGeom.Cube.Define(stage, path + "_body")
+            UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+            joint = joint_type.Define(stage, path)
+            joint.CreateBody1Rel().SetTargets([body.GetPath()])
+            joint.CreateAxisAttr(UsdGeom.Tokens.x)
+
+        # The ordering walk must also reach joint prims inside an instance.
+        instance = stage.DefinePrim("/Robot")
+        instance.GetReferences().AddInternalReference("/Source")
+        instance.SetInstanceable(True)
+        builder = newton.ModelBuilder()
+        result = builder.add_usd(stage, root_path="/Robot", joint_ordering=None)
+        self.assertEqual(builder.joint_label, ["/Robot/slider_b", "/Robot/hinge", "/Robot/slider_a"])
+        self.assertEqual(result["path_joint_map"], {"/Robot/slider_b": 0, "/Robot/hinge": 1, "/Robot/slider_a": 2})
+
+        # A coordinate vector in authored order must translate the first slider.
+        builder.joint_q[0] = 0.25
+        model = builder.finalize(device="cpu")
+        state = model.state()
+        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+        slider = result["path_body_map"]["/Robot/slider_b_body"]
+        self.assertAlmostEqual(float(state.body_q.numpy()[slider, 0]), 0.25)
+
+    @requires("pxr.Usd")
+    def test_orphan_joint_ordering_merged(self):
+        """Place a merged D6 at its first surviving member in stage order."""
+        from pxr import Usd, UsdGeom, UsdPhysics
+
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        for path in ("/compound", "/single", "/rail"):
+            UsdPhysics.RigidBodyAPI.Apply(UsdGeom.Cube.Define(stage, path).GetPrim())
+        UsdPhysics.PrismaticJoint.Define(stage, "/slide").CreateBody1Rel().SetTargets(["/compound"])
+        UsdPhysics.RevoluteJoint.Define(stage, "/other").CreateBody1Rel().SetTargets(["/single"])
+        UsdPhysics.PrismaticJoint.Define(stage, "/cart").CreateBody1Rel().SetTargets(["/rail"])
+        UsdPhysics.RevoluteJoint.Define(stage, "/hinge").CreateBody1Rel().SetTargets(["/compound"])
+
+        builder = newton.ModelBuilder()
+        result = builder.add_usd(stage, joint_ordering=None)
+        self.assertEqual(
+            builder.joint_type, [newton.JointType.D6, newton.JointType.REVOLUTE, newton.JointType.PRISMATIC]
+        )
+        self.assertEqual(result["path_joint_map"], {"/slide": 0, "/hinge": 0, "/other": 1, "/cart": 2})
+
+        builder = newton.ModelBuilder()
+        builder.add_usd(stage, joint_ordering=None, ignore_paths=["/slide"])
+        self.assertEqual(builder.joint_label, ["/other", "/cart", "/hinge"])
+
+    @requires("pxr.Usd")
     def test_reversed_joints_in_articulation_raise(self):
         """Ensure reversed joints are reported when encountered in articulations."""
         from pxr import Gf, Usd, UsdGeom, UsdPhysics
