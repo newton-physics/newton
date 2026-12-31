@@ -3479,7 +3479,6 @@ class TestImportMjcfMeshInertia(unittest.TestCase):
 class TestImportMjcfInlineMesh(unittest.TestCase):
     """Tests for MJCF mesh assets authored with inline arrays."""
 
-    @requires("scipy")
     @requires(*MUJOCO_MODULES)
     def test_builtin_mesh_matches_mujoco(self):
         """Import MuJoCo built-in meshes with the same size and mass as MuJoCo."""
@@ -3514,6 +3513,7 @@ class TestImportMjcfInlineMesh(unittest.TestCase):
                     np.sort(solver.mj_model.body_inertia[1]), np.sort(native.body_inertia[1]), rtol=1e-5
                 )
 
+    @requires("scipy")
     def test_inline_mesh_builds_convex_hull_without_faces(self):
         """Build a convex hull when inline mesh faces are absent or empty."""
         for face_attribute in ("", ' face=""', ' face="   "'):
