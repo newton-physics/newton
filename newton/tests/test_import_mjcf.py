@@ -1276,6 +1276,21 @@ class TestImportMjcfBasic(unittest.TestCase):
         np.testing.assert_allclose(actual.actuator_delay, native.actuator_delay)
         np.testing.assert_array_equal(actual.actuator_history, native.actuator_history)
 
+    def test_empty_actuator_interp_raises(self):
+        """Reject an empty ``interp`` keyword, as MuJoCo does."""
+        builder = newton.ModelBuilder()
+        newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+        with self.assertRaises(ValueError):
+            builder.add_mjcf(
+                """
+<mujoco>
+    <worldbody><body><joint name="j"/><geom size="0.1"/></body></worldbody>
+    <actuator><motor joint="j" delay="0.01" nsample="2" interp=""/></actuator>
+</mujoco>
+""",
+                ctrl_direct=True,
+            )
+
     @requires(*MUJOCO_MODULES)
     def test_actuator_delay_must_match_across_worlds(self):
         """Reject worlds with different actuator delays, which MuJoCo-Warp cannot batch."""
