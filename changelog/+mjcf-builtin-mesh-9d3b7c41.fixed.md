@@ -1,1 +1,1 @@
-Import MJCF meshes declared with `builtin`, such as spheres and cones, instead of silently dropping the geoms that use them.
+Import MJCF meshes declared with `builtin`, such as spheres and cones, instead of silently dropping the geoms that use them. This requires `mujoco-core` (included in `newton[sim]`); without it they are skipped with a warning.
