@@ -18,6 +18,8 @@ import warp as wp
 from asv_runner.benchmarks.time import TimeBenchmark
 from asv_runner.statistics import compute_stats
 
+from newton.tests.unittest_utils import patch_sys_module
+
 ASV_DIR = Path(__file__).parents[1]
 ROOT = ASV_DIR.parent
 BENCHMARK_DIR = ASV_DIR / "benchmarks"
@@ -406,6 +408,12 @@ class TestSimulationBenchmarks(unittest.TestCase):
         workload = bench_vbd_gradients.VBDGradients()
         reference = None
         with patch.object(wp.config, "enable_backward", False):
+            with patch_sys_module("newton._src.solvers.vbd.particle_derivatives", None):
+                workload.setup(1, 1, 2, "forward")
+                for phase in ("recorded_forward", "backward"):
+                    with self.subTest(phase=phase), self.assertRaises(bench_vbd_gradients.SkipNotImplemented):
+                        workload.setup(1, 1, 2, phase)
+
             for phase, sample in itertools.product(("forward", "recorded_forward", "backward"), range(2)):
                 with self.subTest(phase=phase, sample=sample):
                     args = 1, 1, 2, phase

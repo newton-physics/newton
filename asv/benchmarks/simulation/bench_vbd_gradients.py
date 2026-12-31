@@ -3,6 +3,8 @@
 
 """CUDA graph replay for a clamped tetrahedral beam under a tip load."""
 
+from importlib.util import find_spec
+
 import numpy as np
 import warp as wp
 from asv_runner.benchmarks.mark import SkipNotImplemented
@@ -74,6 +76,10 @@ class VBDGradients:
 
     def _build(self, refinement, iterations, steps, requires_grad):
         import newton  # noqa: PLC0415
+
+        # ASV runs the current benchmarks against older Newton revisions too.
+        if requires_grad and find_spec("newton._src.solvers.vbd.particle_derivatives") is None:
+            raise SkipNotImplemented
 
         builder = _beam_builder(refinement)
         self.model = builder.finalize(requires_grad=requires_grad)
