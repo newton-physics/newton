@@ -1228,15 +1228,15 @@ class TestImportMjcfBasic(unittest.TestCase):
         newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
         builder.add_mjcf("""
 <mujoco>
-    <default><geom size="1 2 3" euler="0 0 90"/><general dyntype="filter"/></default>
-    <default><geom quat="1 0 0 0"/><general dynprm="0.3"/></default>
+    <default><geom size="1 2 3" quat="1 0 0 0"/><general dyntype="filter"/></default>
+    <default><geom euler="0 0 90"/><general dynprm="0.3"/></default>
     <worldbody>
         <body><joint name="j" axis="0 1 0"/><geom type="box"/></body>
     </worldbody>
     <actuator><general joint="j"/></actuator>
 </mujoco>
 """)
-        np.testing.assert_allclose(builder.shape_transform[0].q, [0.0, 0.0, 0.0, 1.0], atol=1e-6)
+        np.testing.assert_allclose(builder.shape_transform[0].q, [0.0, 0.0, np.sqrt(0.5), np.sqrt(0.5)], atol=1e-6)
         mujoco_attrs = builder.finalize().mujoco
         self.assertEqual(mujoco_attrs.actuator_dyntype.numpy()[0], 2)
         self.assertAlmostEqual(mujoco_attrs.actuator_dynprm.numpy()[0, 0], 0.3, places=6)
