@@ -8739,6 +8739,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 return float(value)
             return [float(value), *poly[dof_idx].tolist()]
 
+        def check_uniform_poly(poly: np.ndarray | None, start: int, count: int, name: str, label: str) -> None:
+            """Reject per-axis coefficients that a BALL or FREE joint cannot represent."""
+            if poly is not None and np.any(poly[start : start + count] != poly[start]):
+                raise ValueError(f"mujoco:{name} must be the same on all DOFs of joint {label!r}.")
+
         joint_actgravcomp = get_custom_attribute("jnt_actgravcomp")
         body_gravcomp = get_custom_attribute("gravcomp")
         body_sleep_policy = get_custom_attribute("sleep_policy")
@@ -9944,6 +9949,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     "armature": joint_armature[qd_start],
                     "frictionloss": joint_friction[qd_start],
                 }
+                check_uniform_poly(joint_stiffnesspoly, qd_start, 6, "dof_stiffnesspoly", name)
+                check_uniform_poly(joint_dampingpoly, qd_start, 6, "dof_dampingpoly", name)
                 if joint_stiffness is not None:
                     free_params["stiffness"] = with_poly(joint_stiffness[qd_start], joint_stiffnesspoly, qd_start)
                 if joint_damping is not None:
@@ -9982,6 +9989,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     "armature": joint_armature[qd_start],
                     "frictionloss": joint_friction[qd_start],
                 }
+                check_uniform_poly(joint_stiffnesspoly, qd_start, 3, "dof_stiffnesspoly", name)
+                check_uniform_poly(joint_dampingpoly, qd_start, 3, "dof_dampingpoly", name)
                 if joint_stiffness is not None:
                     ball_params["stiffness"] = with_poly(joint_stiffness[qd_start], joint_stiffnesspoly, qd_start)
                 if joint_damping is not None:
@@ -13611,7 +13620,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 if attribute is None or model.joint_dof_count == 0:
                     continue
                 values = attribute.numpy().reshape(world_count, -1, 2)
-                if not np.allclose(values, values[0]):
+                if np.any(values != values[0]):
                     raise ValueError(f"SolverMuJoCo requires matching mujoco:{name} values across worlds.")
 
             tendon_world = getattr(mujoco_attrs, "tendon_world", None) if mujoco_attrs is not None else None
@@ -13622,7 +13631,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     first = values[tendon_world == 0]
                     for world in range(1, world_count):
                         other = values[tendon_world == world]
-                        if other.shape != first.shape or not np.allclose(other, first):
+                        if not np.array_equal(other, first):
                             raise ValueError(f"SolverMuJoCo requires matching mujoco:{name} values across worlds.")
 
             bodies_per_world = model.body_count // world_count

@@ -6108,8 +6108,22 @@ class TestImportMjcfSolverParams(unittest.TestCase):
 
         builder = newton.ModelBuilder()
         SolverMuJoCo.register_custom_attributes(builder)
-        builder.add_world(make_world("1 2"))
-        builder.add_world(make_world("1 3"))
+        builder.add_world(make_world("1 0 0"))
+        builder.add_world(make_world("1 0 1e-9"))
+
+        with self.assertRaisesRegex(ValueError, "dof_dampingpoly"):
+            SolverMuJoCo(builder.finalize())
+
+    @requires(*MUJOCO_MODULES)
+    def test_polynomial_joint_damping_must_be_uniform_on_ball_joint(self):
+        """Reject per-axis higher-order damping that a ball joint cannot represent."""
+        builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        joint = builder.add_joint_ball(
+            parent=-1, child=body, custom_attributes={"mujoco:dof_dampingpoly": {1: wp.vec2(1.0, 0.0)}}
+        )
+        builder.add_articulation([joint])
 
         with self.assertRaisesRegex(ValueError, "dof_dampingpoly"):
             SolverMuJoCo(builder.finalize())
