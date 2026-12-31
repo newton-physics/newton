@@ -1204,6 +1204,53 @@ class TestImportMjcfBasic(unittest.TestCase):
         self.assertTrue(collision_flags & ShapeFlags.COLLIDE_SHAPES)
         self.assertTrue(collision_flags & ShapeFlags.VISIBLE)
 
+    def test_repeated_default_blocks_merge(self):
+        """Add a second <default> block to the first instead of replacing it, as MuJoCo does."""
+        builder = newton.ModelBuilder()
+        builder.add_mjcf("""
+<mujoco>
+    <default><joint armature="0.2"/><geom size="0.1" friction="0.3"/></default>
+    <default><joint frictionloss="0.4"/><geom density="50"/></default>
+    <worldbody>
+        <body name="a"><joint axis="0 1 0"/><geom/></body>
+    </worldbody>
+</mujoco>
+""")
+        dof = builder.joint_qd_start[0]
+        self.assertAlmostEqual(builder.joint_armature[dof], 0.2)
+        self.assertAlmostEqual(builder.joint_friction[dof], 0.4)
+        self.assertAlmostEqual(builder.shape_material_mu[0], 0.3)
+        self.assertAlmostEqual(builder.body_mass[0], 50.0 * 4.0 / 3.0 * np.pi * 0.1**3, places=5)
+
+    def test_later_default_orientation_and_actuator_values_win(self):
+        """Merge repeated actuator defaults and let the later orientation form apply."""
+        builder = newton.ModelBuilder()
+        newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+        builder.add_mjcf("""
+<mujoco>
+    <default><geom size="1 2 3" quat="1 0 0 0"/><general dyntype="filter"/></default>
+    <default><geom euler="0 0 90"/><general dynprm="0.3"/></default>
+    <worldbody>
+        <body><joint name="j" axis="0 1 0"/><geom type="box"/></body>
+    </worldbody>
+    <actuator><general joint="j"/></actuator>
+</mujoco>
+""")
+        np.testing.assert_allclose(builder.shape_transform[0].q, [0.0, 0.0, np.sqrt(0.5), np.sqrt(0.5)], atol=1e-6)
+        mujoco_attrs = builder.finalize().mujoco
+        self.assertEqual(mujoco_attrs.actuator_dyntype.numpy()[0], 2)
+        self.assertAlmostEqual(mujoco_attrs.actuator_dynprm.numpy()[0, 0], 0.3, places=6)
+
+    def test_zero_pos_default_allows_fromto_site(self):
+        """Accept a fromto site that inherits a zero pos from another default block."""
+        newton.ModelBuilder().add_mjcf("""
+<mujoco>
+    <default><site pos="0 0 0"/></default>
+    <default><site type="capsule" size="0.1" fromto="0 0 0 0 0 1"/></default>
+    <worldbody><body><joint/><geom size="0.1"/><site name="s"/></body></worldbody>
+</mujoco>
+""")
+
     def test_massless_fixed_root_default_preserves_topology(self):
         builder = newton.ModelBuilder()
         builder.add_mjcf(MASSLESS_FIXED_ROOT_WITH_INTERNAL_FIXED_MJCF)
