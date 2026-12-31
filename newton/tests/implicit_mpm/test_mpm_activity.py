@@ -176,10 +176,13 @@ def test_streaming_recycles_only_leaving_sites(test, device):
     positions[1:3, 0] = [0.025, 0.05]
     state.particle_q.assign(positions)
     state.mpm.particle_Jp.fill_(0.7)
+    # The rightmost ring site becomes dynamic without wrapping.
+    selected = wp.array([True], dtype=wp.bool, device=device)
+    pool.set_dynamic_particle_density(wp.array([4000.0], dtype=float, device=device), selected)
     state.body_q.assign(np.array([[0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]], dtype=np.float32))
     pool.pre_step(state)
     np.testing.assert_allclose(state.particle_q.numpy()[:, 0], [0.375, -0.125, 0.05, 0.075, 0.175, 0.275])
-    np.testing.assert_array_equal(model.particle_mass.numpy(), [0, 0, 1, 1, 1, 1])
+    np.testing.assert_allclose(model.particle_mass.numpy(), [0, 0, 0.5, 0.5, 0.5, 0.5])
     np.testing.assert_allclose(state.mpm.particle_Jp.numpy(), [1, 1, 0.7, 0.7, 0.7, 1])
     solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
     solver.step(state, state, None, None, 0.001)
@@ -213,7 +216,7 @@ def test_streaming_recycles_only_leaving_sites(test, device):
     solver.check_sparse_grid_rebuild_status()
     x = state.particle_q.numpy()[:, 0]
     test.assertTrue(np.all((x > 0.4) & (x < 1.0)))
-    np.testing.assert_array_equal(model.particle_mass.numpy(), [0, 0, 1, 1, 1, 1])
+    np.testing.assert_allclose(model.particle_mass.numpy(), [0, 0, 0.5, 0.5, 0.5, 0.5])
     state.mpm.particle_Jp.fill_(0.7)
     pool.reset(wp.array([False, True], dtype=wp.bool, device=device))
     pool.pre_step(state)
@@ -221,9 +224,15 @@ def test_streaming_recycles_only_leaving_sites(test, device):
     pool.reset(wp.array([True, False], dtype=wp.bool, device=device))
     pool.pre_step(state)
     np.testing.assert_array_equal(state.mpm.particle_Jp.numpy(), np.ones(6))
+    # Detach before post_step with a density change while support particles are pinned.
+    sleeping.reset()
+    wake = wp.array([False, False, False, True, False, False], dtype=wp.bool, device=device)
+    sleeping.pre_step(state, 0.001, wake=wake)
+    test.assertEqual(model.particle_mass.numpy()[2], 0.0)
+    pool.set_dynamic_particle_density(wp.array([8000.0], dtype=float, device=device), selected)
     pool.restore()
-    np.testing.assert_array_equal(model.particle_mass.numpy(), np.ones(6))
-    np.testing.assert_array_equal(model.particle_inv_mass.numpy(), np.ones(6))
+    np.testing.assert_allclose(model.particle_mass.numpy(), 1.0)
+    np.testing.assert_allclose(model.particle_inv_mass.numpy(), 1.0)
 
     with test.subTest("mesh exactly fits the pool at float32 precision"):
         square = wp.Mesh(

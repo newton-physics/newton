@@ -1227,6 +1227,13 @@ or disable contacts. When :meth:`~newton.ModelBuilder.add_builder` combines
 separately built models, it gives the copied domains new IDs so they remain
 distinct from domains already in the destination builder.
 
+Each :meth:`~newton.ModelBuilder.add_mjcf` call also records the collision group it
+compiled for each shape in the internal
+``model.mujoco.compiled_collision_group`` attribute, or 0 for shapes it did not
+compile. The attribute's merge handler renumbers a compiled negative group in
+builder merges only while its shapes still have the recorded group; see
+:doc:`../concepts/collisions`.
+
 **Choosing masks for a MuJoCo solver.**
 
 With ``use_mujoco_contacts=True``, preserved source masks are forwarded
@@ -1753,9 +1760,19 @@ imported when loading an MJCF or USD asset into Newton, and that
   ignored.
 - **Keyframes** (``<keyframe>``) — MuJoCo's saved-state / reset mechanism
   is not imported.
-- **Composite and flex** (``<composite>``, ``<flex>``) — MuJoCo's built-in
-  deformables are not imported. Newton particles, springs, triangles, and
-  tetrahedra can be converted to flexes instead (see `Particles and flexes`_).
+- **Model composition** (``<attach>`` with ``<model>`` assets, ``<replicate>``)
+  — not expanded by the MJCF importer, which logs a warning and skips the
+  bodies they would add. Compose assets in Newton instead: in place of
+  ``<attach>``, import the attached model with
+  :meth:`~newton.ModelBuilder.add_mjcf` and pass ``parent_body``; in place of
+  a ``<replicate>`` directly under ``<worldbody>``, use
+  :meth:`~newton.ModelBuilder.replicate` with ``separate_worlds=False`` so the
+  copies share one world.
+- **Composite and flex** (``<composite>``, ``<flex>``, ``<flexcomp>``) —
+  MuJoCo's built-in deformables are not imported, and the MJCF importer logs a
+  warning when it skips a ``<flexcomp>``. Newton particles, springs,
+  triangles, and tetrahedra can be converted to flexes instead (see
+  `Particles and flexes`_).
 - **Skinned meshes** (``<skin>``) — visualization-only, not imported.
 - **User plugins** (``<plugin>``) — MuJoCo's plugin mechanism for custom
   passive forces or dynamics is not supported.

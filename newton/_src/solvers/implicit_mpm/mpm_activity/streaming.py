@@ -458,7 +458,7 @@ class ParticleStreaming:
 
     def restore(self) -> None:
         """Restore dynamic masses before detaching the pool and notifying the solver."""
-        self._mass.assign(self._dynamic_mass)
-        self._inv_mass.assign(self._dynamic_inv_mass)
         if self._sleeping is not None:
             self._sleeping.restore()
+        self._mass.assign(self._dynamic_mass)
+        self._inv_mass.assign(self._dynamic_inv_mass)

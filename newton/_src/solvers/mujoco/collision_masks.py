@@ -5,10 +5,15 @@
 
 from __future__ import annotations
 
+import bisect
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from ...sim.builder import ModelBuilder
 
 MUJOCO_COLLISION_MASK_UNSET = np.iinfo(np.int64).min
 """Sentinel for Newton shapes without preserved MuJoCo collision masks."""
@@ -887,6 +892,111 @@ def verify_newton_collision_graph_compilation(
         )
 
 
+def renumber_merged_collision_groups(builder: ModelBuilder, context: dict[str, Any]) -> None:
+    """Renumber negative collision groups compiled by ``add_mjcf()`` that are already in use.
+
+    Merge handler of ``mujoco:compiled_collision_group``. Builders number negative groups
+    independently, so merged assets could otherwise share a group and skip each other's contacts.
+    Only groups whose shapes all still have the group recorded in ``mujoco:compiled_collision_group``
+    move; groups assigned by hand are kept, also on imported shapes. A copy can collide with the
+    shapes in its own world and with global shapes, or with every shape when the copy is global.
+    This reads the current groups of those shapes added before the merge. Each compiled negative
+    group of the source that such a shape already uses, including earlier copies of this merge,
+    moves to the negative group closest to zero unused in that scope and in the copy, and the copy records
+    its new group. Only the first ``shape_count`` shapes of the source are read, since merging a
+    builder into itself has already appended the copies.
+    """
+    source_builder = context["builder"]
+    worlds = context["worlds"]
+    shape_count = context["entity_counts"]["shape"]
+    shape_starts = context["entity_starts"]["shape"]
+    source = np.asarray(source_builder.shape_collision_group[:shape_count], dtype=np.int64)
+    negative = source < 0
+    recorded = source_builder.custom_attributes["mujoco:compiled_collision_group"]
+    if not negative.any() or not recorded.values:
+        return
+    shape_start = int(shape_starts[0])
+    compiled = np.zeros(len(source), dtype=bool)
+    items = recorded.values.items() if isinstance(recorded.values, dict) else enumerate(recorded.values)
+    for shape, value in items:
+        if shape < shape_count and value is not None:
+            compiled[shape] = int(value) == source[shape]
+    magnitudes, inverse = np.unique(-source[negative], return_inverse=True)
+    magnitude_list = magnitudes.tolist()
+    movable = set(magnitude_list) - set((-source[negative & ~compiled]).tolist())
+    if not movable:
+        return
+    # Magnitudes used by any shape (read only by global copies) and per world (key -1 for global shapes).
+    track_all = worlds.min() < 0
+    all_used: set[int] = set()
+    used: dict[int, set[int]] = {-1: set()}
+    if track_all:
+        groups = np.asarray(builder.shape_collision_group[:shape_start], dtype=np.int64)
+        all_used.update(np.unique(-groups[groups < 0]).tolist())
+    else:
+        # Copies in worlds collide only with global shapes and shapes of their own worlds. A model
+        # that finalizes keeps global shapes in a leading or trailing block and its worlds in order,
+        # so the shapes before a copy in worlds are sorted by world. Bisect for the leading global
+        # block and the trailing shapes of the copy's worlds instead of reading every earlier shape.
+        shape_worlds = builder.shape_world
+        global_end = bisect.bisect_left(shape_worlds, 0, 0, shape_start)
+        world_begin = bisect.bisect_left(shape_worlds, int(worlds.min()), global_end, shape_start)
+        groups_source = builder.shape_collision_group
+        groups = np.concatenate(
+            (
+                np.asarray(groups_source[:global_end], dtype=np.int64),
+                np.asarray(groups_source[world_begin:shape_start], dtype=np.int64),
+            )
+        )
+        group_worlds = np.concatenate(
+            (
+                np.full(global_end, -1, dtype=np.int64),
+                np.asarray(shape_worlds[world_begin:shape_start], dtype=np.int64),
+            )
+        )
+        in_use = groups < 0
+        in_use_worlds = group_worlds[in_use]
+        for world, magnitude in set(zip(in_use_worlds.tolist(), (-groups[in_use]).tolist(), strict=True)):
+            used.setdefault(world, set()).add(magnitude)
+
+    claimed = np.tile(magnitudes, (len(worlds), 1))
+    # Lower bound on the smallest unused magnitude per world, valid because scopes only grow.
+    first_free: dict[int, int] = {}
+    changed = False
+    for row_index, world in enumerate(worlds.tolist()):
+        in_world = used.setdefault(world, set())
+        in_scope = all_used if world < 0 else in_world
+        clashing = {magnitude for magnitude in movable if magnitude in in_scope or magnitude in used[-1]}
+        if clashing:
+            kept = set(magnitude_list) - clashing
+            free = first_free.get(world, 1)
+            for column, magnitude in enumerate(magnitude_list):
+                if magnitude in clashing:
+                    while free in kept or free in in_scope or free in used[-1]:
+                        free += 1
+                    claimed[row_index, column] = free
+                    free += 1
+            first_free[world] = free
+            changed = True
+        row = claimed[row_index].tolist()
+        in_world.update(row)
+        if track_all:
+            all_used.update(row)
+    if not changed:
+        return
+
+    merged = np.tile(source, (len(worlds), 1))
+    merged[:, negative] = -claimed[:, inverse]
+    # Replication may hold the groups in an array; slice assignment of a list fits either.
+    builder.shape_collision_group[shape_start : shape_start + merged.size] = merged.ravel().tolist()
+    # Record the new groups so the copies still count as compiled when merged again.
+    moved = np.flatnonzero(negative & compiled)
+    copied = shape_starts[:, None] + moved
+    recorded_values = builder.custom_attributes["mujoco:compiled_collision_group"].values
+    for shape, group in zip(copied.ravel().tolist(), merged[:, moved].ravel().tolist(), strict=True):
+        recorded_values[shape] = group
+
+
 __all__ = [
     "MUJOCO_COLLISION_MASK_DOMAIN_UNSET",
     "MUJOCO_COLLISION_MASK_UNSET",
@@ -898,6 +1008,7 @@ __all__ = [
     "compile_newton_collision_graph",
     "compile_newton_collision_groups",
     "mujoco_mask_to_signed",
+    "renumber_merged_collision_groups",
     "verify_collision_mask_compilation",
     "verify_newton_collision_graph_compilation",
 ]
