@@ -258,6 +258,16 @@ edits separately, or :attr:`~newton.ModelFlags.JOINT_DOF_PROPERTIES` for a full
 joint DOF update.
 
 
+MuJoCo's per-geom fluid model is kept in ``model.mujoco.geom_fluidshape``
+(0 for ``none``, the default inertia-box model, or 1 for ``ellipsoid``) and
+``model.mujoco.geom_fluidcoef``, the five coefficients of MJCF ``fluidcoef`` in
+order: blunt drag, slender drag, angular drag, Kutta lift and Magnus lift,
+with defaults ``0.5 0.25 1.5 1.0 1.0``. Fluid forces depend on the model's
+fluid density and viscosity. These values are read when the solver is
+constructed, so ``notify_model_changed`` does not apply later edits, and
+replicated worlds must use the same values.
+
+
 Geometry types
 --------------
 
