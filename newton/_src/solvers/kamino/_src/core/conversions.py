@@ -1017,6 +1017,7 @@ def _scatter_rows(
 @wp.kernel
 def _gather_joint_multipliers_kernel(
     joint_dofs_offset: wp.array[wp.int32],
+    kinematic_cts_offset: wp.array[wp.int32],
     num_dynamic_cts: wp.array[wp.int32],
     dynamic_cts_offset: wp.array[wp.int32],
     dynamic_cts_axis: wp.array[wp.int32],
@@ -1026,16 +1027,23 @@ def _gather_joint_multipliers_kernel(
     num_effort_cts: wp.array[wp.int32],
     effort_cts_offset: wp.array[wp.int32],
     effort_cts_axis: wp.array[wp.int32],
+    state_kin: wp.array[wp.float32],
     dof_dyn: wp.array[wp.float32],
     dof_f: wp.array[wp.float32],
     dof_tau: wp.array[wp.float32],
     # Outputs:
+    row_kin: wp.array[wp.float32],
     row_dyn: wp.array[wp.float32],
     row_f: wp.array[wp.float32],
     row_tau: wp.array[wp.float32],
 ):
     joint = wp.tid()
     dof_start = joint_dofs_offset[joint]
+    # The state holds 6 - num_dofs kinematic entries for every joint, including joints without rows.
+    kin_start = 6 * joint - dof_start
+    row_start = kinematic_cts_offset[joint]
+    for k in range(kinematic_cts_offset[joint + 1] - row_start):
+        row_kin[row_start + k] = state_kin[kin_start + k]
     _gather_rows(joint, dof_start, num_dynamic_cts, dynamic_cts_offset, dynamic_cts_axis, dof_dyn, row_dyn)
     _gather_rows(joint, dof_start, num_friction_cts, friction_cts_offset, friction_cts_axis, dof_f, row_f)
     _gather_rows(joint, dof_start, num_effort_cts, effort_cts_offset, effort_cts_axis, dof_tau, row_tau)
@@ -1044,6 +1052,7 @@ def _gather_joint_multipliers_kernel(
 @wp.kernel
 def _scatter_joint_multipliers_kernel(
     joint_dofs_offset: wp.array[wp.int32],
+    kinematic_cts_offset: wp.array[wp.int32],
     num_dynamic_cts: wp.array[wp.int32],
     dynamic_cts_offset: wp.array[wp.int32],
     dynamic_cts_axis: wp.array[wp.int32],
@@ -1054,16 +1063,24 @@ def _scatter_joint_multipliers_kernel(
     effort_cts_offset: wp.array[wp.int32],
     effort_cts_axis: wp.array[wp.int32],
     joint_num_dofs: wp.array[wp.int32],
+    row_kin: wp.array[wp.float32],
     row_dyn: wp.array[wp.float32],
     row_f: wp.array[wp.float32],
     row_tau: wp.array[wp.float32],
     # Outputs:
+    state_kin: wp.array[wp.float32],
     dof_dyn: wp.array[wp.float32],
     dof_f: wp.array[wp.float32],
     dof_tau: wp.array[wp.float32],
 ):
     joint = wp.tid()
     dof_start = joint_dofs_offset[joint]
+    # Joints without kinematic rows report zero.
+    kin_start = 6 * joint - dof_start
+    row_start = kinematic_cts_offset[joint]
+    has_rows = kinematic_cts_offset[joint + 1] > row_start
+    for k in range(6 - joint_num_dofs[joint]):
+        state_kin[kin_start + k] = row_kin[row_start + k] if has_rows else 0.0
     # DoFs without a row of a given kind report zero.
     for dof in range(dof_start, dof_start + joint_num_dofs[joint]):
         dof_dyn[dof] = 0.0
@@ -2179,13 +2196,13 @@ def convert_geometries(
 
 
 def gather_joint_multipliers(model: ModelKamino, src: StateKamino, dst) -> None:
-    """Copy per-DoF multipliers into constraint rows.
+    """Copy joint multipliers from the state into constraint rows.
 
     Args:
         model: The Kamino model that defines the constraint rows.
-        src: The state holding the per-DoF multipliers.
-        dst: A container whose ``lambda_dyn_j``, ``lambda_f_j``, and ``lambda_tau_j``
-            arrays are indexed by constraint row, such as :class:`JointsData`.
+        src: The state holding the multipliers.
+        dst: A container whose ``lambda_kin_j``, ``lambda_dyn_j``, ``lambda_f_j``, and
+            ``lambda_tau_j`` arrays are indexed by constraint row, such as :class:`JointsData`.
     """
     if model.size.sum_of_num_joints == 0:
         return
@@ -2194,6 +2211,7 @@ def gather_joint_multipliers(model: ModelKamino, src: StateKamino, dst) -> None:
         dim=model.size.sum_of_num_joints,
         inputs=[
             model.joints.dofs_offset,
+            model.joints.kinematic_cts_offset,
             model.joints.num_dynamic_cts,
             model.joints.dynamic_cts_offset,
             model.joints.dynamic_cts_axis,
@@ -2203,25 +2221,27 @@ def gather_joint_multipliers(model: ModelKamino, src: StateKamino, dst) -> None:
             model.joints.num_effort_cts,
             model.joints.effort_cts_offset,
             model.joints.effort_cts_axis,
+            src.lambda_kin_j,
             src.lambda_dyn_j,
             src.lambda_f_j,
             src.lambda_tau_j,
         ],
-        outputs=[dst.lambda_dyn_j, dst.lambda_f_j, dst.lambda_tau_j],
+        outputs=[dst.lambda_kin_j, dst.lambda_dyn_j, dst.lambda_f_j, dst.lambda_tau_j],
         device=model.device,
     )
 
 
 def scatter_joint_multipliers(model: ModelKamino, src, dst: StateKamino) -> None:
-    """Copy constraint-row multipliers into per-DoF arrays.
+    """Copy constraint-row multipliers into the state.
 
-    Each joint DoF receives the multiplier of its row of each kind, or zero if it has none.
+    Each joint constraint receives its kinematic multiplier, and each joint DoF the multiplier of
+    its row of each other kind. Entries without a row receive zero.
 
     Args:
         model: The Kamino model that defines the constraint rows.
-        src: A container whose ``lambda_dyn_j``, ``lambda_f_j``, and ``lambda_tau_j``
-            arrays are indexed by constraint row, such as :class:`JointsData`.
-        dst: The state receiving the per-DoF multipliers.
+        src: A container whose ``lambda_kin_j``, ``lambda_dyn_j``, ``lambda_f_j``, and
+            ``lambda_tau_j`` arrays are indexed by constraint row, such as :class:`JointsData`.
+        dst: The state receiving the multipliers.
     """
     if model.size.sum_of_num_joints == 0:
         return
@@ -2230,6 +2250,7 @@ def scatter_joint_multipliers(model: ModelKamino, src, dst: StateKamino) -> None
         dim=model.size.sum_of_num_joints,
         inputs=[
             model.joints.dofs_offset,
+            model.joints.kinematic_cts_offset,
             model.joints.num_dynamic_cts,
             model.joints.dynamic_cts_offset,
             model.joints.dynamic_cts_axis,
@@ -2240,10 +2261,11 @@ def scatter_joint_multipliers(model: ModelKamino, src, dst: StateKamino) -> None
             model.joints.effort_cts_offset,
             model.joints.effort_cts_axis,
             model.joints.num_dofs,
+            src.lambda_kin_j,
             src.lambda_dyn_j,
             src.lambda_f_j,
             src.lambda_tau_j,
         ],
-        outputs=[dst.lambda_dyn_j, dst.lambda_f_j, dst.lambda_tau_j],
+        outputs=[dst.lambda_kin_j, dst.lambda_dyn_j, dst.lambda_f_j, dst.lambda_tau_j],
         device=model.device,
     )

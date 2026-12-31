@@ -1020,7 +1020,6 @@ class SolverKaminoImpl(SolverBase):
         wp.copy(self._data.joints.q_j, state_in.q_j)
         wp.copy(self._data.joints.q_j_p, state_in.q_j_p)
         wp.copy(self._data.joints.dq_j, state_in.dq_j)
-        wp.copy(self._data.joints.lambda_kin_j, state_in.lambda_kin_j)
         gather_joint_multipliers(self._model, state_in, self._data.joints)
         # Alias read-only control inputs
         self._data.joints.tau_j = control_in.tau_j
@@ -1041,7 +1040,6 @@ class SolverKaminoImpl(SolverBase):
         wp.copy(state_out.q_j, self._data.joints.q_j)
         wp.copy(state_out.q_j_p, self._data.joints.q_j_p)
         wp.copy(state_out.dq_j, self._data.joints.dq_j)
-        wp.copy(state_out.lambda_kin_j, self._data.joints.lambda_kin_j)
         scatter_joint_multipliers(self._model, self._data.joints, state_out)
 
     ###

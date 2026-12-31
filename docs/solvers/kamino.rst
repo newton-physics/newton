@@ -708,7 +708,8 @@ each step. Kamino reads them back as the warm start of the next step:
 - ``joint_lambdas_f``: Coulomb joint friction, one entry per joint DoF.
 - ``joint_lambdas_tau``: effort-limited implicit PD, one entry per joint DoF.
 
-A DoF without a constraint of the given kind reads zero. Register the
+A DoF without a constraint of the given kind reads zero, and so do the
+kinematic constraints of a joint between two immovable bodies. Register the
 attributes before finalizing the model so :meth:`~newton.Model.state`
-allocates them; otherwise the first step or reset allocates them, which is not
-safe during CUDA graph capture.
+allocates them; otherwise the first step or reset allocates them, which raises
+:class:`RuntimeError` during graph capture.

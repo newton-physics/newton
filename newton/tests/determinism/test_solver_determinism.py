@@ -659,6 +659,7 @@ def _build_kamino_scene(device, *, world_count=16, num_links=3, start_at_limit=F
         world.add_articulation(joints)
 
     scene = newton.ModelBuilder()
+    newton.solvers.SolverKamino.register_custom_attributes(scene)
     scene.add_ground_plane(cfg=cfg if not num_links else None)
     for w in range(world_count):
         scene.add_world(world, xform=wp.transform(wp.vec3(6.0 * w, 0.0, 0.0), wp.quat_identity()))

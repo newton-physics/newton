@@ -52,6 +52,8 @@ class Example:
         self.sim_dt = self.frame_dt / self.sim_substeps
 
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, GRAVITY))
+        if self.solver_name == "kamino":
+            newton.solvers.SolverKamino.register_custom_attributes(builder)
         builder.rigid_gap = 0.001
         builder.default_shape_cfg.ke = 1.0e5
         builder.default_shape_cfg.kd = 0.0

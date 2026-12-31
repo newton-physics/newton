@@ -114,8 +114,9 @@ class StateKamino:
 
     lambda_kin_j: wp.array[wp.float32] | None = None
     """
-    Array of generalized joint kinematic constraint forces [N or N·m].
-    Shape of ``(sum_of_num_kinematic_joint_cts,)``.
+    Array of generalized joint kinematic constraint forces [N or N·m], one entry per
+    joint constraint. Joints without kinematic constraint rows hold zero.
+    Shape of ``(sum_of_num_joint_constraints,)``.
     """
 
     lambda_dyn_j: wp.array[wp.float32] | None = None
@@ -268,6 +269,9 @@ class StateKamino:
 
         Returns:
             A :class:`StateKamino` object that aliases the data of the input :class:`newton.State`.
+
+        Raises:
+            RuntimeError: If ``state`` lacks a Kamino state attribute during graph capture.
         """
         # Ensure the state is valid
         if state is None:
@@ -289,6 +293,7 @@ class StateKamino:
         if hasattr(state, "body_f_total"):
             body_f_total = state.body_f_total
         else:
+            _raise_if_capturing_allocation("body_f_total", state.body_f.size, device)
             body_f_total = wp.zeros_like(state.body_f)
             state.body_f_total = body_f_total
 
@@ -297,20 +302,22 @@ class StateKamino:
         if hasattr(state, "joint_q_prev"):
             joint_q_prev = state.joint_q_prev
         else:
+            _raise_if_capturing_allocation("joint_q_prev", state.joint_q.size, device)
             joint_q_prev = wp.clone(state.joint_q)
             state.joint_q_prev = joint_q_prev
 
         # If the state contains the Kamino-specific `joint_lambdas` custom attribute,
         # capture a reference to it; otherwise, create a new array for it.
-        # The attribute has JOINT_CONSTRAINT frequency and should therefore correspond to joint kinematic constraints.
+        # The attribute has JOINT_CONSTRAINT frequency, so it also has entries for joints without constraint rows.
         if (
             hasattr(state, "joint_lambdas")
             and state.joint_lambdas is not None
-            and state.joint_lambdas.shape == (size.sum_of_num_kinematic_joint_cts,)
+            and state.joint_lambdas.shape == (size.sum_of_num_joint_constraints,)
         ):
             lambda_kin_j = state.joint_lambdas
         else:
-            lambda_kin_j = wp.zeros(shape=(size.sum_of_num_kinematic_joint_cts,), dtype=wp.float32, device=device)
+            _raise_if_capturing_allocation("joint_lambdas", size.sum_of_num_joint_constraints, device)
+            lambda_kin_j = wp.zeros(shape=(size.sum_of_num_joint_constraints,), dtype=wp.float32, device=device)
             state.joint_lambdas = lambda_kin_j
 
         # Per-DoF multipliers for the joint dynamic, friction, and effort-limit constraints
@@ -397,6 +404,25 @@ class StateKamino:
 
 
 ###
+# State attribute allocation
+###
+
+
+def _raise_if_capturing_allocation(name: str, size: int, device: wp.Device) -> None:
+    """Raise if the state attribute ``name`` would be allocated during graph capture.
+
+    Such an array is freed with the graph and cleared by every replay, which discards the warm start.
+    Empty arrays are safe: they allocate nothing, and models do not store attributes without rows.
+    """
+    if size > 0 and device.is_capturing:
+        raise RuntimeError(
+            f"SolverKamino state attribute '{name}' must be allocated before graph capture. "
+            "Call SolverKamino.register_custom_attributes() on the builder before finalizing the model, "
+            "or run one uncaptured solver step before capture."
+        )
+
+
+###
 # Joint multiplier attributes
 ###
 
@@ -409,12 +435,13 @@ def _joint_multiplier_dofs(model: Model, state: State) -> tuple[wp.array, ...]:
 
     The arrays are allocated by :meth:`newton.Model.state` when the attributes are registered
     through :meth:`SolverKamino.register_custom_attributes`. Otherwise they are allocated here,
-    which is not safe inside a CUDA graph capture.
+    which raises :class:`RuntimeError` during graph capture.
     """
     arrays = []
     for name in JOINT_MULTIPLIER_ATTRIBUTES:
         array = getattr(state, name, None)
         if not isinstance(array, wp.array) or array.shape != (model.joint_dof_count,):
+            _raise_if_capturing_allocation(name, model.joint_dof_count, model.device)
             array = wp.zeros(shape=(model.joint_dof_count,), dtype=wp.float32, device=model.device)
             setattr(state, name, array)
         arrays.append(array)
