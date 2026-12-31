@@ -787,16 +787,23 @@ def compute_inertia_shape(
         if is_solid:
             return solid
         else:
-            thickness = _validate_hollow_thickness("cone", thickness, (("radius", scale[0]), ("half_height", scale[1])))
+            radius, half_height = float(scale[0]), float(scale[1])
+            slant = math.hypot(radius, 2.0 * half_height)
+            inradius = 2.0 * radius * half_height / (radius + slant) if radius > 0.0 else 0.0
+            thickness = _validate_hollow_thickness("cone", thickness, (("inradius", inradius),))
             if thickness == 0.0:
                 return 0.0, solid[1], wp.mat33()
-            hollow = compute_inertia_cone(density, scale[0] - thickness, scale[1] - thickness)
+            # Offsetting the base and the slanted side inward by ``thickness`` gives a similar cone:
+            # the base plane moves up by ``thickness`` and the apex down by ``thickness * slant / radius``.
+            inner_scale = 1.0 - thickness / inradius
+            inner_center = wp.vec3(0.0, 0.0, 0.5 * thickness * (1.0 - slant / radius))
+            hollow = compute_inertia_cone(density, radius * inner_scale, half_height * inner_scale)
             m_shell = solid[0] - hollow[0]
             # Cones have non-zero COM so outer and inner cones have different COMs;
             # compute the shell COM as the weighted difference, then shift both
             # inertia tensors to the shell COM before subtracting (parallel-axis theorem).
             com_s = np.array(solid[1])
-            com_i = np.array(hollow[1])
+            com_i = np.array(hollow[1] + inner_center)
             com_shell = (solid[0] * com_s - hollow[0] * com_i) / m_shell
 
             def _shift_inertia(mass, I_mat, com_from, com_to):
