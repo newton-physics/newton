@@ -1204,6 +1204,51 @@ class TestImportMjcfBasic(unittest.TestCase):
         self.assertTrue(collision_flags & ShapeFlags.COLLIDE_SHAPES)
         self.assertTrue(collision_flags & ShapeFlags.VISIBLE)
 
+    def test_exclude_world_body_filters_worldbody_geoms(self):
+        """Filter worldbody geoms when <exclude> names MuJoCo's built-in "world" body."""
+        builder = newton.ModelBuilder()
+        builder.add_mjcf("""
+<mujoco>
+    <asset><hfield name="h" nrow="2" ncol="2" size="1 1 0.1 0.1"/></asset>
+    <worldbody>
+        <geom name="floor" type="plane" size="1 1 0.1"/>
+        <body name="c"><geom name="terrain" type="hfield" hfield="h"/></body>
+        <body name="a"><freejoint/><geom name="ga" size="0.1"/></body>
+        <body name="b"><freejoint/><geom name="gb" size="0.1"/></body>
+    </worldbody>
+    <contact><exclude body1="world" body2="b"/></contact>
+</mujoco>
+""")
+        model = builder.finalize(device="cpu")
+        labels = [label.split("/")[-1] for label in model.shape_label]
+        pairs = {frozenset((labels[a], labels[b])) for a, b in model.shape_contact_pairs.numpy()}
+        # The heightfield belongs to body "c", so excluding "world" leaves its pair with "b".
+        self.assertIn(frozenset(("floor", "ga")), pairs)
+        self.assertIn(frozenset(("terrain", "gb")), pairs)
+        self.assertNotIn(frozenset(("floor", "gb")), pairs)
+
+    def test_exclude_world_body_filters_composed_frame_geoms(self):
+        """Keep world ownership of a worldbody frame geom composed onto a parent body."""
+        builder = newton.ModelBuilder()
+        base = builder.add_body()
+        builder.add_mjcf(
+            """
+<mujoco>
+    <worldbody>
+        <frame><geom name="floor" size="0.1"/></frame>
+        <body name="b"><freejoint/><geom name="gb" size="0.1"/></body>
+    </worldbody>
+    <contact><exclude body1="world" body2="b"/></contact>
+</mujoco>
+""",
+            parent_body=base,
+            # The default fixed joint would already filter parent against child and hide the exclusion.
+            base_joint={"joint_type": newton.JointType.FIXED, "collision_filter_parent": False},
+        )
+        labels = [label.split("/")[-1] for label in builder.shape_label]
+        pair = tuple(sorted((labels.index("floor"), labels.index("gb"))))
+        self.assertIn(pair, builder.shape_collision_filter_pairs)
+
     def test_massless_fixed_root_default_preserves_topology(self):
         builder = newton.ModelBuilder()
         builder.add_mjcf(MASSLESS_FIXED_ROOT_WITH_INTERNAL_FIXED_MJCF)
