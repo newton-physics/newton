@@ -1204,11 +1204,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
     @staticmethod
     def _parse_actuatorgroupdisable(value: str | int, context: dict[str, Any] | None = None) -> int:
-        """Parse an actuator group list such as ``"1 3"`` into MuJoCo's ``disableactuator`` bitmask."""
-        if not isinstance(value, str):
+        """Parse an actuator group list into MuJoCo's ``disableactuator`` bitmask.
+
+        MJCF authors the groups as a string such as ``"1 3"``, and USD as an ``int[]``.
+        """
+        if isinstance(value, (int, np.integer)):
             return int(value)
         mask = 0
-        for token in value.split():
+        for token in value.split() if isinstance(value, str) else value:
             group = int(token)
             if not 0 <= group <= 30:
                 raise ValueError(f"MJCF option actuatorgroupdisable groups must be in [0, 30], got {group}")
@@ -2445,6 +2448,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 namespace="mujoco",
                 mjcf_attribute_name="actuatorgroupdisable",
                 mjcf_value_transformer=cls._parse_actuatorgroupdisable,
+                usd_attribute_name="mjc:option:actuatorgroupdisable",
+                usd_value_transformer=cls._parse_actuatorgroupdisable,
             )
         )
         builder.add_custom_attribute(
