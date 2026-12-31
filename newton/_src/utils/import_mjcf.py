@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import warnings
@@ -73,6 +74,10 @@ _ACTUATOR_SHORTCUT_DEFAULTS = {
         "mujoco:actuator_biastype": 2,  # muscle
     },
     "intvelocity": {"mujoco:actuator_biastype": 1, "mujoco:actuator_dyntype": 1},
+    "cylinder": {
+        "mujoco:actuator_dyntype": 2,  # filter
+        "mujoco:actuator_biastype": 1,  # affine
+    },
     "damper": {
         "mujoco:actuator_gaintype": 1,  # affine
         "mujoco:actuator_biastype": 0,  # none
@@ -106,6 +111,7 @@ _MJCF_PARTIAL_VECTORS = {
         ("motor", "position", "velocity", "intvelocity", "pid", "damper", "cylinder", "muscle", "dcmotor"),
         _ACTUATOR_VECTORS,
     ),
+    "cylinder": _ACTUATOR_VECTORS | {"bias"},
 }
 
 
@@ -1207,10 +1213,11 @@ def parse_mjcf(
 
     def actuator_attrib(element: ET.Element) -> dict[str, str]:
         # Empty numeric attributes are unset, so they do not replace inherited values.
+        numeric = _SHARED_ACTUATOR_NUMERIC_ATTRS
+        if element.tag == "cylinder":
+            numeric |= {"area", "diameter", "timeconst", "bias"}
         attrib = {
-            key: value
-            for key, value in element.attrib.items()
-            if key not in _SHARED_ACTUATOR_NUMERIC_ATTRS or value.strip(_C_WHITESPACE)
+            key: value for key, value in element.attrib.items() if key not in numeric or value.strip(_C_WHITESPACE)
         }
         # These shortcuts force clamping, both when writing defaults and on the actual actuator.
         if element.tag in {"damper", "adhesion"}:
@@ -1251,9 +1258,28 @@ def parse_mjcf(
                 shared = {key: value for key, value in attrib.items() if key in _SHARED_ACTUATOR_DEFAULTS}
                 shared |= shortcut_default_resets(child)
                 defaults["actuator"] = merge_attrib(defaults.get("actuator", {}), shared, tag="actuator")
-                defaults[child.tag] = {
-                    key: value for key, value in attrib.items() if key not in _SHARED_ACTUATOR_DEFAULTS
-                }
+                specific = {key: value for key, value in attrib.items() if key not in _SHARED_ACTUATOR_DEFAULTS}
+                if child.tag not in ("general", "cylinder"):
+                    defaults[child.tag] = specific
+                    continue
+                # <general> and <cylinder> defaults write the same parameters, so the later element wins.
+                if child.tag == "general":
+                    defaults[child.tag] = specific
+                    cylinder = {
+                        key: " ".join(specific[source].split()[:count])
+                        for key, source, count in (
+                            ("area", "gainprm", 1),
+                            ("timeconst", "dynprm", 1),
+                            ("bias", "biasprm", 3),
+                        )
+                        if source in specific
+                    }
+                else:
+                    cylinder = dict(specific)
+                    diameter = _parse_actuator_float(cylinder.pop("diameter", "-1"))
+                    if diameter >= 0.0:
+                        cylinder["area"] = str(math.pi / 4.0 * diameter * diameter)
+                defaults["cylinder"] = merge_attrib(defaults.get("cylinder", {}), cylinder, tag="cylinder")
             else:
                 class_defaults[class_name][child.tag] = (
                     material_attrib(child) if child.tag == "material" else child.attrib
@@ -4929,6 +4955,15 @@ def parse_mjcf(
                 gainprm = vec10(*muscle_params, 0.0)
                 biasprm = vec10(*muscle_params, 0.0)
 
+            elif actuator_type == "cylinder":
+                timeconst = _parse_actuator_float(merged_attrib.get("timeconst", "1"))
+                area = _parse_actuator_float(merged_attrib.get("area", "1"))
+                diameter = _parse_actuator_float(merged_attrib.get("diameter", "-1"))
+                if diameter >= 0.0:
+                    area = math.pi / 4.0 * diameter * diameter
+                gainprm = vec10(area, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+                biasprm = _parse_actuator_parameters(merged_attrib.get("bias", "0"))
+
             elif actuator_type == "damper":
                 kv = parse_float(merged_attrib, "kv", 1.0)
                 gainprm = vec10(0.0, 0.0, -kv, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
@@ -4962,6 +4997,8 @@ def parse_mjcf(
                 parsing_mode="mjcf",
                 context={"actuator_name": act_name},
             )
+            if actuator_type == "cylinder":
+                parsed_attrs["mujoco:actuator_dynprm"] = vec10(timeconst, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
             if actuator_type == "muscle":
                 parsed_attrs["mujoco:actuator_dynprm"] = vec10(
                     float(timeconst[0]), float(timeconst[1]), tausmooth, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
