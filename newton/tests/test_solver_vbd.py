@@ -7042,6 +7042,32 @@ def _scalar_tet_lookahead_matches_reference(test, device):
         np.testing.assert_allclose(scalar, reference, rtol=2e-6, atol=2e-6)
 
 
+def _scalar_particle_correction(test, device):
+    """Check the displacement and residual on both sides of the determinant cutoff."""
+    for mass, correction in ((1.0e-3, 0.0), (2.0e-3, -0.125)):
+        with test.subTest(mass=mass):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.25))
+            builder.add_particles(
+                pos=[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)],
+                vel=[(0.0, 0.0, 0.0)] * 4,
+                mass=[0.0, 0.0, 0.0, mass],
+            )
+            builder.add_tetrahedron(0, 1, 2, 3, k_mu=0.0, k_lambda=6.0 * mass)
+            builder.color()
+            model = builder.finalize(device=device)
+            solver = newton.solvers.SolverVBD(model, iterations=1, particle_enable_tile_solve=False)
+            observables = solver.observables({solver.ObservableKind.SOLVER_RESIDUAL})
+            state_out = model.state()
+            solver.step(model.state(), state_out, None, None, 1.0, observables=observables)
+
+            # With dt = 1 and volume 1/6, H = diag(m, m, 2m). Its determinants are 2e-9 and 1.6e-8.
+            # The predicted extension is 0.25 m and the restoring force is -m/4.
+            expected = model.particle_q.numpy().copy()
+            expected[3, 2] += 0.25 + correction
+            np.testing.assert_allclose(state_out.particle_q.numpy(), expected, rtol=2.0e-7)
+            np.testing.assert_allclose(observables.solver_residual.numpy()[-1], -0.25 * mass * correction, rtol=2.0e-6)
+
+
 def _tet_only_tile_solve_matches_scalar(test, device):
     """Solve a high-valence tet mesh in tet-only and general tiles like the scalar kernel."""
     # The central particle has 17 adjacent tets, exercising a second 16-lane batch.
@@ -8038,6 +8064,12 @@ add_function_test(
     TestSolverVBD,
     "test_scalar_tet_lookahead_matches_reference",
     _scalar_tet_lookahead_matches_reference,
+    devices=devices,
+)
+add_function_test(
+    TestSolverVBD,
+    "test_scalar_particle_correction",
+    _scalar_particle_correction,
     devices=devices,
 )
 add_function_test(
@@ -10883,6 +10915,43 @@ def test_kinematic_particle_dat_large_jump(test, device):
     np.testing.assert_array_equal(state.particle_q.numpy()[0], target[0])
 
 
+def test_particle_prediction(test, device):
+    """Check inactive, massless, kinematic and dynamic particles before and after VBD iterations."""
+    dt = 0.25
+    active = newton.ParticleFlags.ACTIVE
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -8.0))
+    builder.add_particles(
+        pos=[(float(i), 0.0, 0.0) for i in range(4)],
+        vel=[(1.0, 1.0, 1.0)] * 4,
+        mass=[2.0, 0.0, 2.0, 2.0],
+        flags=[0, active, active | newton.ParticleFlags.KINEMATIC, active],
+    )
+    builder.color()
+    model = builder.finalize(device=device)
+    control = model.control()
+    target = (2.0, 0.25, 0.0)
+    control.particle_target_q.fill_(wp.vec3(target))
+
+    # The dynamic particle accelerates at (4, -2, -6) m/s². All increments are exact in float32.
+    force = wp.vec3(8.0, -4.0, 4.0)
+    displacement = np.zeros((4, 3), dtype=np.float32)
+    displacement[3] = (0.5, 0.125, -0.125)
+    start = model.particle_q.numpy()
+    expected = start + displacement
+    expected[2] = target
+
+    for iterations in (0, 2):
+        with test.subTest(iterations=iterations):
+            solver = newton.solvers.SolverVBD(model, iterations=iterations)
+            state_in, state_out = model.state(), model.state()
+            state_in.particle_f.fill_(force)
+            solver.step(state_in, state_out, control, None, dt)
+            np.testing.assert_array_equal(solver.inertia.numpy(), expected)
+            np.testing.assert_array_equal(solver.particle_displacements.numpy(), displacement)
+            np.testing.assert_array_equal(state_out.particle_q.numpy(), expected)
+            np.testing.assert_array_equal(state_out.particle_qd.numpy(), (expected - start) / dt)
+
+
 def test_kinematic_particle_zero_iterations(test, device):
     """With iterations=0 the output state still receives the kinematic target."""
     dt = 1.0e-3
@@ -10940,6 +11009,7 @@ for _name, _func, _devices in (
     ("test_kinematic_particle_friction_drag", test_kinematic_particle_friction_drag, _kinematic_devices),
     ("test_kinematic_particle_release", test_kinematic_particle_release, _kinematic_devices),
     ("test_kinematic_particle_dat_large_jump", test_kinematic_particle_dat_large_jump, _kinematic_devices),
+    ("test_particle_prediction", test_particle_prediction, _kinematic_devices),
     ("test_kinematic_particle_zero_iterations", test_kinematic_particle_zero_iterations, _kinematic_devices),
     ("test_kinematic_particle_graph_capture", test_kinematic_particle_graph_capture, cuda_devices),
 ):

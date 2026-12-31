@@ -24,7 +24,7 @@ from newton._src.solvers.solver import _set_module_options_if_changed
 from newton._src.solvers.style3d import contact as style3d_contact_kernels
 from newton._src.solvers.style3d import kernels as style3d_kernels
 from newton._src.solvers.style3d.collision import kernels as style3d_collision_kernels
-from newton._src.solvers.vbd import contact_predictor, particle_vbd_kernels, vbd_coupling_kernels
+from newton._src.solvers.vbd import contact_predictor, particle_derivatives, particle_vbd_kernels, vbd_coupling_kernels
 from newton._src.solvers.xpbd import kernels as xpbd_kernels
 from newton._src.solvers.xpbd import tendon_kernels as xpbd_tendon_kernels
 from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
@@ -94,15 +94,15 @@ def _assert_snapshots_equal(first, second):
             raise AssertionError(f"non-deterministic {field}: values match but bit patterns differ")
 
 
-def _build_soft_body(device):
+def _soft_body_builder(dim=3):
     builder = newton.ModelBuilder()
     builder.add_soft_grid(
         pos=wp.vec3(-0.2, -0.2, 0.5),
         rot=wp.quat_identity(),
         vel=wp.vec3(0.0, 0.0, -0.1),
-        dim_x=3,
-        dim_y=3,
-        dim_z=3,
+        dim_x=dim,
+        dim_y=dim,
+        dim_z=dim,
         cell_x=0.1,
         cell_y=0.1,
         cell_z=0.1,
@@ -113,6 +113,11 @@ def _build_soft_body(device):
         fix_left=True,
         particle_radius=0.01,
     )
+    return builder
+
+
+def _build_soft_body(device):
+    builder = _soft_body_builder()
     builder.color()
     return builder.finalize(device=device)
 
@@ -159,6 +164,78 @@ def _check_particle_determinism(device, solver_name):
 
 def test_particle_determinism(test, device, solver_name):
     _run_isolated(test, "_check_particle_determinism", str(device), solver_name)
+
+
+def _check_vbd_particle_backward(device):
+    """Check shared gradient modules and dynamic scatter capacity during CUDA graph replay."""
+    builder = _soft_body_builder(dim=6)
+    builder.add_spring(0, builder.particle_count - 1, ke=100.0, kd=2.0, control=0.0)
+    builder.color()
+    # Separate high-valence vertices so that even a tiled launch needs
+    # more than one incident tetrahedron per lane on average.
+    degree = np.bincount(np.asarray(builder.tet_indices).ravel())
+    groups = []
+    for group in builder.particle_color_groups:
+        dense = degree[group] > particle_vbd_kernels.TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE
+        groups.extend(part for part in (group[dense], group[~dense]) if part.size)
+    builder.set_coloring(groups)
+    model = builder.finalize(device=device, requires_grad=True)
+    start, end = model.state(), model.state()
+    rng = np.random.default_rng(42)
+    seed = wp.array(rng.normal(size=(model.particle_count, 3)), dtype=wp.vec3, device=device)
+    start.particle_qd.assign(rng.normal(size=(model.particle_count, 3)))
+
+    inputs = {
+        "positions": start.particle_q,
+        "gravity": model.gravity,
+        "materials": model.tet_materials,
+        "rest_lengths": model.spring_rest_length,
+    }
+
+    def gradients(solver, mode):
+        adjoint = solver._particle_adjoint
+        for module in (particle_derivatives, adjoint.corrections.module, adjoint.springs.module):
+            if wp.get_module_options(module)["deterministic"] != mode:
+                raise AssertionError(f"VBD backward module {module} did not use {mode}")
+        return {name: array.grad.numpy().copy() for name, array in inputs.items()}
+
+    disabled = wp.DeterministicMode.NOT_GUARANTEED
+    for tiled in (False, True):
+        options = {"iterations": 2, "particle_enable_tile_solve": tiled}
+        if tiled:
+            with mock.patch.object(wp.config, "deterministic", disabled):
+                solver = newton.solvers.SolverVBD(model, deterministic=DETERMINISTIC_MODE, **options)
+        else:
+            solver = newton.solvers.SolverVBD(model, **options)
+        with wp.Tape() as tape:
+            solver.step(start, end, None, None, 1.0 / 120.0)
+        tape.backward(grads={end.particle_q: seed})
+        expected = gradients(solver, DETERMINISTIC_MODE)
+        tape.zero()
+
+        # A second solver can change the shared Warp modules between
+        # recording and replaying the first solver's tape.
+        other = newton.solvers.SolverVBD(model, deterministic=disabled, **options)
+        with wp.Tape() as other_tape:
+            other.step(start, end, None, None, 1.0 / 120.0)
+        other_tape.backward(grads={end.particle_q: seed})
+        for name, grad in gradients(other, disabled).items():
+            np.testing.assert_allclose(grad, expected[name], rtol=1.0e-5, atol=1.0e-6)
+        other_tape.zero()
+
+        with wp.ScopedCapture(device=device) as capture:
+            tape.backward(grads={end.particle_q: seed})
+        for _ in range(2):
+            wp.capture_launch(capture.graph)
+            _assert_snapshots_equal(expected, gradients(solver, DETERMINISTIC_MODE))
+            tape.zero()
+
+
+def test_vbd_particle_backward(test, device):
+    """Check that CUDA graph replay reproduces the eager VBD particle gradients exactly."""
+    if not wp.is_mempool_enabled(device):
+        test.skipTest("CUDA graph capture requires a memory pool")
+    _run_isolated(test, "_check_vbd_particle_backward", str(device), deterministic_mode=DETERMINISTIC_MODE)
 
 
 def _build_style3d_contact_scene(device, dynamics):
@@ -1133,6 +1210,9 @@ class TestSolverDeterminismOptions(unittest.TestCase):
 
 
 devices = get_cuda_test_devices(mode="basic")
+add_function_test(
+    TestSolverDeterminism, "test_vbd_particle_backward", test_vbd_particle_backward, devices=devices, check_output=False
+)
 add_function_test(
     TestSolverDeterminism,
     "test_featherstone_mimic_determinism",

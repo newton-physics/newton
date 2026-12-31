@@ -71,19 +71,23 @@ NUM_THREADS_PER_COLLISION_PRIMITIVE = 4
 TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE = 16
 
 
-@wp.func_native(
-    """
+# Each half-warp sums its own particle. During replay the other half can
+# be fixed or absent, so only name the participating lanes in the mask.
+_HALF_WARP_SUM = """
     #if defined(__CUDA_ARCH__)
-    float r = v;
-    r += __shfl_xor_sync(0xffffffffu, r, 8, 16);
-    r += __shfl_xor_sync(0xffffffffu, r, 4, 16);
-    r += __shfl_xor_sync(0xffffffffu, r, 2, 16);
-    r += __shfl_xor_sync(0xffffffffu, r, 1, 16);
-    return r;
-    #else
-    return v;
+    const unsigned mask = 0xffffu << (threadIdx.x & 16);
+    r += __shfl_xor_sync(mask, r, 8, 16);
+    r += __shfl_xor_sync(mask, r, 4, 16);
+    r += __shfl_xor_sync(mask, r, 2, 16);
+    r += __shfl_xor_sync(mask, r, 1, 16);
     #endif
-    """
+"""
+
+
+# The sum is returned to every lane, so its transpose is the same sum.
+@wp.func_native(
+    f"float r = v;{_HALF_WARP_SUM}return r;",
+    adj_snippet=f"float r = adj_ret;{_HALF_WARP_SUM}adj_v += r;",
 )
 def _warp_half_reduce_sum(v: wp.float32) -> wp.float32: ...
 
@@ -349,6 +353,30 @@ def compute_cofactor(F: wp.mat33) -> wp.mat33:
     )
 
 
+_MIN_MEMBRANE_AREA_SQ = 1.0e-20
+
+
+@wp.func(inline=True)
+def _membrane_area_and_normal(area_vector: wp.vec3):
+    ratio = wp.sqrt(wp.max(wp.length_sq(area_vector), _MIN_MEMBRANE_AREA_SQ))
+    return ratio, area_vector * (1.0 / ratio)
+
+
+@wp.func_grad(_membrane_area_and_normal)
+def _adj_membrane_area_and_normal(area_vector: wp.vec3, ratio_grad: float, normal_grad: wp.vec3):
+    area_sq = wp.length_sq(area_vector)
+    inv_ratio = 1.0 / wp.sqrt(wp.max(area_sq, _MIN_MEMBRANE_AREA_SQ))
+    if area_sq > _MIN_MEMBRANE_AREA_SQ:
+        normal = area_vector * inv_ratio
+        # Project before scaling by 1/J. Differentiating the quotient directly
+        # can cancel the area derivative on nearly collapsed triangles.
+        tangent = wp.cross(normal, wp.cross(normal_grad, normal))
+        wp.adjoint[area_vector] += ratio_grad * normal + inv_ratio * tangent
+    else:
+        # max(area_sq, floor) selects the constant at equality.
+        wp.adjoint[area_vector] += inv_ratio * normal_grad
+
+
 @wp.func
 def _evaluate_membrane_from_vertices(
     v0: int,
@@ -385,11 +413,8 @@ def _evaluate_membrane_from_vertices(
     # The Gram determinant subtracts nearly equal large values for stretched,
     # almost collinear columns. Use the equivalent cross-product area instead.
     area_vector = wp.cross(f0, f1)
-    J_s_sq = wp.length_sq(area_vector)
-    J_s_sq = wp.max(J_s_sq, 1.0e-20)
-    J_s = wp.sqrt(J_s_sq)
+    J_s, normal = _membrane_area_and_normal(area_vector)
     inv_J_s = 1.0 / J_s
-    normal = area_vector * inv_J_s
 
     # Convert Lamé parameters to stable Neo-Hookean parameters per Smith et al.
     # 2018, §3.4 (eq. 13): mu_NH = mu_Lamé, lambda_NH = lambda_Lamé + mu_Lamé.
@@ -1119,6 +1144,15 @@ def vbd_apply_particle_kinematic_targets(
         pos[particle] = target_q[particle]
 
 
+@wp.func(inline=True)
+def _predict_particle_displacement(
+    dt: float, vel: wp.vec3, gravity: wp.vec3, external_force: wp.vec3, inv_mass: float
+) -> wp.vec3:
+    """Return the inertial displacement of a dynamic particle before contact truncation."""
+    vel_new = vel + (gravity + external_force * inv_mass) * dt
+    return vel_new * dt
+
+
 @wp.kernel
 def forward_step(
     dt: float,
@@ -1142,11 +1176,12 @@ def forward_step(
         return
     world_idx = particle_world[particle]
     world_g = gravity[world_idx]
-    vel_new = vel[particle] + (world_g + external_force[particle] * inv_mass[particle]) * dt
-    inertia = pos[particle] + vel_new * dt
-    inertia_out[particle] = inertia
+    displacement = _predict_particle_displacement(
+        dt, vel[particle], world_g, external_force[particle], inv_mass[particle]
+    )
+    inertia_out[particle] = pos[particle] + displacement
     if displacements_out:
-        displacements_out[particle] = vel_new * dt
+        displacements_out[particle] = displacement
 
 
 @wp.kernel
@@ -1456,9 +1491,11 @@ def _accumulate_membrane(
     particle_adjacency: MeshAdjacencyData,
     f: wp.vec3,
     h: wp.mat33,
+    lane: int = 0,
+    stride: int = 1,
 ) -> tuple[wp.vec3, wp.mat33]:
     if tri_indices.shape[0] > 0:
-        for i_adj_tri in range(get_vertex_num_adjacent_faces(particle_adjacency, particle_index)):
+        for i_adj_tri in range(lane, get_vertex_num_adjacent_faces(particle_adjacency, particle_index), stride):
             tri_index, vertex_order = get_vertex_adjacent_face_id_order(particle_adjacency, particle_index, i_adj_tri)
 
             # fmt: off
@@ -1510,9 +1547,12 @@ def _accumulate_bending(
     particle_adjacency: MeshAdjacencyData,
     f: wp.vec3,
     h: wp.mat33,
+    lane: int = 0,
+    stride: int = 1,
+    selected_corner_only: bool = False,
 ) -> tuple[wp.vec3, wp.mat33]:
     if edge_indices.shape[0] > 0:
-        for i_adj_edge in range(get_vertex_num_adjacent_edges(particle_adjacency, particle_index)):
+        for i_adj_edge in range(lane, get_vertex_num_adjacent_edges(particle_adjacency, particle_index), stride):
             nei_edge_index, vertex_order_on_edge = get_vertex_adjacent_edge_id_order(
                 particle_adjacency, particle_index, i_adj_edge
             )
@@ -1528,6 +1568,7 @@ def _accumulate_bending(
                     edge_bending_properties[nei_edge_index, 0],
                     edge_bending_properties[nei_edge_index, 1],
                     dt,
+                    selected_corner_only,
                 )
 
                 f = f + f_edge
@@ -2303,6 +2344,26 @@ def scatter_particle_body_contact_force_and_hessian(
         contact_index += worker_count
 
 
+@wp.func(inline=True)
+def _reduce_particle_tile(f: wp.vec3, h: wp.mat33, symmetric: bool) -> tuple[wp.vec3, wp.mat33]:
+    """Sum one particle's internal force and Hessian in the 16-lane butterfly order."""
+    force = wp.vec3(_warp_half_reduce_sum(f[0]), _warp_half_reduce_sum(f[1]), _warp_half_reduce_sum(f[2]))
+    xx = _warp_half_reduce_sum(h[0, 0])
+    xy = _warp_half_reduce_sum(h[0, 1])
+    xz = _warp_half_reduce_sum(h[0, 2])
+    yy = _warp_half_reduce_sum(h[1, 1])
+    yz = _warp_half_reduce_sum(h[1, 2])
+    zz = _warp_half_reduce_sum(h[2, 2])
+    if symmetric:
+        # Each upper off-diagonal receives both adjoints. External Hessians
+        # are added in full after this reduction.
+        return force, wp.mat33(xx, xy, xz, xy, yy, yz, xz, yz, zz)
+    yx = _warp_half_reduce_sum(h[1, 0])
+    zx = _warp_half_reduce_sum(h[2, 0])
+    zy = _warp_half_reduce_sum(h[2, 1])
+    return force, wp.mat33(xx, xy, xz, yx, yy, yz, zx, zy, zz)
+
+
 @functools.cache
 def make_solve_elasticity_tile(include_triangles: bool, include_tets: bool, two_particles_per_warp: bool):
     """Build the tiled per-particle elasticity kernel, specialized at code generation.
@@ -2360,8 +2421,7 @@ def make_solve_elasticity_tile(include_triangles: bool, include_tets: bool, two_
 
         particle_slot_valid = True
         if wp.static(two_particles_per_warp):
-            # Odd color sizes leave the second half-warp slot empty; it must still reach the
-            # warp-wide reductions, so it cannot early-return.
+            # Odd color sizes leave the second half-warp empty.
             particle_slot_valid = particle_slot < particle_ids_in_color.shape[0]
 
         particle_index = wp.int32(0)
@@ -2587,35 +2647,7 @@ def make_solve_elasticity_tile(include_triangles: bool, include_tets: bool, two_
                             h += h_tet
 
         if wp.static(two_particles_per_warp):
-            # The legacy 16-thread tile reduction uses the same 8,4,2,1 butterfly tree for lane
-            # zero. Scalar shuffles retain that arithmetic order while allowing the two half-warps
-            # to solve independent particles in one full warp.
-            f_total = wp.vec3(
-                _warp_half_reduce_sum(f[0]),
-                _warp_half_reduce_sum(f[1]),
-                _warp_half_reduce_sum(f[2]),
-            )
-            if wp.static(use_cloth_tile):
-                # Internal force derivatives are symmetric; the external Hessian is added in full below.
-                xx = _warp_half_reduce_sum(h[0, 0])
-                xy = _warp_half_reduce_sum(h[0, 1])
-                xz = _warp_half_reduce_sum(h[0, 2])
-                yy = _warp_half_reduce_sum(h[1, 1])
-                yz = _warp_half_reduce_sum(h[1, 2])
-                zz = _warp_half_reduce_sum(h[2, 2])
-                h_total = wp.mat33(xx, xy, xz, xy, yy, yz, xz, yz, zz)
-            else:
-                h_total = wp.mat33(
-                    _warp_half_reduce_sum(h[0, 0]),
-                    _warp_half_reduce_sum(h[0, 1]),
-                    _warp_half_reduce_sum(h[0, 2]),
-                    _warp_half_reduce_sum(h[1, 0]),
-                    _warp_half_reduce_sum(h[1, 1]),
-                    _warp_half_reduce_sum(h[1, 2]),
-                    _warp_half_reduce_sum(h[2, 0]),
-                    _warp_half_reduce_sum(h[2, 1]),
-                    _warp_half_reduce_sum(h[2, 2]),
-                )
+            f_total, h_total = _reduce_particle_tile(f, h, use_cloth_tile)
         else:
             f_tile = wp.tile(f, preserve_type=True)
             h_tile = wp.tile(h, preserve_type=True)
@@ -3061,6 +3093,18 @@ def _scalar_native_accumulate_elasticity(
     return f, h
 
 
+@wp.func(inline=True)
+def _particle_correction(f: wp.vec3, h: wp.mat33) -> tuple[wp.vec3, bool, float]:
+    """Return the displacement correction [m], solve status and residual contribution [J]."""
+    det = wp.determinant(h)
+    if abs(det) > 1e-8:
+        dx = wp.inverse(h) * f
+        return dx, True, wp.dot(f, dx)
+
+    # A NaN determinant fails the cutoff comparison but must still raise the residual.
+    return wp.vec3(0.0), False, wp.where(wp.isfinite(det), 0.0, wp.inf)
+
+
 @wp.kernel(launch_bounds=(256, 1))
 def solve_elasticity(
     dt: float,
@@ -3144,13 +3188,9 @@ def solve_elasticity(
     h = h + particle_hessians[particle_index]
     f = f + particle_forces[particle_index]
 
-    det = wp.determinant(h)
-    if abs(det) > 1e-8:
-        h_inv = wp.inverse(h)
-        dx = h_inv * f
+    # Warp replays the helper during backward. Keep the displacement write in the kernel.
+    dx, solved, decrement = _particle_correction(f, h)
+    if solved:
         particle_displacements[particle_index] = particle_displacements[particle_index] + dx
-        if world_residual:
-            record_world_residual(world_residual, particle_world[particle_index], wp.dot(f, dx))
-    elif world_residual and not wp.isfinite(det):
-        # A non-finite Hessian also skips the update; report it instead of dropping the particle.
-        record_world_residual(world_residual, particle_world[particle_index], wp.inf)
+    if world_residual and decrement != 0.0:
+        record_world_residual(world_residual, particle_world[particle_index], decrement)

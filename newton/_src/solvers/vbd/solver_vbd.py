@@ -54,6 +54,7 @@ from .joint_mimic_kernels import (
     seed_joint_mimic_rho,
     update_joint_mimic_duals,
 )
+from .particle_derivatives import ParticleAdjoint, ParticleStep
 from .particle_vbd_kernels import (
     NUM_THREADS_PER_COLLISION_PRIMITIVE,
     TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE,
@@ -1328,6 +1329,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         self.particle_rest_shape_contact_exclusion_radius = particle_rest_shape_contact_exclusion_radius
 
         # Particle state storage
+        self._particle_adjoint: ParticleAdjoint | None = None
         self.particle_q_prev = wp.zeros_like(
             model.particle_q, device=self.device
         )  # per-substep previous q (for velocity)
@@ -1359,12 +1361,12 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         # or edge stiffness so the specialization is recomputed.
         self._tiled_elasticity_kernel = None
         self._tiled_elasticity_particles_per_block = 1
+        self._use_tet_only_tile = self.use_particle_tile_solve and _is_tet_only_elasticity_model(model)
         if self.use_particle_tile_solve:
             include_tets = model.tet_count > 0
-            include_triangles = not _is_tet_only_elasticity_model(model)
             two_particles_per_warp = not include_tets
             self._tiled_elasticity_kernel = make_solve_elasticity_tile(
-                include_triangles, include_tets, two_particles_per_warp
+                not self._use_tet_only_tile, include_tets, two_particles_per_warp
             )
             self._set_module_options({"fast_math": enable_fast_math}, module=self._tiled_elasticity_kernel.module)
             self._tiled_elasticity_particles_per_block = 2 if two_particles_per_warp else 1
@@ -3024,8 +3026,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         When False, reuses previous rigid contact state. The flag is reset to True when consumed.
 
         Args:
-            state_in: Input state.
-            state_out: Output state.
+            state_in: Input state. Particle positions are updated in place unless gradient recording is enabled.
+            state_out: Output state. When recording gradients, use a separate output state for each step
+                to preserve values needed for the backward pass.
             control: Control inputs.
             contacts: Contact data produced by :meth:`~newton.CollisionPipeline.collide` (rigid-rigid and
                 rigid-particle contacts), allocated with :meth:`~newton.CollisionPipeline.contacts`.
@@ -3040,6 +3043,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 :ref:`solver_residual_observable` and :ref:`vbd_residual_history`.
 
         Raises:
+            NotImplementedError: If recording gradients outside contact-free particle prediction
+                or elastic solves, or when requesting observables.
+            ValueError: If recorded particle outputs overlap inputs or earlier recorded states.
             ValueError: If direct tendon material solving is enabled with fewer than one iteration or external
                 rigid-body integration.
             RuntimeError: If required rigid contact-matching data is unavailable, or contact history
@@ -3055,6 +3061,67 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         if self.tendon_material_direct and (self.iterations < 1 or self.integrate_with_external_rigid_solver):
             raise ValueError("Direct tendon material solving requires iterations >= 1 and internal rigid integration")
         contacts = self._resolve_step_contacts(contacts)
+
+        # Check for unsupported gradient recording before validate_observables()
+        # so a rejected step leaves observables.contacts unchanged.
+        tape = wp._src.context.runtime.tape
+        particle_step = None
+        if tape is not None:
+            # State.requires_grad only checks the first pose array. Forces,
+            # controls and outputs can each have gradients enabled separately.
+            fields = (state_in, state_out, control, contacts, observables, self.model, getattr(self.model, "vbd", None))
+            if self.model.requires_grad or any(
+                isinstance(array, wp.array) and array.requires_grad and array.size > 0
+                for obj in fields
+                if obj is not None
+                for array in vars(obj).values()
+            ):
+                particle_solve = self.iterations > 0 and (
+                    self.model.tet_count > 0
+                    or self.model.spring_count > 0
+                    or self.model.tri_count > 0
+                    or self.model.edge_count > 0
+                )
+                if (
+                    (self.iterations != 0 and not particle_solve)
+                    or not self.model.particle_count
+                    or self.model.body_count
+                    or self.model.tendon_count
+                    or self.model.attachment_particle_body_count
+                    or self.particle_enable_self_contact
+                    or self.rigid_soft_enable_dat
+                    or self.collision_pipeline is not None
+                    or contacts is not None
+                    or observables is not None
+                ):
+                    raise NotImplementedError(
+                        "SolverVBD.step() supports gradient recording only for particle prediction (iterations=0) "
+                        "or solves with tetrahedra, springs or cloth (iterations>0), "
+                        "without bodies, collisions or observables. "
+                        "For forward simulation, call step() outside wp.Tape()."
+                    )
+                if self._particle_adjoint is None:
+                    options = self._module_options[particle_vbd_kernels]
+                    self._particle_adjoint = ParticleAdjoint(
+                        self.model,
+                        tiled=self.use_particle_tile_solve,
+                        include_surface=not self._use_tet_only_tile,
+                        fast_math=options["fast_math"],
+                        deterministic=options["deterministic"],
+                    )
+                particle_step = ParticleStep(
+                    self.model,
+                    state_in,
+                    state_out,
+                    control,
+                    dt,
+                    self.iterations,
+                    self._particle_adjoint,
+                )
+                state_in = particle_step.record(tape, state_in)
+
+        # The callback owns the entire particle step, including velocity reconstruction.
+        record_launches = particle_step is None
         self.validate_observables(observables, contacts)
         if (
             observables is not None
@@ -3101,7 +3168,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         if control is None:
             control = self.model.control(clone_variables=False)
 
-        self._apply_particle_kinematic_prologue(state_in, control)
+        self._apply_particle_kinematic_prologue(state_in, control, record_tape=record_launches)
 
         if self._pre_initialization_detection(state_in, dt):
             update_rigid = True
@@ -3122,7 +3189,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         self._initialize_rigid_bodies(state_in, control, contacts, dt, update_rigid)
         if self.tendon_segment_lambda is not None and self.iterations and not self.integrate_with_external_rigid_solver:
             self._snapshot_tendon_extension(self.body_q_prev if self.model.body_count else state_in.body_q)
-        self._initialize_particles(state_in, state_out, contacts, dt)
+        self._initialize_particles(state_in, state_out, contacts, dt, record_tape=record_launches)
         if self.model.attachment_particle_body_count > 0:
             self._initialize_particle_body_attachments(state_in, dt)
 
@@ -3168,7 +3235,11 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             else:
                 residual_out = world_residual if iter_num == self.iterations - 1 else None
             self._solve_rigid_body_iteration(state_in, control, contacts, dt, residual_out)
-            self._solve_particle_iteration(state_in, state_out, contacts, dt, residual_out)
+            if particle_step is not None:
+                particle_step.save_iteration_start(iter_num, state_in.particle_q)
+            self._solve_particle_iteration(state_in, state_out, contacts, dt, residual_out, record_tape=record_launches)
+            if particle_step is not None and self.model.spring_count:
+                particle_step.save_spring_sums(iter_num, self.particle_forces, self.particle_hessians)
             if self.model.attachment_particle_body_count > 0:
                 wp.launch(
                     kernel=update_duals_particle_body_attachments,
@@ -3213,7 +3284,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             self._export_tendon_observables(observables)
         if self.iterations == 0 and self.model.particle_count > 0:
             wp.copy(state_out.particle_q, state_in.particle_q)
-        self._finalize_particles(state_out, dt)
+        self._finalize_particles(state_out, dt, record_tape=record_launches)
         self._save_tendon_history(state_out)
 
     @override
@@ -3855,7 +3926,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             device=self.device,
         )
 
-    def _penetration_free_truncation(self, state: State, contacts: Contacts | None):
+    def _penetration_free_truncation(self, state: State, contacts: Contacts | None, *, record_tape: bool = True):
         """
         Truncate the accumulated particle and rigid updates in ``state`` in place.
 
@@ -3948,6 +4019,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 state.particle_q,
             ],
             device=self.device,
+            record_tape=record_tape,
         )
 
         if rigid_dat_active and self.model.body_count > 0:
@@ -3967,7 +4039,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 device=self.device,
             )
 
-    def _apply_particle_kinematic_prologue(self, state_in: State, control: Control) -> None:
+    def _apply_particle_kinematic_prologue(
+        self, state_in: State, control: Control, *, record_tape: bool = True
+    ) -> None:
         """Record particle start positions and move kinematic particles to their targets before detection."""
         if self.model.particle_count == 0:
             return
@@ -3977,9 +4051,12 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             inputs=[self.model.particle_flags, control.particle_target_q],
             outputs=[state_in.particle_q, self.particle_q_prev],
             device=self.device,
+            record_tape=record_tape,
         )
 
-    def _initialize_particles(self, state_in: State, state_out: State, contacts: Contacts | None, dt: float):
+    def _initialize_particles(
+        self, state_in: State, state_out: State, contacts: Contacts | None, dt: float, *, record_tape: bool = True
+    ):
         """Initialize particle positions for the VBD iteration."""
         model = self.model
 
@@ -4013,6 +4090,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             ],
             dim=self.model.particle_count,
             device=self.device,
+            record_tape=record_tape,
         )
 
         if (
@@ -4022,7 +4100,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         ):
             self._contact_predictor.predict(self, state_in, state_out, contacts, dt)
 
-        self._penetration_free_truncation(state_in, contacts)
+        self._penetration_free_truncation(state_in, contacts, record_tape=record_tape)
 
     def _refresh_rigid_contact_state(
         self, contacts: Contacts | None, refresh: bool, *, restore_history: bool = False
@@ -4607,6 +4685,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         contacts: Contacts | None,
         dt: float,
         world_residual: wp.array[float] | None = None,
+        *,
+        record_tape: bool = True,
     ):
         """Solve one VBD iteration for particles."""
         model = self.model
@@ -4755,6 +4835,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     outputs=[self.particle_forces, self.particle_hessians],
                     dim=model.spring_count,
                     device=self.device,
+                    record_tape=record_tape,
                 )
 
             if self.particle_enable_self_contact:
@@ -4833,6 +4914,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         world_residual,
                     ],
                     device=self.device,
+                    record_tape=record_tape,
                 )
             else:
                 wp.launch(
@@ -4867,8 +4949,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         world_residual,
                     ],
                     device=self.device,
+                    record_tape=record_tape,
                 )
-            self._penetration_free_truncation(state_in, contacts)
+            self._penetration_free_truncation(state_in, contacts, record_tape=record_tape)
 
         wp.copy(state_out.particle_q, state_in.particle_q)
 
@@ -5596,7 +5679,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             contacts.rigid_contact_count,
         )
 
-    def _finalize_particles(self, state_out: State, dt: float):
+    def _finalize_particles(self, state_out: State, dt: float, *, record_tape: bool = True):
         """Finalize particle velocities after VBD iterations."""
         # Early exit if no particles
         if self.model.particle_count == 0:
@@ -5607,6 +5690,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             inputs=[dt, self.particle_q_prev, state_out.particle_q, state_out.particle_qd],
             dim=self.model.particle_count,
             device=self.device,
+            record_tape=record_tape,
         )
 
     def _finalize_rigid_bodies(self, state_in: State, state_out: State, dt: float):

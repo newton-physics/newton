@@ -1853,6 +1853,13 @@ add_diffsim_example_test(
 )
 
 add_diffsim_example_test(
+    name="diffsim.example_diffsim_vbd_beam",
+    devices=test_devices,
+    test_options={"num-frames": 6 * 12},
+    use_viewer=True,
+)
+
+add_diffsim_example_test(
     name="diffsim.example_diffsim_bear",
     devices=test_devices,
     test_options={"requires": ("pxr.Usd",), "num-frames": 4 * 120, "sim-steps": 120},  # train_iters * sim_steps

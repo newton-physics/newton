@@ -18,6 +18,8 @@ import warp as wp
 from asv_runner.benchmarks.time import TimeBenchmark
 from asv_runner.statistics import compute_stats
 
+from newton.tests.unittest_utils import patch_sys_module
+
 ASV_DIR = Path(__file__).parents[1]
 ROOT = ASV_DIR.parent
 BENCHMARK_DIR = ASV_DIR / "benchmarks"
@@ -48,6 +50,7 @@ try:
         bench_quadruped_xpbd,
         bench_selection,
         bench_sensor_camera,
+        bench_vbd_gradients,
     )
 
     _DEFERRED_WORKLOAD_MODULES_AFTER_METRIC_IMPORT = {name: name in sys.modules for name in _DEFERRED_WORKLOAD_MODULES}
@@ -396,6 +399,45 @@ class TestSimulationBenchmarks(unittest.TestCase):
         patterns = tuple(re.compile(selection) for selection in load_benchmark_patterns())
         self.assertIn(benchmark_name, inventory)
         self.assertTrue(any(pattern.search(benchmark_name) for pattern in patterns), benchmark_name)
+
+    def test_vbd_gradient_benchmark_replay(self):
+        """Start every sample from the same beam and clear gradients before timing backward."""
+        if not wp.get_cuda_device_count() or not wp.is_mempool_enabled("cuda:0"):
+            self.skipTest("CUDA graph capture requires a CUDA device with a memory pool")
+
+        workload = bench_vbd_gradients.VBDGradients()
+        reference = None
+        with patch.object(wp.config, "enable_backward", False):
+            with patch_sys_module("newton._src.solvers.vbd.particle_derivatives", None):
+                workload.setup(1, 1, 2, "forward")
+                for phase in ("recorded_forward", "backward"):
+                    with self.subTest(phase=phase), self.assertRaises(bench_vbd_gradients.SkipNotImplemented):
+                        workload.setup(1, 1, 2, phase)
+
+            for phase, sample in itertools.product(("forward", "recorded_forward", "backward"), range(2)):
+                with self.subTest(phase=phase, sample=sample):
+                    args = 1, 1, 2, phase
+                    workload.setup(*args)
+                    self.assertFalse(wp.config.enable_backward)
+                    model = workload.model
+                    self.assertEqual(model.requires_grad, phase != "forward")
+                    initial = model.particle_q.numpy()
+                    np.testing.assert_array_equal(workload.states[0].particle_q.numpy(), initial)
+                    if phase == "backward":
+                        np.testing.assert_array_equal(model.tet_materials.grad.numpy(), 0.0)
+                    else:
+                        # A missing replay would otherwise leave the warmup result in place.
+                        workload.states[-1].particle_q.zero_()
+
+                    workload.time_rollout(*args)
+                    positions = workload.states[-1].particle_q.numpy()
+                    if reference is None:
+                        self.assertFalse(np.array_equal(positions, initial))
+                        reference = positions
+                    else:
+                        np.testing.assert_array_equal(positions, reference)
+                    if phase == "backward":
+                        self.assertGreater(np.linalg.norm(model.tet_materials.grad.numpy()), 0.0)
 
     def test_fast_kitchen_g1_validates_kitchen_body_count(self):
         """Validate the configured kitchen body count at runtime."""
