@@ -9,13 +9,18 @@ Success criteria:
 - Each setup consists of a table with a four-bar linkage sitting on top.
 - The user can grasp the four bar linkage, move it, and the four bar system react to external forces
   while maintaining its integrity.
+- The four-bar comes to rest without jittering, both upright and on its side (`--on-side`). In test
+  mode on its side, the largest body speed of world 0 stays below 1e-4 from 0.5 s to 0.8 s; shorter
+  runs skip this check.
 
 Runs:
 - `python -m newton.examples kamino_basic_fourbar`
 - `python -m newton.examples kamino_basic_fourbar --world-count 16`
+- `python -m newton.examples kamino_basic_fourbar --on-side`
 """
 
 import argparse
+import math
 
 import numpy as np
 import warp as wp
@@ -37,6 +42,11 @@ class Example:
         self.sim_dt = self.frame_dt / self.sim_substeps
         self.sim_time = 0.0
         self.world_count = args.world_count if args else 1
+        self.on_side = bool(args.on_side) if args else False
+
+        # At-rest check of test mode on its side: body speeds of world 0 must stay
+        # below rest_speed over the rest_window seconds before settle_time.
+        self.settle_time, self.rest_window, self.rest_speed = 0.8, 0.3, 1.0e-4
         self.viewer = viewer
         self.device = wp.get_device()
 
@@ -44,7 +54,7 @@ class Example:
         robot_builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
         newton.solvers.SolverKamino.register_custom_attributes(robot_builder)
         robot_builder.default_shape_cfg.margin = 0.0
-        robot_builder.default_shape_cfg.gap = 0.0
+        robot_builder.default_shape_cfg.gap = 0.01
         # Load the basic four-bar mechanism either from USD or by manually building it
         # with the builder API, depending on the command-line argument `--from-usd`
         if args is not None and args.from_usd:
@@ -59,7 +69,7 @@ class Example:
             )
         else:
             # Manually build the basic four-bar mechanism using the builder API
-            basics.build_boxes_fourbar(builder=robot_builder)
+            basics.build_boxes_fourbar(builder=robot_builder, use_custom_shape_cfg=True)
 
         # Create the multi-world model by duplicating the single-robot
         # builder for the specified number of worlds
@@ -79,8 +89,9 @@ class Example:
         solver_config = newton.solvers.SolverKamino.Config.from_model(self.model)
         solver_config.use_fk_solver = True
         solver_config.dynamics.preconditioning = True
-        solver_config.padmm.primal_tolerance = 1e-4
-        solver_config.padmm.dual_tolerance = 1e-4
+        # Tight tolerance to ensure joints don't oscillate in and out of limits at rest
+        solver_config.padmm.primal_tolerance = 1e-5
+        solver_config.padmm.dual_tolerance = 1e-5
         solver_config.padmm.max_iterations = 200
         solver_config.padmm.rho_0 = 0.1
         solver_config.padmm.use_acceleration = True
@@ -106,8 +117,13 @@ class Example:
 
         # Reset the simulation state to a valid initial configuration above the ground
         self.base_q = wp.zeros(shape=(self.world_count,), dtype=wp.transformf)
-        q_b = wp.quat_identity(dtype=wp.float32)
-        q_base = wp.transformf((0.0, 0.0, 0.1), q_b)
+        if self.on_side:
+            # Roll the four-bar onto its side, so that all four boxes rest flat on the ground
+            q_b = wp.quat_from_axis_angle(wp.vec3f(1.0, 0.0, 0.0), 0.5 * math.pi)
+            q_base = wp.transformf((0.0, 0.0, 0.02), q_b)
+        else:
+            q_b = wp.quat_identity(dtype=wp.float32)
+            q_base = wp.transformf((0.0, 0.0, 0.1), q_b)
         q_base = np.array(q_base)
         q_base = np.tile(q_base, (self.world_count, 1))
         for w in range(self.world_count):
@@ -117,6 +133,13 @@ class Example:
             base_pose=newton.solvers.SolverKamino.ResetConfig.FromBaseQ(self.base_q),
         )
         self.solver.reset(state=self.state_0, config=reset_config)
+
+        # Largest body speed of world 0 in each frame of the rest window, recorded in test mode
+        self.rest_bodies = np.flatnonzero(self.model.body_world.numpy() == 0)
+        self.frame_count = 0
+        self.rest_end_frame = round(self.settle_time * self.fps)
+        self.rest_start_frame = self.rest_end_frame - round(self.rest_window * self.fps)
+        self.rest_speeds = []
 
         # Capture the simulation graph if running on CUDA
         # NOTE: This only has an effect on GPU devices
@@ -159,6 +182,7 @@ class Example:
         else:
             self.simulate()
         self.sim_time += self.frame_dt
+        self.frame_count += 1
 
     def render(self):
         self.viewer.begin_frame(self.sim_time)
@@ -170,10 +194,23 @@ class Example:
         self.viewer.log_contacts(self.contacts, self.state_1, observables=self.solver_observables)
         self.viewer.end_frame()
 
+    def test_post_step(self):
+        """Record the largest body speed of world 0 in the frame for the at-rest check."""
+        if self.on_side and self.rest_start_frame < self.frame_count <= self.rest_end_frame:
+            body_qd = self.state_0.body_qd.numpy()[self.rest_bodies]
+            self.rest_speeds.append(float(np.abs(body_qd).max()))
+
     def test_final(self):
-        """Verify final body poses and velocities remain finite."""
+        """Verify final body poses and velocities remain finite, and that the four-bar on its side is at rest."""
         assert np.isfinite(self.state_0.body_q.numpy()).all(), "Body poses must remain finite"
         assert np.isfinite(self.state_0.body_qd.numpy()).all(), "Body velocities must remain finite"
+        if self.on_side and self.frame_count >= self.rest_end_frame:
+            max_speed = max(self.rest_speeds)
+            rest_start = self.settle_time - self.rest_window
+            assert max_speed < self.rest_speed, (
+                f"The four-bar must be at rest, but its largest body speed from {rest_start:g} s to "
+                f"{self.settle_time:g} s is {max_speed:.3e}"
+            )
 
     @staticmethod
     def create_parser():
@@ -187,6 +224,12 @@ class Example:
             action=argparse.BooleanOptionalAction,
             default=True,
             help="Load the basic four-bar mechanism from USD (otherwise build it manually).",
+        )
+        parser.add_argument(
+            "--on-side",
+            action=argparse.BooleanOptionalAction,
+            default=False,
+            help="Rest the four-bar on its side instead of upright.",
         )
         return parser
 
