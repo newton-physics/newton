@@ -454,6 +454,14 @@ def Xform "Root" (
         self.assertEqual(builder.joint_articulation, [0, -1])
         self.assertEqual(builder.finalize().articulation_count, 1)
 
+        # With mixed types, the first authored joint must still be the tree joint.
+        UsdPhysics.PrismaticJoint.Define(stage, "/World/b")
+        builder = newton.ModelBuilder()
+        with self.assertWarnsRegex(newton.NewtonWarning, "Parallel joints"):
+            builder.add_usd(stage, joint_ordering=None)
+        self.assertEqual(builder.joint_label, ["/World/a", "/World/b"])
+        self.assertEqual(builder.joint_articulation, [0, -1])
+
     @requires("pxr.Usd")
     def test_rootless_multi_joint_body_is_merged(self):
         """Retain all MJCF DOFs when merging multiple world joints on one orphan body."""
@@ -706,6 +714,13 @@ def Xform "Root" (
 
         model = builder.finalize(skip_validation_joints=True)
         self.assertEqual(model.body_count, 5)
+
+        # An orphan authored before the arm still follows its articulation.
+        stage.GetPrimAtPath("/World").SetChildrenReorder(["RootSlide", "Arm", "OrphanJoint"])
+        ordered = newton.ModelBuilder()
+        ordered.add_usd(stage, joint_ordering=None)
+        self.assertEqual(ordered.joint_label[:2], builder.joint_label[:2])
+        self.assertEqual(ordered.joint_label[2:4], ["/World/RootSlide", "/World/OrphanJoint"])
 
     @requires("pxr.Usd")
     def test_stray_joint_does_not_strip_unrelated_floating_bodies(self):
