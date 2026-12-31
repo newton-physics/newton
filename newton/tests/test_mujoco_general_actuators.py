@@ -274,6 +274,22 @@ class TestMuJoCoActuators(unittest.TestCase):
     """Test MuJoCo actuator parsing through builder, Newton model, and MuJoCo model."""
 
     @requires("pxr.Usd", *MUJOCO_MODULES)
+    def test_usd_actuator_group_disable(self):
+        """Disable actuator groups authored with MuJoCo's USD attributes."""
+        motor = USD_MJC_DIRECT_ACTUATOR.replace(
+            "rel mjc:target", "uniform int mjc:group = 3\n            rel mjc:target"
+        )
+        scene = """        def PhysicsScene "Scene"
+        {
+            uniform int[] mjc:option:actuatorgroupdisable = [1, 3]
+        }
+"""
+        solver = SolverMuJoCo(load_usd_mjc_actuator_builder(motor, scene).finalize())
+
+        self.assertEqual(solver.mj_model.actuator_group[0], 3)
+        self.assertEqual(solver.mj_model.opt.disableactuator, (1 << 1) | (1 << 3))
+
+    @requires("pxr.Usd", *MUJOCO_MODULES)
     def test_usd_mjc_position_actuator_sets_position_target(self):
         """USD MjcActuator position shortcuts drive Newton position targets."""
         builder = load_usd_mjc_actuator_builder(USD_MJC_POSITION_ACTUATOR)

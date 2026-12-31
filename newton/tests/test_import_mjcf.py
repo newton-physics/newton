@@ -1204,6 +1204,58 @@ class TestImportMjcfBasic(unittest.TestCase):
         self.assertTrue(collision_flags & ShapeFlags.COLLIDE_SHAPES)
         self.assertTrue(collision_flags & ShapeFlags.VISIBLE)
 
+    @requires(*MUJOCO_MODULES)
+    def test_actuator_group_disable_is_honored(self):
+        """An actuator in a group listed in actuatorgroupdisable applies no force, as in MuJoCo."""
+        mjcf = """
+<mujoco>
+    <option actuatorgroupdisable="3"/>
+    <worldbody>
+        <body><joint name="a" axis="0 1 0"/><geom size="0.1"/></body>
+        <body pos="1 0 0"><joint name="b" axis="0 1 0"/><geom size="0.1"/></body>
+    </worldbody>
+    <actuator>
+        <position joint="a" kp="50" group="3"/>
+        <motor joint="b" group="2"/>
+    </actuator>
+</mujoco>
+"""
+        for ctrl_direct in (False, True):
+            with self.subTest(ctrl_direct=ctrl_direct):
+                builder = newton.ModelBuilder()
+                newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+                builder.add_mjcf(mjcf, ctrl_direct=ctrl_direct)
+                mj_model = newton.solvers.SolverMuJoCo(builder.finalize()).mj_model
+                groups = {
+                    mj_model.joint(int(mj_model.actuator_trnid[i, 0])).name.rsplit("/", 1)[-1]: int(
+                        mj_model.actuator_group[i]
+                    )
+                    for i in range(mj_model.nu)
+                }
+                self.assertEqual({name[-1]: group for name, group in groups.items()}, {"a": 3, "b": 2})
+                self.assertEqual(mj_model.opt.disableactuator, 1 << 3)
+
+    @requires(*MUJOCO_MODULES)
+    def test_actuator_group_must_match_across_worlds(self):
+        """Reject worlds with different actuator groups, which share one MuJoCo model."""
+        builder = newton.ModelBuilder()
+        newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+        for group in (2, 3):
+            world = newton.ModelBuilder()
+            newton.solvers.SolverMuJoCo.register_custom_attributes(world)
+            world.add_mjcf(
+                f'''
+<mujoco>
+    <worldbody><body><joint name="j" axis="0 1 0"/><geom size="0.1"/></body></worldbody>
+    <actuator><motor joint="j" group="{group}"/></actuator>
+</mujoco>
+''',
+                ctrl_direct=True,
+            )
+            builder.add_world(world)
+        with self.assertRaisesRegex(ValueError, "actuator_group"):
+            newton.solvers.SolverMuJoCo(builder.finalize())
+
     def test_massless_fixed_root_default_preserves_topology(self):
         builder = newton.ModelBuilder()
         builder.add_mjcf(MASSLESS_FIXED_ROOT_WITH_INTERNAL_FIXED_MJCF)
