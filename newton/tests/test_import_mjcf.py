@@ -12252,6 +12252,101 @@ class TestActuatorDefaultKpKv(unittest.TestCase):
                 newton.ModelBuilder().add_mjcf(mjcf.format(actuators=f'<position joint="j" kp="{text}"/>'))
 
 
+class TestMjcfGeomFluid(unittest.TestCase):
+    """Ellipsoid fluid settings on MJCF geoms reach SolverMuJoCo."""
+
+    @requires(*MUJOCO_MODULES)
+    def test_geom_fluid_matches_mujoco(self):
+        """Compile the same fluid coefficients as native MuJoCo."""
+        mjcf = """
+<mujoco>
+    <option density="1000" viscosity="0.001"/>
+    <default><geom fluidshape="ellipsoid" fluidcoef="0.7 0.3"/></default>
+    <worldbody>
+        <body>
+            <freejoint/>
+            <geom name="a" type="ellipsoid" size="0.3 0.2 0.1" fluidcoef="2"/>
+            <geom name="b" type="ellipsoid" size="0.2 0.1 0.1" pos="0 1 0" contype="0" conaffinity="0"/>
+            <geom name="c" type="box" size="0.1 0.1 0.1" pos="1 0 0" fluidshape="none"/>
+        </body>
+    </worldbody>
+</mujoco>
+"""
+        builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        builder.add_mjcf(mjcf)
+        solver = SolverMuJoCo(builder.finalize())
+        native = SolverMuJoCo.import_mujoco()[0].MjModel.from_xml_string(mjcf)
+
+        # Newton orders geoms differently, so match each shape with the native geom of the same name.
+        mjw_fluid = solver.mjw_model.geom_fluid.numpy().reshape(native.geom_fluid.shape)
+        geom_to_shape = solver.mjc_geom_to_newton_shape.numpy()[0]
+        for name in ("a", "b", "c"):
+            shape = next(i for i, label in enumerate(builder.shape_label) if label.split("/")[-1] == name)
+            geom = int(np.flatnonzero(geom_to_shape == shape)[0])
+            expected = native.geom(name).id
+            np.testing.assert_allclose(solver.mj_model.geom_fluid[geom], native.geom_fluid[expected], rtol=1e-6)
+            np.testing.assert_allclose(mjw_fluid[geom], native.geom_fluid[expected], rtol=1e-5)
+
+    @requires(*MUJOCO_MODULES)
+    def test_geom_fluid_must_match_across_worlds(self):
+        """Reject worlds with different fluid settings, which share one MuJoCo geom."""
+        builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        for coefficient in (0.5, 0.9):
+            world = newton.ModelBuilder()
+            SolverMuJoCo.register_custom_attributes(world)
+            world.add_mjcf(f'''
+<mujoco><worldbody><body>
+    <freejoint/><geom size="0.1" fluidshape="ellipsoid" fluidcoef="{coefficient}"/>
+</body></worldbody></mujoco>
+''')
+            builder.add_world(world)
+        with self.assertRaisesRegex(ValueError, "geom_fluidcoef"):
+            SolverMuJoCo(builder.finalize())
+
+    @requires(*MUJOCO_MODULES)
+    def test_geom_fluid_ignores_other_visual_shapes(self):
+        """Accept matching fluid geoms when only one world has an extra visual shape."""
+        builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        for extra in ("", '<geom size="0.05" contype="0" conaffinity="0"/>'):
+            world = newton.ModelBuilder()
+            SolverMuJoCo.register_custom_attributes(world)
+            world.add_mjcf(f"""
+<mujoco><worldbody><body>
+    <freejoint/><geom size="0.1" fluidshape="ellipsoid"/>{extra}
+</body></worldbody></mujoco>
+""")
+            builder.add_world(world)
+        SolverMuJoCo(builder.finalize())
+
+    @requires(*MUJOCO_MODULES)
+    def test_resizing_fluid_geom_raises(self):
+        """Reject a size change that would leave the compiled fluid constants stale."""
+        builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        builder.add_mjcf("""
+<mujoco><worldbody><body><freejoint/><geom size="0.1" fluidshape="ellipsoid"/></body></worldbody></mujoco>
+""")
+        model = builder.finalize()
+        solver = SolverMuJoCo(model)
+        model.shape_scale.assign(model.shape_scale.numpy() * 2.0)
+
+        with self.assertRaisesRegex(ValueError, "fluid"):
+            solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+
+    def test_unknown_fluidshape_raises(self):
+        """Reject a ``fluidshape`` keyword that MuJoCo does not define."""
+        mjcf = """
+<mujoco><worldbody><body><freejoint/><geom size="0.1" fluidshape="box"/></body></worldbody></mujoco>
+"""
+        builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        with self.assertRaisesRegex(ValueError, "fluidshape"):
+            builder.add_mjcf(mjcf)
+
+
 class TestMjcfIncludeOptionMerge(unittest.TestCase):
     """Tests for <option> attribute merging across multiple elements after include expansion."""
 
