@@ -12099,6 +12099,7 @@ class TestActuatorDefaultKpKv(unittest.TestCase):
     class defaults) omitted the kp/kv attribute.
     """
 
+    @requires(*MUJOCO_MODULES)
     def test_explicit_range_overrides_inherited_inheritrange(self):
         """Keep a range set after an inherited inheritrange, as MuJoCo does."""
         import mujoco
@@ -12135,6 +12136,8 @@ class TestActuatorDefaultKpKv(unittest.TestCase):
                 <intvelocity joint="j" class="intv_inherit" actrange="-0.2 0.2"/>
                 <intvelocity joint="j" class="intv_range"/>
                 <intvelocity joint="j" class="intv_inherit"/>
+                <intvelocity joint="j" class="intv_inherit" actrange=""/>
+                <intvelocity joint="j" class="intv_inherit" actrange=" "/>
                 <intvelocity joint="j" class="intv" inheritrange="1"/>
             </actuator>
         </mujoco>"""
