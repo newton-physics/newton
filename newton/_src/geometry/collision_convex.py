@@ -34,6 +34,18 @@ from .support_function import (
 )
 from .types import GeoType
 
+# Some deep ellipsoid overlaps need 56 directions to certify witnesses.
+# Allow up to 60 more after the standard four, stopping at the first
+# certified pair or a stalled search.
+_ELLIPSOID_EXTRA_RAY_STEPS = wp.constant(60)
+
+
+@wp.func
+def convex_extra_ray_steps(a: Any, b: Any) -> int:
+    if a.shape_type == GeoType.ELLIPSOID or b.shape_type == GeoType.ELLIPSOID:
+        return _ELLIPSOID_EXTRA_RAY_STEPS
+    return 0
+
 
 @wp.struct
 class ConvexQueryResult:
@@ -388,7 +400,10 @@ def create_solve_convex_multi_contact(
     # Create support functions ONCE — shared between MPR and GJK.
     support_funcs = create_support_map_function(support_func, use_precomputed_center)
     solve_mpr = create_solve_mpr(
-        support_func, _support_funcs=support_funcs, depth_certificate=create_solve_box_penetration
+        support_func,
+        _support_funcs=support_funcs,
+        depth_certificate=create_solve_box_penetration,
+        extra_ray_steps=convex_extra_ray_steps,
     )
     solve_gjk = create_solve_closest_distance(support_func, _support_funcs=support_funcs)
     has_penetration_refiner = penetration_refiner is not None

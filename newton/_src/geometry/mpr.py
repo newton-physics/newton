@@ -41,6 +41,8 @@ from .support_function import (
     create_shape_support_function,
 )
 
+_RAY_STEPS = wp.constant(4)
+
 
 @wp.struct
 class Vert:
@@ -221,7 +223,11 @@ def _no_depth_certificate():
 
 
 def create_solve_mpr(
-    support_func: Any, _support_funcs: Any = None, depth_certificate: Any = None, _roll_sides: bool = False
+    support_func: Any,
+    _support_funcs: Any = None,
+    depth_certificate: Any = None,
+    _roll_sides: bool = False,
+    extra_ray_steps: Any = None,
 ):
     """
     Factory function to create MPR solver with specific support and center functions.
@@ -242,6 +248,9 @@ def create_solve_mpr(
             kernel. MPR itself stays shape-agnostic.
         _roll_sides: ``roll_sides`` of the solver's own center-tie support, see
             :func:`create_support_map_function`.
+        extra_ray_steps: Optional policy ``(geom_a, geom_b) -> int`` setting the extra
+            directions per ray after all standard recovery paths fail. Nonpositive
+            values disable recovery. The caller supplies the upper bound.
 
     Returns:
         ``solve_mpr`` wrapper function.  The core function is available as
@@ -253,6 +262,7 @@ def create_solve_mpr(
         certificate applies.
     """
 
+    has_extra_steps = extra_ray_steps is not None
     if _support_funcs is not None:
         _support_map_b, _minkowski_support, geometric_center = _support_funcs
     else:
@@ -570,8 +580,10 @@ def create_solve_mpr(
         data_provider: Any,
         normal: wp.vec3,
         COLLIDE_EPSILON: float,
-    ) -> tuple[wp.vec3, wp.vec3, wp.vec3, float, bool]:
-        """Refine an inflated overlap and report whether the physical contact is resolved."""
+        resume: wp.vec3,
+        steps: int,
+    ) -> tuple[wp.vec3, wp.vec3, wp.vec3, float, bool, wp.vec3]:
+        """Return the next direction only if a moving search exhausted its budget."""
         direction = wp.normalize(normal)
         if wp.length_sq(direction) == 0.0:
             direction = wp.vec3(1.0, 0.0, 0.0)
@@ -596,7 +608,12 @@ def create_solve_mpr(
         point_b -= normal * (0.5 * extend)
 
         accuracy = COLLIDE_EPSILON * tolerance
-        for _optimization in range(4):
+        # Keep the initial support bound and tolerance when resuming a ray.
+        continuing = wp.length_sq(resume) > 0.0
+        if continuing:
+            direction = resume
+        next_direction = wp.vec3(0.0)
+        for _optimization in range(steps):
             depth_before = float(1.0e30)
             if resolved:
                 depth_before = penetration
@@ -709,8 +726,12 @@ def create_solve_mpr(
                 # Stop when this direction does not reduce the certified depth
                 # by at least the acceptance budget.
                 break
+            if continuing and resolved:
+                break
             direction = gradient
-        if not resolved:
+            if _optimization + 1 == steps and not resolved:
+                next_direction = direction
+        if not resolved and not continuing:
             # An overlap test cannot turn unrelated support vertices into
             # contact witnesses. Accept a physical portal only when it also
             # supplies a valid pair; never emit the fallback support corners.
@@ -746,7 +767,7 @@ def create_solve_mpr(
                 point_b = pb - normal * (0.5 * extend)
                 penetration = physical_depth + extend
                 resolved = True
-        return point_a, point_b, normal, penetration, resolved
+        return point_a, point_b, normal, penetration, resolved, next_direction
 
     @wp.func
     def solve_mpr_refine(
@@ -836,13 +857,42 @@ def create_solve_mpr(
         if not valid:
             # Try the box axis only if the portal ray fails to certify witnesses.
             ray_count = 2 if retry_with_box else 1
-            for ray in range(ray_count):
-                direction = normal if ray == 0 else bound_normal
-                point_a, point_b, normal, penetration, valid = solve_mpr_raycast(
-                    geom_a, geom_b, orientation_b, position_b, extend, data_provider, direction, COLLIDE_EPSILON
+            # Try both ordinary rays, including their physical portals, before
+            # resuming either. An extra ray must never displace a valid contact.
+            first_normal = normal
+            first_resume = wp.vec3(0.0)
+            box_resume = wp.vec3(0.0)
+            steps = int(_RAY_STEPS)
+            for ray in range(2 * ray_count):
+                if ray == ray_count:
+                    steps = int(0)
+                    if wp.static(has_extra_steps):
+                        steps = extra_ray_steps(geom_a, geom_b)
+                    if steps <= 0:
+                        break
+                first = ray == 0 or ray == ray_count
+                direction = first_normal if first else bound_normal
+                resume = first_resume if first else box_resume
+                if ray >= ray_count and wp.length_sq(resume) == 0.0:
+                    continue
+                point_a, point_b, normal, penetration, valid, next_direction = solve_mpr_raycast(
+                    geom_a,
+                    geom_b,
+                    orientation_b,
+                    position_b,
+                    extend,
+                    data_provider,
+                    direction,
+                    COLLIDE_EPSILON,
+                    resume,
+                    steps,
                 )
                 if valid:
                     break
+                if first:
+                    first_resume = next_direction
+                else:
+                    box_resume = next_direction
         return point_a, point_b, normal, penetration, valid
 
     @wp.func
