@@ -1242,6 +1242,8 @@ class TestImportMjcfBasic(unittest.TestCase):
 </mujoco>
 """,
             parent_body=base,
+            # The default fixed joint would already filter parent against child and hide the exclusion.
+            base_joint={"joint_type": newton.JointType.FIXED, "collision_filter_parent": False},
         )
         labels = [label.split("/")[-1] for label in builder.shape_label]
         pair = tuple(sorted((labels.index("floor"), labels.index("gb"))))
