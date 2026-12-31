@@ -269,6 +269,9 @@ replicated worlds must use the same values.
 MuJoCo computes the fluid constants from the geom size, so changing
 ``shape_scale`` of an ellipsoid fluid geom after construction raises
 ``ValueError``.
+MuJoCo's USD schema does not define these settings, so USD files author them
+with ``newton:mujoco:geom_fluidshape`` (an ``int``) and
+``newton:mujoco:geom_fluidcoef`` (a ``double[]``) on the collision geom.
 
 
 Geometry types

@@ -3616,6 +3616,46 @@ def verify_usdphysics_parser(test, file, model, compare_min_max_coords, floating
             test.assertAlmostEqual(newton_scale[1], shape_spec.halfHeight, places=5)
 
 
+class TestImportUsdMujocoFluid(unittest.TestCase):
+    @requires("pxr.Usd", *MUJOCO_MODULES)
+    def test_geom_fluid_attributes(self):
+        """Import per-geom fluid settings from Newton's USD attributes into the MuJoCo model."""
+        from pxr import Usd
+
+        stage = Usd.Stage.CreateInMemory()
+        stage.GetRootLayer().ImportFromString(
+            """#usda 1.0
+(
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+
+def Xform "Body" (
+    apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+)
+{
+    float physics:mass = 1
+
+    def Sphere "Geom" (
+        apiSchemas = ["PhysicsCollisionAPI"]
+    )
+    {
+        double radius = 0.1
+        custom int newton:mujoco:geom_fluidshape = 1
+        custom double[] newton:mujoco:geom_fluidcoef = [0.1, 0.2, 0.3, 0.4, 0.5]
+    }
+}
+"""
+        )
+        builder = newton.ModelBuilder()
+        newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+        builder.add_usd(stage)
+        mj_model = newton.solvers.SolverMuJoCo(builder.finalize()).mj_model
+
+        # geom_fluid holds the ellipsoid flag followed by the five coefficients.
+        np.testing.assert_allclose(mj_model.geom_fluid[0, :6], [1.0, 0.1, 0.2, 0.3, 0.4, 0.5], atol=1e-6)
+
+
 class TestImportSampleAssetsBasic(unittest.TestCase):
     @requires("pxr.Usd")
     def test_ant(self):
