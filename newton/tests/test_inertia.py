@@ -735,7 +735,7 @@ class TestInertia(unittest.TestCase):
             (GeoType.BOX, (0.5, 0.4, 0.3), 0.3, "box minimum half-extent"),
             (GeoType.CAPSULE, (0.5, 0.2, 0.0), 0.5, "capsule radius"),
             (GeoType.CYLINDER, (0.5, 0.2, 0.0), 0.2, "cylinder half-height"),
-            (GeoType.CONE, (0.5, 0.2, 0.0), 0.2, "cone half-height"),
+            (GeoType.CONE, (0.5, 0.2, 0.0), 0.18, "cone inradius"),
             (GeoType.ELLIPSOID, (0.5, 0.4, 0.3), 0.3, "ellipsoid minimum semi-axis"),
         ]
 
@@ -914,11 +914,16 @@ class TestInertia(unittest.TestCase):
             GeoType.CONE, scale, None, density, is_solid=False, thickness=thickness
         )
 
-        # Reference: mesh subtraction with proper parallel-axis shifts
-        inner_radius = outer_radius - thickness
-        inner_half_height = outer_half_height - thickness
+        # Reference: mesh subtraction with proper parallel-axis shifts. The inner cone is bounded by
+        # the base and the slanted side, each moved inward by the wall thickness.
+        slant = np.hypot(outer_radius, 2.0 * outer_half_height)
+        inner_base = -outer_half_height + thickness
+        inner_apex = outer_half_height - thickness * slant / outer_radius
+        inner_half_height = 0.5 * (inner_apex - inner_base)
+        inner_radius = outer_radius * inner_half_height / outer_half_height
         v_out, i_out = self._create_cone_mesh(outer_radius, outer_half_height)
         v_in, i_in = self._create_cone_mesh(inner_radius, inner_half_height)
+        v_in = np.array(v_in) + np.array([0.0, 0.0, 0.5 * (inner_base + inner_apex)])
         m_out, com_out, I_out, _ = compute_inertia_mesh(density, v_out, i_out, is_solid=True)
         m_in, com_in, I_in, _ = compute_inertia_mesh(density, v_in, i_in, is_solid=True)
         m_ref = m_out - m_in
@@ -937,6 +942,43 @@ class TestInertia(unittest.TestCase):
         # Check each diagonal with its own element-specific scale
         for i in range(3):
             self.assertAlmostEqual(I_an_np[i, i], I_ref[i, i], delta=tol * abs(I_ref[i, i]))
+
+    def test_hollow_cone_has_uniform_shell_thickness(self):
+        """Verify a hollow cone against integrating all points within the wall thickness of its surface."""
+        density = 1000.0
+        for radius, half_height, thickness in ((0.2, 0.4, 0.02), (0.5, 0.2, 0.05), (0.1, 0.6, 0.03)):
+            with self.subTest(radius=radius, half_height=half_height, thickness=thickness):
+                mass, com, inertia = compute_inertia_shape(
+                    GeoType.CONE, (radius, half_height, 0.0), None, density, is_solid=False, thickness=thickness
+                )
+
+                # Midpoint rule over the (radial, axial) half-plane.
+                n = 1500
+                r = ((np.arange(n) + 0.5) * radius / n)[:, None]
+                z = ((np.arange(n) + 0.5) * 2.0 * half_height / n - half_height)[None, :]
+                slant = np.hypot(radius, 2.0 * half_height)
+                side_distance = (radius * (half_height - z) - 2.0 * half_height * r) / slant
+                base_distance = z + half_height
+                in_wall = (side_distance >= 0.0) & (np.minimum(side_distance, base_distance) <= thickness)
+                dm = density * in_wall * 2.0 * np.pi * r * (radius / n) * (2.0 * half_height / n)
+                mass_ref = dm.sum()
+                com_ref = (dm * z).sum() / mass_ref
+                axial_ref = (dm * r**2).sum()
+                radial_ref = 0.5 * axial_ref + (dm * (z - com_ref) ** 2).sum()
+
+                self.assertAlmostEqual(mass, mass_ref, delta=5e-3 * mass_ref)
+                assert_np_equal(np.array(com), np.array([0.0, 0.0, com_ref]), tol=5e-3 * half_height)
+                inertia_ref = np.diag([radial_ref, radial_ref, axial_ref])
+                assert_np_equal(np.array(inertia).reshape(3, 3), inertia_ref, tol=5e-3 * inertia_ref.max())
+
+    def test_thin_hollow_cone_mass_matches_surface_area(self):
+        """Verify the mass of a thin hollow cone approaches surface area times wall thickness."""
+        density, radius, half_height, thickness = 1000.0, 0.2, 0.4, 1.0e-4
+        mass, _, _ = compute_inertia_shape(
+            GeoType.CONE, (radius, half_height, 0.0), None, density, is_solid=False, thickness=thickness
+        )
+        area = np.pi * radius * (radius + np.hypot(radius, 2.0 * half_height))
+        self.assertAlmostEqual(mass, density * area * thickness, delta=2e-3 * density * area * thickness)
 
     def test_mesh_inertia_far_from_origin(self):
         """Mesh mass properties must not depend on where the vertices sit relative to the mesh origin."""

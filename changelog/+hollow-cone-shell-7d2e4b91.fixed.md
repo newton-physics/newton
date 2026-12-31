@@ -1,0 +1,1 @@
+Fix hollow cone mass, center of mass, and inertia to use a uniform wall thickness, so the slanted side is no longer too thin. A thickness that is not smaller than the radius of the largest sphere inside the cone now raises `ValueError`.
