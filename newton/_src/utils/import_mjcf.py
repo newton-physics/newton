@@ -111,6 +111,7 @@ _MJCF_PARTIAL_VECTORS = {
         ("motor", "position", "velocity", "intvelocity", "pid", "damper", "cylinder", "muscle", "dcmotor"),
         _ACTUATOR_VECTORS,
     ),
+    "cylinder": _ACTUATOR_VECTORS | {"bias"},
 }
 
 
@@ -1278,7 +1279,7 @@ def parse_mjcf(
                     diameter = _parse_actuator_float(cylinder.pop("diameter", "-1"))
                     if diameter >= 0.0:
                         cylinder["area"] = str(math.pi / 4.0 * diameter * diameter)
-                defaults["cylinder"] = defaults.get("cylinder", {}) | cylinder
+                defaults["cylinder"] = merge_attrib(defaults.get("cylinder", {}), cylinder, tag="cylinder")
             else:
                 class_defaults[class_name][child.tag] = (
                     material_attrib(child) if child.tag == "material" else child.attrib

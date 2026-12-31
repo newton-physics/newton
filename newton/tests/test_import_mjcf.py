@@ -1217,6 +1217,9 @@ class TestImportMjcfBasic(unittest.TestCase):
             ('<general gainprm="5"/><cylinder diameter="0.5"/>', ""),
             ('<cylinder timeconst="0.3" area="3"/>', 'timeconst="" area=""'),
             ("", 'area="0x1p1" timeconst="0x1p-1"'),
+            # A shorter general biasprm keeps the remaining inherited components.
+            ('<cylinder bias="0 -100 -10"/><general biasprm="1"/>', ""),
+            ('<general biasprm="0 -100 -10"/><default class="c"><general biasprm="1"/></default>', 'class="c"'),
         )
         for default, attributes in cases:
             with self.subTest(default=default, attributes=attributes):
