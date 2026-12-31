@@ -244,6 +244,23 @@ core edits remain authoritative through inertia updates and solver reconstructio
 gains are not automatically retuned. Other solvers can use the resolved core
 values, but do not resolve MJCF ``springdamper`` themselves.
 
+MuJoCo's higher-order passive coefficients are kept in
+``model.mujoco.dof_dampingpoly`` and ``model.mujoco.dof_stiffnesspoly`` for
+joints, and in ``model.mujoco.tendon_dampingpoly`` and
+``model.mujoco.tendon_stiffnesspoly`` for tendons. Each holds the second and
+third values of MJCF ``damping`` or ``stiffness``, with MuJoCo's units, and
+defaults to zero. The linear value stays in the usual damping or stiffness
+array. Only :class:`~newton.solvers.SolverMuJoCo` uses these coefficients. A
+BALL or FREE joint takes one pair for all its DOFs, and replicated worlds must
+use the same values; anything else raises ``ValueError``. The coefficients are
+read when the solver is constructed, so ``notify_model_changed`` does not apply
+later edits to them. MuJoCo's USD schema does
+not define the higher-order terms, so USD files author them as ``float2``
+attributes named ``newton:mujoco:dof_dampingpoly`` and
+``newton:mujoco:dof_stiffnesspoly`` on the joint, or
+``newton:mujoco:tendon_dampingpoly`` and
+``newton:mujoco:tendon_stiffnesspoly`` on the ``MjcTendon`` prim.
+
 To change a spring at runtime, edit :attr:`~newton.Model.joint_stiffness`
 or :attr:`~newton.Model.joint_rest_q` and notify the solver with
 :attr:`~newton.ModelFlags.JOINT_DOF_PROPERTIES`. Subsequent ``dof_ref``

@@ -2142,6 +2142,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 mjcf_attribute_name="springdamper",
             )
         )
+
+        def parse_joint_linear(s: str, _context: dict[str, Any] | None = None) -> float:
+            return float(string_to_warp(s, wp.vec3, wp.vec3(0.0))[0])
+
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="dof_passive_stiffness",
@@ -2152,6 +2156,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 namespace="mujoco",
                 usd_attribute_name="mjc:stiffness",
                 mjcf_attribute_name="stiffness",
+                mjcf_value_transformer=parse_joint_linear,
             )
         )
         builder.add_custom_attribute(
@@ -2168,6 +2173,24 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 mjcf_value_transformer=cls._angle_value_transformer,
             )
         )
+
+        def parse_joint_poly(s: str, _context: dict[str, Any] | None = None) -> wp.vec2:
+            coefficients = string_to_warp(s, wp.vec3, wp.vec3(0.0))
+            return wp.vec2(coefficients[1], coefficients[2])
+
+        for name, mjcf_name in (("dof_dampingpoly", "damping"), ("dof_stiffnesspoly", "stiffness")):
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name=name,
+                    frequency=AttributeFrequency.JOINT_DOF,
+                    assignment=AttributeAssignment.MODEL,
+                    dtype=wp.vec2,
+                    default=wp.vec2(0.0, 0.0),
+                    namespace="mujoco",
+                    mjcf_attribute_name=mjcf_name,
+                    mjcf_value_transformer=parse_joint_poly,
+                )
+            )
         # Accept legacy builder inputs, but keep spring state only in the core model arrays.
         builder._add_custom_attribute_model_finalizer("mujoco:dof_passive_stiffness", finalize_stiffness)
         builder._add_custom_attribute_model_finalizer("mujoco:dof_springref", finalize_springref)
@@ -3463,6 +3486,18 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             )
         )
 
+        for name, mjcf_name in (("tendon_dampingpoly", "damping"), ("tendon_stiffnesspoly", "stiffness")):
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name=name,
+                    frequency="mujoco:tendon",
+                    dtype=wp.vec2,
+                    default=wp.vec2(0.0, 0.0),
+                    namespace="mujoco",
+                    mjcf_attribute_name=mjcf_name,
+                    mjcf_value_transformer=parse_joint_poly,
+                )
+            )
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="tendon_stiffness",
@@ -3472,6 +3507,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 default=0.0,
                 namespace="mujoco",
                 mjcf_attribute_name="stiffness",
+                mjcf_value_transformer=parse_joint_linear,
                 usd_attribute_name="mjc:stiffness",
             )
         )
@@ -3484,6 +3520,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 default=0.0,
                 namespace="mujoco",
                 mjcf_attribute_name="damping",
+                mjcf_value_transformer=parse_joint_linear,
                 usd_attribute_name="mjc:damping",
             )
         )
@@ -4294,6 +4331,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         tendon_stiffness_np = tendon_stiffness.numpy() if tendon_stiffness is not None else None
         tendon_damping = getattr(mujoco_attrs, "tendon_damping", None)
         tendon_damping_np = tendon_damping.numpy() if tendon_damping is not None else None
+        tendon_dampingpoly = getattr(mujoco_attrs, "tendon_dampingpoly", None)
+        tendon_dampingpoly_np = tendon_dampingpoly.numpy() if tendon_dampingpoly is not None else None
+        tendon_stiffnesspoly = getattr(mujoco_attrs, "tendon_stiffnesspoly", None)
+        tendon_stiffnesspoly_np = tendon_stiffnesspoly.numpy() if tendon_stiffnesspoly is not None else None
         tendon_frictionloss = getattr(mujoco_attrs, "tendon_frictionloss", None)
         tendon_frictionloss_np = tendon_frictionloss.numpy() if tendon_frictionloss is not None else None
         tendon_limited = getattr(mujoco_attrs, "tendon_limited", None)
@@ -4551,6 +4592,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 t.stiffness[0] = tendon_stiffness_np[i]
             if tendon_damping_np is not None:
                 t.damping[0] = tendon_damping_np[i]
+            if tendon_stiffnesspoly_np is not None:
+                t.stiffness[1:3] = tendon_stiffnesspoly_np[i]
+            if tendon_dampingpoly_np is not None:
+                t.damping[1:3] = tendon_dampingpoly_np[i]
             if tendon_frictionloss_np is not None:
                 t.frictionloss = float(tendon_frictionloss_np[i])
             if tendon_limited_np is not None:
@@ -8685,6 +8730,20 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         joint_dof_solimp = get_custom_attribute("solimpfriction")
         joint_stiffness = model.joint_stiffness.numpy()
         joint_damping = model.joint_damping.numpy() if model.joint_damping is not None else None
+        joint_dampingpoly = get_custom_attribute("dof_dampingpoly")
+        joint_stiffnesspoly = get_custom_attribute("dof_stiffnesspoly")
+
+        def with_poly(value: float, poly: np.ndarray | None, dof_idx: int) -> float | list[float]:
+            """Append the higher-order coefficients to a linear stiffness or damping value."""
+            if poly is None or not np.any(poly[dof_idx]):
+                return float(value)
+            return [float(value), *poly[dof_idx].tolist()]
+
+        def check_uniform_poly(poly: np.ndarray | None, start: int, count: int, name: str, label: str) -> None:
+            """Reject per-axis coefficients that a BALL or FREE joint cannot represent."""
+            if poly is not None and np.any(poly[start : start + count] != poly[start]):
+                raise ValueError(f"mujoco:{name} must be the same on all DOFs of joint {label!r}.")
+
         joint_actgravcomp = get_custom_attribute("jnt_actgravcomp")
         body_gravcomp = get_custom_attribute("gravcomp")
         body_sleep_policy = get_custom_attribute("sleep_policy")
@@ -9890,10 +9949,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     "armature": joint_armature[qd_start],
                     "frictionloss": joint_friction[qd_start],
                 }
+                check_uniform_poly(joint_stiffnesspoly, qd_start, 6, "dof_stiffnesspoly", name)
+                check_uniform_poly(joint_dampingpoly, qd_start, 6, "dof_dampingpoly", name)
                 if joint_stiffness is not None:
-                    free_params["stiffness"] = float(joint_stiffness[qd_start])
+                    free_params["stiffness"] = with_poly(joint_stiffness[qd_start], joint_stiffnesspoly, qd_start)
                 if joint_damping is not None:
-                    free_params["damping"] = float(joint_damping[qd_start])
+                    free_params["damping"] = with_poly(joint_damping[qd_start], joint_dampingpoly, qd_start)
                 if joint_actgravcomp is not None:
                     free_params["actgravcomp"] = bool(joint_actgravcomp[qd_start])
                 if joint_dof_solref is not None:
@@ -9928,10 +9989,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     "armature": joint_armature[qd_start],
                     "frictionloss": joint_friction[qd_start],
                 }
+                check_uniform_poly(joint_stiffnesspoly, qd_start, 3, "dof_stiffnesspoly", name)
+                check_uniform_poly(joint_dampingpoly, qd_start, 3, "dof_dampingpoly", name)
                 if joint_stiffness is not None:
-                    ball_params["stiffness"] = float(joint_stiffness[qd_start])
+                    ball_params["stiffness"] = with_poly(joint_stiffness[qd_start], joint_stiffnesspoly, qd_start)
                 if joint_damping is not None:
-                    ball_params["damping"] = float(joint_damping[qd_start])
+                    ball_params["damping"] = with_poly(joint_damping[qd_start], joint_dampingpoly, qd_start)
                 body.add_joint(**ball_params)
                 mjc_joint_names.append(name)
                 # For ball joints, all 3 DOFs map to the same MuJoCo joint
@@ -10024,9 +10087,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     if joint_dof_limit_margin is not None:
                         joint_params["margin"] = joint_dof_limit_margin[ai]
                     if joint_stiffness is not None:
-                        joint_params["stiffness"] = float(joint_stiffness[ai])
+                        joint_params["stiffness"] = with_poly(joint_stiffness[ai], joint_stiffnesspoly, ai)
                     if joint_damping is not None:
-                        joint_params["damping"] = float(joint_damping[ai])
+                        joint_params["damping"] = with_poly(joint_damping[ai], joint_dampingpoly, ai)
                     if joint_actgravcomp is not None:
                         joint_params["actgravcomp"] = bool(joint_actgravcomp[ai])
                     lower, upper, effort_limit = scalar_joint_limits(int(j), int(ai))
@@ -10169,9 +10232,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     if joint_dof_limit_margin is not None:
                         joint_params["margin"] = joint_dof_limit_margin[ai]
                     if joint_stiffness is not None:
-                        joint_params["stiffness"] = float(joint_stiffness[ai])
+                        joint_params["stiffness"] = with_poly(joint_stiffness[ai], joint_stiffnesspoly, ai)
                     if joint_damping is not None:
-                        joint_params["damping"] = float(joint_damping[ai])
+                        joint_params["damping"] = with_poly(joint_damping[ai], joint_dampingpoly, ai)
                     if joint_actgravcomp is not None:
                         joint_params["actgravcomp"] = bool(joint_actgravcomp[ai])
                     lower, upper, effort_limit = scalar_joint_limits(int(j), int(ai))
@@ -13550,6 +13613,26 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     f"{dims[0].tolist()} (linear, angular) DOFs, "
                     f"but other worlds have {dims[1:].tolist()}."
                 )
+
+            # MuJoCo Warp keeps one copy of the higher-order joint coefficients for all worlds.
+            for name in ("dof_dampingpoly", "dof_stiffnesspoly"):
+                attribute = getattr(mujoco_attrs, name, None) if mujoco_attrs is not None else None
+                if attribute is None or model.joint_dof_count == 0:
+                    continue
+                values = attribute.numpy().reshape(world_count, -1, 2)
+                if np.any(values != values[0]):
+                    raise ValueError(f"SolverMuJoCo requires matching mujoco:{name} values across worlds.")
+
+            tendon_world = getattr(mujoco_attrs, "tendon_world", None) if mujoco_attrs is not None else None
+            if tendon_world is not None:
+                tendon_world = tendon_world.numpy()
+                for name in ("tendon_dampingpoly", "tendon_stiffnesspoly"):
+                    values = getattr(mujoco_attrs, name).numpy()
+                    first = values[tendon_world == 0]
+                    for world in range(1, world_count):
+                        other = values[tendon_world == world]
+                        if not np.array_equal(other, first):
+                            raise ValueError(f"SolverMuJoCo requires matching mujoco:{name} values across worlds.")
 
             bodies_per_world = model.body_count // world_count
             for name in ("joint_parent", "joint_child"):
