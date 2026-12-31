@@ -2835,6 +2835,29 @@ class TestUrdfJointFriction(unittest.TestCase):
         self.assertAlmostEqual(float(model.joint_damping.numpy()[dof_idx]), 0.5, places=5)
         self.assertAlmostEqual(float(model.joint_target_kd.numpy()[dof_idx]), 3.0, places=5)
 
+    def test_planar_joint_effort_and_velocity_limits(self):
+        """Apply the URDF effort and velocity limits to both planar axes."""
+        urdf = """
+<robot name="planar_limit_test">
+    <link name="base"/>
+    <link name="slider"/>
+    <joint name="planar_joint" type="planar">
+        <parent link="base"/>
+        <child link="slider"/>
+        <axis xyz="0 0 1"/>
+        <limit lower="-1" upper="1" effort="7" velocity="9"/>
+    </joint>
+</robot>
+"""
+        builder = newton.ModelBuilder()
+        builder.add_urdf(urdf, scale=2.0)
+
+        dof_start = builder.joint_qd_start[builder.joint_label.index("planar_limit_test/planar_joint")]
+        dofs = slice(dof_start, dof_start + 2)
+        np.testing.assert_allclose(builder.joint_effort_limit[dofs], [7.0, 7.0])
+        # Linear velocity is a length per second, so it follows the import scale.
+        np.testing.assert_allclose(builder.joint_velocity_limit[dofs], [18.0, 18.0])
+
     def test_planar_joint_damping_parsed_as_passive_damping(self):
         """Keep passive and target damping separate for both planar joint axes."""
         urdf = """
