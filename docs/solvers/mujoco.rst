@@ -254,7 +254,12 @@ array. Only :class:`~newton.solvers.SolverMuJoCo` uses these coefficients. A
 BALL or FREE joint takes one pair for all its DOFs, and replicated worlds must
 use the same values; anything else raises ``ValueError``. The coefficients are
 read when the solver is constructed, so ``notify_model_changed`` does not apply
-later edits to them.
+later edits to them. MuJoCo's USD schema does
+not define the higher-order terms, so USD files author them as ``float2``
+attributes named ``newton:mujoco:dof_dampingpoly`` and
+``newton:mujoco:dof_stiffnesspoly`` on the joint, or
+``newton:mujoco:tendon_dampingpoly`` and
+``newton:mujoco:tendon_stiffnesspoly`` on the ``MjcTendon`` prim.
 
 To change a spring at runtime, edit :attr:`~newton.Model.joint_stiffness`
 or :attr:`~newton.Model.joint_rest_q` and notify the solver with

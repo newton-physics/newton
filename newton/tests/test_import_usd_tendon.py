@@ -102,6 +102,29 @@ def Xform "Robot" (prepend apiSchemas = ["PhysicsArticulationRootAPI"])
         builder.add_usd(stage, **kwargs)
         return builder
 
+    @requires(*MUJOCO_MODULES)
+    def test_poly_coefficients_from_newton_attributes(self):
+        """Import joint and tendon polynomial coefficients from Newton's USD attributes."""
+        from pxr import Gf, Sdf
+
+        stage = self._create_stage()
+        tendon = self._add_tendon(stage)
+        hinge = stage.GetPrimAtPath("/Robot/Hinge")
+        authored = {
+            (hinge, "dof_dampingpoly"): (0.1, 0.2),
+            (hinge, "dof_stiffnesspoly"): (0.3, 0.4),
+            (tendon, "tendon_dampingpoly"): (0.5, 0.6),
+            (tendon, "tendon_stiffnesspoly"): (0.7, 0.8),
+        }
+        for (prim, name), value in authored.items():
+            prim.CreateAttribute(f"newton:mujoco:{name}", Sdf.ValueTypeNames.Float2).Set(Gf.Vec2f(*value))
+        mj_model = SolverMuJoCo(self._import(stage).finalize(device="cpu")).mj_model
+
+        np.testing.assert_allclose(mj_model.dof_dampingpoly[0], [0.1, 0.2], atol=1e-6)
+        np.testing.assert_allclose(mj_model.jnt_stiffnesspoly[0], [0.3, 0.4], atol=1e-6)
+        np.testing.assert_allclose(mj_model.tendon_dampingpoly[0], [0.5, 0.6], atol=1e-6)
+        np.testing.assert_allclose(mj_model.tendon_stiffnesspoly[0], [0.7, 0.8], atol=1e-6)
+
     def _add_wrapped_tendon(self, stage):
         from pxr import Sdf
 
