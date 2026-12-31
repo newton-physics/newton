@@ -61,11 +61,13 @@ from .particle_vbd_kernels import (
     accumulate_body_particle_attachment_force_and_hessian,
     accumulate_self_contact_force_and_hessian,
     accumulate_spring_force_and_hessian,
+    accumulate_triangle_aerodynamic_forces,
     # Planar DAT (Divide and Truncate) kernels
     apply_planar_truncation_parallel_by_collision,
     apply_truncation_ts,
     build_particle_body_contact_adjacency_active,
     # Solver kernels (particle VBD)
+    compute_triangle_aerodynamic_damping,
     forward_step,
     gather_particle_body_contact_force_and_hessian,
     make_solve_elasticity_tile,
@@ -481,6 +483,14 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
           with ``integrate_with_external_rigid_solver=True``.
 
         See :ref:`Particle-body attachments` for authoring and cross-solver behavior.
+
+    Triangle aerodynamics:
+        - Nonzero ``tri_drag`` and ``tri_lift`` coefficients (``Model.tri_materials`` columns 3 and 4)
+          apply the lift and drag model of :class:`~newton.solvers.SolverSemiImplicit`. The damping
+          matrix is frozen at the start of each step and applied implicitly to the current velocities
+          in every VBD iteration.
+        - The solver checks for nonzero coefficients at construction. Recreate it after setting
+          nonzero coefficients on a model whose coefficients were all zero.
 
     Buffer sizing:
         Body-body contact state is pre-allocated from ``model.rigid_contact_max`` when a
@@ -1163,6 +1173,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             self._recovery_body = wp.zeros(model.body_count, dtype=int, device=model.device)
 
         # Initialize particle system
+        self.triangle_aerodynamic_damping = None
         self._init_particle_system(
             model,
             particle_enable_self_contact,
@@ -1178,6 +1189,15 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             particle_external_edge_contact_filtering_map,
             enable_fast_math,
         )
+
+        if self.triangle_aerodynamic_damping is not None:
+            # The aerodynamic kernels have their own modules so the accumulation only needs Warp's
+            # static record bound for the writes of one triangle.
+            for kernel in (compute_triangle_aerodynamic_damping, accumulate_triangle_aerodynamic_forces):
+                self._set_module_options(
+                    {"deterministic": effective_deterministic, "fast_math": enable_fast_math},
+                    module=kernel.module,
+                )
 
         # Routed tendon geometry and material state are shared with XPBD; VBD
         # evaluates their force and Hessian contributions natively.
@@ -1416,6 +1436,12 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         self.pos_prev_collision_detection = wp.zeros_like(model.particle_q, device=self.device)
         self.particle_displacements = wp.zeros(self.model.particle_count, dtype=wp.vec3, device=self.device)
         self.truncation_ts = wp.zeros(self.model.particle_count, dtype=float, device=self.device)
+
+        # Triangle lift and drag (tri_materials columns 3 and 4) freeze a damping matrix once per
+        # step and integrate it implicitly. Skip the passes when every coefficient is zero.
+        self.triangle_aerodynamic_damping = None
+        if self.model.tri_count > 0 and np.any(self.model.tri_materials.numpy()[:, 3:5] != 0.0):
+            self.triangle_aerodynamic_damping = wp.zeros(self.model.tri_count, dtype=wp.mat33, device=self.device)
 
     def _init_rigid_system(
         self,
@@ -3969,6 +3995,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
 
     def _apply_particle_kinematic_prologue(self, state_in: State, control: Control) -> None:
         """Record particle start positions and move kinematic particles to their targets before detection."""
+        self._aero_kinematic_target_q = control.particle_target_q
         if self.model.particle_count == 0:
             return
         wp.launch(
@@ -3994,6 +4021,24 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         if not self.rigid_soft_enable_dat and not self.particle_enable_self_contact:
             self.pos_prev_collision_detection.assign(state_in.particle_q)
             self.particle_displacements.zero_()
+
+        if self.triangle_aerodynamic_damping is not None:
+            wp.launch(
+                kernel=compute_triangle_aerodynamic_damping,
+                dim=model.tri_count,
+                inputs=[
+                    self.particle_q_prev,
+                    state_in.particle_q,
+                    state_in.particle_qd,
+                    self._aero_kinematic_target_q,
+                    model.particle_flags,
+                    dt,
+                    model.tri_indices,
+                    model.tri_materials,
+                ],
+                outputs=[self.triangle_aerodynamic_damping],
+                device=self.device,
+            )
 
         wp.launch(
             kernel=forward_step,
@@ -4796,6 +4841,26 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         device=self.device,
                         max_blocks=model.device.sm_count,
                     )
+            if self.triangle_aerodynamic_damping is not None:
+                wp.launch(
+                    kernel=accumulate_triangle_aerodynamic_forces,
+                    dim=model.tri_count,
+                    inputs=[
+                        dt,
+                        color,
+                        self.particle_q_prev,
+                        state_in.particle_q,
+                        model.particle_colors,
+                        self._aero_kinematic_target_q,
+                        model.particle_flags,
+                        model.tri_indices,
+                        model.tri_materials,
+                        self.triangle_aerodynamic_damping,
+                    ],
+                    outputs=[self.particle_forces, self.particle_hessians],
+                    device=self.device,
+                )
+
             if self.use_particle_tile_solve:
                 particle_count_in_color = self.model.particle_color_groups[color].size
                 per_block = self._tiled_elasticity_particles_per_block

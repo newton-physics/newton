@@ -1119,6 +1119,114 @@ def vbd_apply_particle_kinematic_targets(
         pos[particle] = target_q[particle]
 
 
+@wp.kernel(module="unique", enable_backward=False)
+def compute_triangle_aerodynamic_damping(
+    pos_start: wp.array[wp.vec3],
+    pos: wp.array[wp.vec3],
+    vel: wp.array[wp.vec3],
+    kinematic_target_q: wp.array[wp.vec3],
+    particle_flags: wp.array[wp.int32],
+    dt: float,
+    tri_indices: wp.array2d[wp.int32],
+    tri_materials: wp.array2d[float],
+    damping_out: wp.array[wp.mat33],
+):
+    """Freeze each triangle's aerodynamic damping matrix from the step-start state.
+
+    The same lift and drag model as SolverSemiImplicit gives a force -D v on every vertex.
+    A kinematic particle contributes the velocity imposed by its target, or zero without a target.
+    """
+    tri = wp.tid()
+    damping_out[tri] = wp.mat33(0.0)
+    k_drag = tri_materials[tri, 3]
+    k_lift = tri_materials[tri, 4]
+    if k_drag == 0.0 and k_lift == 0.0:
+        return
+
+    v_mid = wp.vec3(0.0)
+    p0 = pos_start[tri_indices[tri, 0]]
+    p1 = pos_start[tri_indices[tri, 1]]
+    p2 = pos_start[tri_indices[tri, 2]]
+    for c in range(3):
+        i = tri_indices[tri, c]
+        v = vel[i]
+        if particle_is_kinematic(particle_flags[i]):
+            v = wp.vec3(0.0)
+            if kinematic_target_q:
+                v = (pos[i] - pos_start[i]) / dt
+        v_mid += v
+    v_mid = v_mid / 3.0
+
+    n = wp.cross(p1 - p0, p2 - p0)
+    area = wp.length(n) * 0.5
+    n = wp.normalize(n)
+
+    speed = wp.length(v_mid)
+    v_dir = wp.normalize(v_mid)
+    v_n = wp.dot(n, v_mid)
+    c_drag = k_drag * area * wp.abs(v_n)
+    c_lift = float(0.0)
+    if speed > 0.0 and k_lift != 0.0:
+        if wp.abs(v_n) > 1.0e-3 * speed:
+            angle_of_attack = wp.HALF_PI - wp.acos(wp.clamp(wp.dot(n, v_dir), -1.0, 1.0))
+            c_lift = k_lift * area * speed * speed * angle_of_attack / v_n
+        else:
+            # asin(x) / x -> 1 as the normal velocity goes to zero.
+            x = v_n / speed
+            c_lift = k_lift * area * speed * (1.0 + x * x / 6.0)
+
+    damping_out[tri] = c_drag * wp.identity(n=3, dtype=float) + c_lift * wp.outer(n, n)
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def accumulate_triangle_aerodynamic_forces(
+    dt: float,
+    current_color: int,
+    pos_prev: wp.array[wp.vec3],
+    pos: wp.array[wp.vec3],
+    particle_colors: wp.array[int],
+    kinematic_target_q: wp.array[wp.vec3],
+    particle_flags: wp.array[wp.int32],
+    tri_indices: wp.array2d[wp.int32],
+    tri_materials: wp.array2d[float],
+    damping: wp.array[wp.mat33],
+    particle_forces: wp.array[wp.vec3],
+    particle_hessians: wp.array[wp.mat33],
+):
+    """Accumulate implicit aerodynamic forces and Hessians for the current color."""
+    tri = wp.tid()
+    if tri_materials[tri, 3] == 0.0 and tri_materials[tri, 4] == 0.0:
+        return
+
+    i0 = tri_indices[tri, 0]
+    i1 = tri_indices[tri, 1]
+    i2 = tri_indices[tri, 2]
+    if (
+        particle_colors[i0] != current_color
+        and particle_colors[i1] != current_color
+        and particle_colors[i2] != current_color
+    ):
+        return
+
+    v_mid = wp.vec3(0.0)
+    for c in range(3):
+        i = tri_indices[tri, c]
+        v = (pos[i] - pos_prev[i]) / dt
+        if particle_is_kinematic(particle_flags[i]) and not kinematic_target_q:
+            v = wp.vec3(0.0)
+        v_mid += v
+    v_mid = v_mid / 3.0
+
+    D = damping[tri]
+    f = -(D * v_mid)
+    h = D * (1.0 / (3.0 * dt))
+    for c in range(3):
+        i = tri_indices[tri, c]
+        if particle_colors[i] == current_color:
+            wp.atomic_add(particle_forces, i, f)
+            wp.atomic_add(particle_hessians, i, h)
+
+
 @wp.kernel
 def forward_step(
     dt: float,
