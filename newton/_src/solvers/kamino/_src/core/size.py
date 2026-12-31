@@ -193,6 +193,14 @@ class SizeKamino:
     max_of_max_total_cts: int = 0
     """The maximum number of active constraints of any world."""
 
+    @property
+    def sum_of_num_joint_constraints(self) -> int:
+        """The total number of joint constraints, including joints without kinematic constraint rows.
+
+        Matches :attr:`newton.Model.joint_constraint_count`.
+        """
+        return 6 * self.sum_of_num_joints - self.sum_of_num_joint_dofs
+
     def __repr__(self):
         """Returns a human-readable string representation of the SizeKamino as a formatted table."""
         # List of (row title, sum attr, max attr)

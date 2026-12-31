@@ -87,6 +87,8 @@ def test_shapes_on_plane(test, device, solver_fn):
     # fmt: on
 
     builder = newton.ModelBuilder()
+    # SolverKamino needs its state arrays before the first step is captured.
+    newton.solvers.SolverKamino.register_custom_attributes(builder)
     # Parameters tuned for stability (reduced oscillations)
     # Lower stiffness and higher damping reduce contact oscillations
     builder.default_shape_cfg.ke = 1e4  # Reduced from 2e4 for less oscillation

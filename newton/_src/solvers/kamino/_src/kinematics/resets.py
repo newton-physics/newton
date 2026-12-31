@@ -300,7 +300,6 @@ def _reset_joints_state_from_bodies_state(
     joint_d6_axes: wp.array[D6JointAxes],
     joint_coords_offset: wp.array[wp.int32],
     joint_dofs_offset: wp.array[wp.int32],
-    joint_kinematic_cts_offset: wp.array[wp.int32],
     joint_bid_B: wp.array[wp.int32],
     joint_bid_F: wp.array[wp.int32],
     joint_B_r_Bj: wp.array[wp.vec3f],
@@ -335,8 +334,6 @@ def _reset_joints_state_from_bodies_state(
     num_coords = joint_coords_offset[jid + 1] - coords_offset
     dofs_offset = joint_dofs_offset[jid]
     num_dofs = joint_dofs_offset[jid + 1] - dofs_offset
-    kinematic_cts_offset = joint_kinematic_cts_offset[jid]
-    num_kinematic_cts = joint_kinematic_cts_offset[jid + 1] - kinematic_cts_offset
     bid_B = joint_bid_B[jid]
     bid_F = joint_bid_F[jid]
     r_B = joint_B_r_Bj[jid]
@@ -382,8 +379,8 @@ def _reset_joints_state_from_bodies_state(
         joint_q_prev[coords_offset + i] = joint_q[coords_offset + i]
 
     # Set lambdas to zero
-    for i in range(num_kinematic_cts):
-        joint_lambda_kin[kinematic_cts_offset + i] = 0.0
+    for i in range(6 - num_dofs):
+        joint_lambda_kin[6 * jid - dofs_offset + i] = 0.0
     for i in range(num_dofs):
         joint_lambda_dyn[dofs_offset + i] = 0.0
         joint_lambda_f[dofs_offset + i] = 0.0
@@ -800,7 +797,6 @@ def reset_joints_state_from_bodies_state(
             model.joints.d6_axes,
             model.joints.coords_offset,
             model.joints.dofs_offset,
-            model.joints.kinematic_cts_offset,
             model.joints.bid_B,
             model.joints.bid_F,
             model.joints.B_r_Bj,

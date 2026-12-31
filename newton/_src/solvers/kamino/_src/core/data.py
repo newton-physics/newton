@@ -234,8 +234,7 @@ class DataKamino:
         wp.copy(state.q_j, self.joints.q_j)
         wp.copy(state.q_j_p, self.joints.q_j_p)
         wp.copy(state.dq_j, self.joints.dq_j)
-        wp.copy(state.lambda_kin_j, self.joints.lambda_kin_j)
-        # The state stores the dynamic, friction, and effort-limit multipliers per joint DoF
+        # The state stores multipliers per joint constraint and joint DoF, not per constraint row
         scatter_joint_multipliers(model, self.joints, state)
 
     def copy_joint_control_from(self, control: ControlKamino, model: ModelKamino | None = None) -> None:

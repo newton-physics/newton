@@ -116,6 +116,8 @@ def build_friction_grid(device, mus, angles_deg, contact_kf=0.0):
     builder = newton.ModelBuilder(
         gravity=tuple(component * GRAVITY for component in UP_AXIS.to_vector()), up_axis=UP_AXIS
     )
+    # SolverKamino needs its state arrays before capture_frame().
+    newton.solvers.SolverKamino.register_custom_attributes(builder)
 
     box_ids = []
     for row, mu in enumerate(mus):
@@ -254,6 +256,8 @@ def build_stopping_distance_scene(device, contact_ke=1.0e5, contact_kf=0.0):
     builder = newton.ModelBuilder(
         gravity=tuple(component * GRAVITY for component in UP_AXIS.to_vector()), up_axis=UP_AXIS
     )
+    # SolverKamino needs its state arrays before capture_frame().
+    newton.solvers.SolverKamino.register_custom_attributes(builder)
 
     box_ids = []
     for i, mu in enumerate(STOPPING_MUS):

@@ -25,10 +25,11 @@ DT = 0.002
 _TARGETS = (0.2, -0.2, 2.0, -2.0)
 
 
-def _build_model() -> newton.Model:
+def _build_model(register_attributes: bool = True) -> newton.Model:
     """Build one revolute joint per world with dynamic, friction, and effort-limit rows."""
     builder = newton.ModelBuilder()
-    SolverKamino.register_custom_attributes(builder)
+    if register_attributes:
+        SolverKamino.register_custom_attributes(builder)
     for _ in _TARGETS:
         builder.begin_world()
         body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 1.0e-4), lock_inertia=True)
@@ -247,6 +248,83 @@ class TestKaminoGraphCapture(NewtonTestCase):
         del capture, solver, state_0, state_1, control
         gc.collect()
         wp.synchronize()
+
+    def test_capture_with_immovable_joint(self):
+        """Keep the registered ``joint_lambdas`` when a joint between immovable bodies has no constraint rows."""
+        if not wp.get_device().is_cuda:
+            self.skipTest("CUDA graph capture requires a CUDA device")
+        if not wp.is_conditional_graph_supported():
+            self.skipTest("The captured solver loops require conditional CUDA graphs")
+        builder = newton.ModelBuilder()
+        SolverKamino.register_custom_attributes(builder)
+        inertia = wp.mat33(np.eye(3) * 1.0e-2)
+        for _ in range(2):
+            builder.begin_world()
+            base = builder.add_link(mass=1.0, inertia=inertia, lock_inertia=True, is_kinematic=True)
+            link = builder.add_link(mass=1.0, inertia=inertia, lock_inertia=True)
+            fixed = builder.add_joint_fixed(-1, base)
+            hinge = builder.add_joint_revolute(
+                base, link, axis=newton.Axis.Y, child_xform=wp.transform((-0.2, 0.0, 0.0), wp.quat_identity())
+            )
+            builder.add_articulation([fixed, hinge])
+            builder.end_world()
+        model = builder.finalize()
+
+        solver, state_0, state_1, control = _make_simulation(model, make_padmm_dense_config())
+        for _ in range(2):
+            _step_twice(solver, state_0, state_1, control)
+        expected_qd = state_0.joint_qd.numpy()
+        expected_lambdas = state_0.joint_lambdas.numpy()
+        # Per world, 6 entries for the fixed joint without rows, then 5 for the hinge.
+        per_world = expected_lambdas.reshape(2, 11)
+        np.testing.assert_array_equal(per_world[:, :6], 0.0)
+        self.assertTrue(np.all(np.abs(per_world[:, 6:]).max(axis=1) > 1.0))
+
+        solver, state_0, state_1, control = _make_simulation(model, make_padmm_dense_config())
+        with wp.ScopedCapture() as capture:
+            _step_twice(solver, state_0, state_1, control)
+        for _ in range(2):
+            wp.capture_launch(capture.graph)
+        np.testing.assert_allclose(state_0.joint_qd.numpy(), expected_qd, rtol=1.0e-4, atol=1.0e-6)
+        np.testing.assert_allclose(state_0.joint_lambdas.numpy(), expected_lambdas, rtol=1.0e-4, atol=1.0e-4)
+
+        # A replay must not clear the warm start of its input state.
+        solver, state_0, state_1, control = _make_simulation(model, make_padmm_dense_config())
+        with wp.ScopedCapture() as capture:
+            solver.step(state_0, state_1, control, None, DT)
+        state_0.joint_lambdas.assign(expected_lambdas)
+        for _ in range(2):
+            wp.capture_launch(capture.graph)
+        np.testing.assert_array_equal(state_0.joint_lambdas.numpy(), expected_lambdas)
+
+    def test_capture_requires_state_attributes(self):
+        """Reject captures that would allocate state attributes, which every replay would clear."""
+        if not wp.get_device().is_cuda:
+            self.skipTest("CUDA graph capture requires a CUDA device")
+        if not wp.is_conditional_graph_supported():
+            self.skipTest("The captured solver loops require conditional CUDA graphs")
+        model = _build_model(register_attributes=False)
+
+        solver, state_0, state_1, control = _make_simulation(model, make_padmm_dense_config(), _TARGETS)
+        with self.assertRaisesRegex(RuntimeError, "register_custom_attributes"), wp.ScopedCapture():
+            _step_twice(solver, state_0, state_1, control)
+        with self.assertRaisesRegex(RuntimeError, "register_custom_attributes"), wp.ScopedCapture():
+            solver.reset(state_0)
+
+        # Uncaptured steps allocate the attributes, and replays then keep the warm start.
+        for _ in range(3):
+            _step_twice(solver, state_0, state_1, control)
+        expected_qd = state_0.joint_qd.numpy()
+        expected_effort = state_0.joint_lambdas_tau.numpy()
+
+        solver, state_0, state_1, control = _make_simulation(model, make_padmm_dense_config(), _TARGETS)
+        _step_twice(solver, state_0, state_1, control)
+        with wp.ScopedCapture() as capture:
+            _step_twice(solver, state_0, state_1, control)
+        for _ in range(2):
+            wp.capture_launch(capture.graph)
+        np.testing.assert_allclose(state_0.joint_qd.numpy(), expected_qd, rtol=1.0e-4, atol=1.0e-6)
+        np.testing.assert_allclose(state_0.joint_lambdas_tau.numpy(), expected_effort, rtol=1.0e-4, atol=1.0e-6)
 
 
 if __name__ == "__main__":
