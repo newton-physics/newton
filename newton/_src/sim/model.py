@@ -19,6 +19,7 @@ import warp as wp
 
 from ..core.types import Devicelike
 from ..exceptions import NewtonDeprecationWarning, NewtonWarning
+from ..geometry.broad_phase_nxn import _MAX_PAIR_COUNT
 from ..geometry.deformable_visual import DeformableVisualMesh, _DeformableVisualSkinBatches
 from ..geometry.flags import ShapeFlags
 from ..geometry.inertia import _inverse_inertia_wp
@@ -2128,10 +2129,19 @@ class Model:
         model's pair array and set its count to zero. In-place edits are unsupported.
         Only the explicit broad phase reads this array; the ``"sap"`` and ``"nxn"``
         broad phases generate pairs from collision groups and filter pairs instead.
+
+        Raises:
+            ValueError: If the default pair count exceeds the 32-bit limit of Warp arrays.
         """
         pairs = self._shape_contact_pairs
         if pairs is None and self._shape_contact_pair_data is not None:
             topology = self._shape_contact_pair_data
+            pair_count = int(topology.counts.sum())
+            if pair_count > _MAX_PAIR_COUNT:
+                raise ValueError(
+                    f"model.shape_contact_pairs would hold {pair_count:,} shape pairs, more than its limit of "
+                    f"{_MAX_PAIR_COUNT:,}. Use broad_phase='sap' with shape_pairs_max for large worlds."
+                )
             if self.device.is_cuda and self.device.is_capturing and topology.counts.any():
                 raise RuntimeError(
                     "Initialize model.shape_contact_pairs before CUDA graph capture, "
