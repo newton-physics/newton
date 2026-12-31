@@ -1028,14 +1028,19 @@ def test_cloth_bending_matches_angle_derivative(test, device, solver):
             builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
             for position, velocity, mass in zip(positions, velocities, masses, strict=True):
                 builder.add_particle(wp.vec3(*position), wp.vec3(*velocity), mass, radius=0.0)
-            builder.add_edge(0, 1, 2, 3, rest=rest, edge_ke=ke, edge_kd=kd)
+            # The second hinge shares all particles. It is disabled after the solver exists and must have no effect.
+            for _ in range(2):
+                builder.add_edge(0, 1, 2, 3, rest=rest, edge_ke=ke, edge_kd=kd)
             model = builder.finalize(device=device)
             state_in, state_out = model.state(), model.state()
             positions = state_in.particle_q.numpy().astype(np.float64)
             velocities = state_in.particle_qd.numpy().astype(np.float64)
             weights = model.particle_inv_mass.numpy().astype(np.float64)
+            material = model.edge_bending_properties.numpy().copy()
+            material[1] = 0.0
             if solver == "xpbd":
                 integrator = newton.solvers.SolverXPBD(model, iterations=1)
+                model.edge_bending_properties.assign(material)
                 predicted = (positions + dt * velocities).astype(np.float32).astype(np.float64)
                 gradient = _hinge_angle_gradient(predicted)
                 alpha = 1.0 / (ke * dt * dt)
@@ -1048,6 +1053,7 @@ def test_cloth_bending_matches_angle_derivative(test, device, solver):
                 actual = state_out.particle_q.numpy().astype(np.float64) - predicted
             else:
                 integrator = newton.solvers.SolverSemiImplicit(model)
+                model.edge_bending_properties.assign(material)
                 gradient = _hinge_angle_gradient(positions)
                 force = (
                     -np.linalg.norm(positions[3] - positions[2])
@@ -1306,7 +1312,8 @@ def test_cloth_enable_tri_contact(test, device, solver):
 def test_cloth_xpbd_stiff_bending_stays_bounded(test, device):
     """Stiff hinges that share particles flatten a cloth together and do not overshoot.
 
-    The fan gives one particle many more hinges than a grid does.
+    The fan gives one particle many more hinges than a grid does. Stacked hinges are identical, so their
+    corrections all point the same way, which is the worst case for the sum.
     """
 
     def rms_angle(model, positions):
@@ -1323,21 +1330,27 @@ def test_cloth_xpbd_stiff_bending_stays_bounded(test, device):
         "vertices": [wp.vec3(0.0), *rim],
         "indices": [index for i in range(spokes) for index in (0, 1 + i, 1 + (i + 1) % spokes)],
     }
-    for shape in ("grid", "fan"):
-        for edge_ke in (newton.ModelBuilder().default_edge_ke, 1.0e8):
-            with test.subTest(shape=shape, edge_ke=edge_ke):
+    # One iteration per step is the least stable, because momentum carries any overshoot into the next step.
+    for shape in ("grid", "fan", "stacked"):
+        for edge_ke, iterations in ((newton.ModelBuilder().default_edge_ke, 1), (1.0e8, 1), (1.0e8, 4)):
+            with test.subTest(shape=shape, edge_ke=edge_ke, iterations=iterations):
                 builder = newton.ModelBuilder(gravity=wp.vec3(0.0))
                 common = {"rot": wp.quat_identity(), "pos": wp.vec3(0.0), "vel": wp.vec3(0.0), "edge_ke": edge_ke}
                 if shape == "grid":
                     builder.add_cloth_grid(
                         dim_x=8, dim_y=8, cell_x=0.05, cell_y=0.05, mass=0.01, particle_radius=0.01, **common
                     )
-                else:
+                elif shape == "fan":
                     builder.add_cloth_mesh(
                         scale=1.0, density=1.0, tri_ke=0.0, tri_ka=0.0, particle_radius=1.0e-3, **fan, **common
                     )
+                else:
+                    for corner in ((0.02, 0.05, 0.0), (0.03, -0.05, 0.0), (0.0, 0.0, 0.0), (0.05, 0.0, 0.0)):
+                        builder.add_particle(wp.vec3(*corner), wp.vec3(0.0), 0.01, radius=1.0e-3)
+                    for _ in range(6):
+                        builder.add_edge(0, 1, 2, 3, rest=0.0, edge_ke=edge_ke)
                 model = builder.finalize(device=device)
-                solver = newton.solvers.SolverXPBD(model, iterations=4)
+                solver = newton.solvers.SolverXPBD(model, iterations=iterations)
                 state_0, state_1 = model.state(), model.state()
                 rest = state_0.particle_q.numpy().copy()
                 offset = 1.0e-4

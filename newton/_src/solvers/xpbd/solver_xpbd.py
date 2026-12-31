@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import numpy as np
 import warp as wp
 
 from ...core.types import override
@@ -27,6 +26,7 @@ from .kernels import (
     convert_contact_impulse_to_force,
     convert_joint_impulse_to_parent_f,
     copy_kinematic_body_state_kernel,
+    count_active_hinges,
     gather_body_contact_deltas,
     solve_body_contact_positions,
     solve_body_contact_positions_per_contact,
@@ -80,6 +80,13 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
         rises gradually rather than being launched. The limit applies per
         contact; with ``rigid_contact_con_weighting`` disabled, several
         contacts on one body add up and can exceed it.
+
+        **Cloth bending** -- All hinges are solved from the same positions,
+        and each correction is reduced according to the number of active
+        hinges that share its particles. This keeps stiff ``edge_ke`` values
+        stable. The converged compliance does not change, but with few
+        ``iterations`` the cloth bends more easily than its ``edge_ke``; raise
+        ``iterations`` to stiffen it.
 
         **Reported parent-joint forces** (request
         :attr:`~newton.solvers.SolverBase.ObservableKind.BODY_PARENT_F`) are
@@ -270,13 +277,9 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
         self._init_kinematic_state()
         self._particle_inv_mass_eff = wp.empty_like(model.particle_inv_mass) if model.particle_count else None
 
-        self._particle_hinge_count = None
-        if model.edge_count:
-            hinges = model.edge_indices.numpy()
-            hinges = hinges[(hinges >= 0).all(axis=1)]
-            self._particle_hinge_count = wp.array(
-                np.bincount(hinges.ravel(), minlength=model.particle_count), dtype=float, device=model.device
-            )
+        self._particle_hinge_count = (
+            wp.zeros(model.particle_count, dtype=float, device=model.device) if model.edge_count else None
+        )
 
         # helper variables to track constraint resolution vars
         self._particle_delta_counter = 0
@@ -719,6 +722,16 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
             edge_constraint_lambdas = None
             if model.edge_count:
                 edge_constraint_lambdas = wp.zeros_like(model.edge_rest_angle, requires_grad=requires_grad)
+                # Counted every step because edge stiffness can change between steps.
+                self._particle_hinge_count.zero_()
+                wp.launch(
+                    kernel=count_active_hinges,
+                    dim=model.edge_count,
+                    inputs=[model.edge_indices, model.edge_bending_properties],
+                    outputs=[self._particle_hinge_count],
+                    device=model.device,
+                    record_tape=False,
+                )
             tet_constraint_lambdas = None
             if model.tet_count:
                 tet_constraint_lambdas = wp.zeros(

@@ -395,6 +395,23 @@ def solve_springs(
 
 
 @wp.kernel
+def count_active_hinges(
+    indices: wp.array2d[int],
+    bending_properties: wp.array2d[float],
+    particle_hinge_count: wp.array[float],
+):
+    """Count the enabled hinges on each particle. Hinges that are degenerate at solve time still count."""
+    tid = wp.tid()
+    if bending_properties[tid, 0] <= 0.0 or bending_properties[tid, 1] < 0.0:
+        return
+    for corner in range(4):
+        if indices[tid, corner] == -1:
+            return
+    for corner in range(4):
+        wp.atomic_add(particle_hinge_count, indices[tid, corner], 1.0)
+
+
+@wp.kernel
 def bending_constraint(
     x: wp.array[wp.vec3],
     v: wp.array[wp.vec3],
@@ -472,7 +489,7 @@ def bending_constraint(
     grad_x4 = -n1_grad * wp.dot(x3 - x1, e_hat) - n2_grad * wp.dot(x3 - x2, e_hat)
 
     # All hinges are solved from the same positions and their corrections are summed per particle.
-    # Counting each particle once per hinge that moves it bounds that sum, so stiff hinges do not
+    # Counting each particle once per active hinge bounds that sum, so stiff hinges do not
     # overshoot together. The converged solution does not depend on the counts.
     denominator = (
         particle_hinge_count[i] * w1 * wp.length_sq(grad_x1)
