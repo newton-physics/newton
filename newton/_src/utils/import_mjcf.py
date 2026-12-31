@@ -3535,7 +3535,7 @@ def parse_mjcf(
         if (not is_mocap_body or has_hierarchical_composition) and (
             (is_mjcf_root and (has_override_params or has_hierarchical_composition)) or is_free_joint_with_override
         ):
-            # Extract joint position (used for transform calculation)
+            # Keep the first joint's anchor on both sides so replacing it preserves the body's pose.
             joint_pos = joint_pos[0] if len(joint_pos) > 0 else wp.vec3(0.0, 0.0, 0.0)
             # Rotate joint_pos by body orientation before adding to body position
             rotated_joint_pos = wp.quat_rotate(body_ori_for_joints, joint_pos)
@@ -3545,12 +3545,12 @@ def parse_mjcf(
             if base_joint is not None:
                 if override_root_xform:
                     base_parent_xform = _xform
-                    base_child_xform = wp.transform_identity()
+                    base_child_xform = wp.transform(joint_pos, wp.quat_identity())
                 else:
                     # Split xform: position goes to parent, rotation to child (inverted)
                     # so the custom base joint's axis isn't rotated by xform.
                     base_parent_xform = wp.transform(_xform.p, wp.quat_identity())
-                    base_child_xform = wp.transform((0.0, 0.0, 0.0), wp.quat_inverse(_xform.q))
+                    base_child_xform = wp.transform(joint_pos, wp.quat_inverse(_xform.q))
                 joint_indices.append(
                     builder._add_base_joint(
                         child=link,
@@ -3581,6 +3581,7 @@ def parse_mjcf(
                         floating=False,
                         label=f"{body_label_path}/fixed_base",
                         parent_xform=_xform,
+                        child_xform=wp.transform(joint_pos, wp.quat_identity()),
                         parent=parent,
                     )
                 )

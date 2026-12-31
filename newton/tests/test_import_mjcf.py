@@ -1915,17 +1915,29 @@ class TestImportMjcfBasic(unittest.TestCase):
                 np.testing.assert_allclose(builder.joint_X_c[0].p, [0.2, 0, 0], atol=1e-7)
 
     def test_base_joint_ignores_hinge_anchor(self):
-        """Anchor kept MJCF joints where hinge axes meet; place a base joint replacing them at the first joint."""
-        # The hinge axes meet at (0.3, 0, 0); the first joint's pos is the body origin.
-        mjcf = self._MERGED_JOINTS_MJCF.format(joints='<joint axis="1 0 0"/><joint axis="0 0 1" pos="0.3 0 0.5"/>')
-        xform = wp.transform((1.0, 2.0, 3.0), wp.quat_identity())
-        # (case, add_mjcf options, expected joint position in the parent frame)
-        cases = (("joints kept", {}, [1.3, 2, 3]), ("base joint", {"floating": False}, [1, 2, 3]))
+        """Place replacement base joints at the first joint without shifting the body."""
+        # The hinge axes meet at x=0.3, but the first joint is at x=0.1 in the body frame.
+        mjcf = self._MERGED_JOINTS_MJCF.format(
+            joints='<joint axis="1 0 0" pos="0.1 0 0"/><joint axis="0 0 1" pos="0.3 0 0.5"/>'
+        )
+        xform = wp.transform((1.0, 2.0, 3.0), wp.quat_rpy(0.0, 0.0, wp.pi / 2))
+        base_joint = {
+            "joint_type": newton.JointType.REVOLUTE,
+            "angular_axes": [newton.ModelBuilder.JointDofConfig(axis=newton.Axis.Z)],
+        }
+        cases = (
+            ("joints kept", {}, [1, 2.3, 3]),
+            ("fixed", {"floating": False}, [1, 2.1, 3]),
+            ("custom", {"base_joint": base_joint}, [1, 2.1, 3]),
+            ("custom override", {"base_joint": base_joint, "override_root_xform": True}, [1, 2.1, 3]),
+        )
         for name, options, expected in cases:
             with self.subTest(case=name):
                 builder = newton.ModelBuilder()
                 builder.add_mjcf(mjcf, xform=xform, **options)
                 np.testing.assert_allclose(builder.joint_X_p[0].p, expected, atol=1e-6)
+                rest_pose = builder.joint_X_p[0] * wp.transform_inverse(builder.joint_X_c[0])
+                np.testing.assert_allclose(rest_pose.p, xform.p, atol=1e-6)
 
     @requires("mujoco")
     def test_merged_joints_preserve_hinge_anchor(self):
