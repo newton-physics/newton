@@ -908,6 +908,8 @@ def parse_urdf(
             v = np.cross(axis, u)
             v /= np.linalg.norm(v)
 
+            velocity_kwargs = {} if velocity_limit is None else {"velocity_limit": velocity_limit * scale}
+
             created_joint_idx = builder.add_joint_d6(
                 linear_axes=[
                     ModelBuilder.JointDofConfig(
@@ -918,6 +920,8 @@ def parse_urdf(
                         damping=joint_passive_damping,
                         friction=joint_friction,
                         actuator_mode=actuator_mode,
+                        effort_limit=effort_limit,
+                        **velocity_kwargs,
                     ),
                     ModelBuilder.JointDofConfig(
                         axis=v,
@@ -927,6 +931,8 @@ def parse_urdf(
                         damping=joint_passive_damping,
                         friction=joint_friction,
                         actuator_mode=actuator_mode,
+                        effort_limit=effort_limit,
+                        **velocity_kwargs,
                     ),
                 ],
                 **joint_params,
