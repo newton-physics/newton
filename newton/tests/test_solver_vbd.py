@@ -11053,7 +11053,7 @@ def _aerodynamic_triangle_model(device, tri_drag: float, tri_lift: float, veloci
         tri_drag=tri_drag,
         tri_lift=tri_lift,
     )
-    builder.color()
+    builder.set_coloring([[0], [1], [2]])
     return builder.finalize(device=device)
 
 
