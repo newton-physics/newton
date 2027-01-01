@@ -13842,7 +13842,7 @@ class ModelBuilder:
         jitter: float,
         radius_mean: float | None = None,
         radius_std: float = 0.0,
-        flags: list[int] | int | None = None,
+        flags: list[int] | np.ndarray | int | None = None,
         custom_attributes: dict[str, Any] | None = None,
         label: str | None = None,
     ):
@@ -13867,8 +13867,9 @@ class ModelBuilder:
             jitter: Maximum random offset to apply to each particle position.
             radius_mean: Mean radius for particles. If None, uses the builder's default.
             radius_std: Standard deviation for particle radii. If > 0, radii are sampled from a normal distribution.
-            flags: Flags to assign to every particle, or a list with one value per particle.
-                If None, uses the builder's default.
+            flags: Flags to assign to every particle, or a list or NumPy array with one value per particle.
+                Per-particle values follow the order in which the particles are added: the Z index varies
+                fastest, then X, then Y. If None, uses the builder's default.
             custom_attributes: Dictionary of custom attribute names to values for the particles.
             label: Optional name appended to :attr:`point_set_label` for this grid; if None,
                 a generated ``point_set_N`` label is used. See :ref:`deformable-objects`.
