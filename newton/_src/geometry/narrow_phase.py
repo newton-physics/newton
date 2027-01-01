@@ -15,6 +15,7 @@ from ..core.types import MAXVAL, Devicelike
 from ..exceptions import NewtonWarning
 from ..geometry.collision_convex import (
     ConvexQueryResult,
+    convex_extra_ray_steps,
     create_write_convex_query_result,
     gjk_separation_cutoff,
 )
@@ -1664,7 +1665,10 @@ def create_narrow_phase_kernels_gjk_mpr_split(
 
     support_funcs = create_support_map_function(support_func, use_precomputed_center=True)
     solve_mpr = create_solve_mpr(
-        support_func, _support_funcs=support_funcs, depth_certificate=create_solve_box_penetration
+        support_func,
+        _support_funcs=support_funcs,
+        depth_certificate=create_solve_box_penetration,
+        extra_ray_steps=convex_extra_ray_steps,
     )
     solve_gjk = create_solve_closest_distance(support_func, _support_funcs=support_funcs)
     # Warp-cooperative solvers handle one pair per warp: the many support
@@ -1677,6 +1681,7 @@ def create_narrow_phase_kernels_gjk_mpr_split(
             _support_funcs=warp_support_funcs,
             depth_certificate=create_solve_box_penetration,
             _roll_sides=True,
+            extra_ray_steps=convex_extra_ray_steps,
         )
         warp_solve_gjk = create_solve_closest_distance(warp_support, _support_funcs=warp_support_funcs)
     else:
