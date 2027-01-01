@@ -178,7 +178,7 @@ def _write_gain_default(
         _parse_actuator_float(gains.get(key, default))
         for key, default in ((_SHORTCUT_GAIN_ATTRS[tag][0], "1"), ("kv", "0"), ("dampratio", "0"))
     )
-    return _ActuatorGainDefault(tag, "fixed", gain, -kv if kv > 0.0 else dampratio)
+    return _ActuatorGainDefault(tag, "fixed", gain, -kv or dampratio)
 
 
 def _resolve_dcmotor_parameters(root: ET.Element) -> dict[ET.Element, dict[str, str]]:
@@ -1071,8 +1071,8 @@ def parse_mjcf(
     root, base_dir = _load_and_expand_mjcf(source, path_resolver)
     # MuJoCo reads an empty or whitespace-only actuator gain as unset, so the class default applies.
     for element in root.iter():
-        if element.tag in {"position", "velocity", "intvelocity", "damper"}:
-            for key in ("kp", "kv", "dampratio"):
+        if element.tag in {"position", "velocity", "intvelocity", "damper", "adhesion"}:
+            for key in ("kp", "kv", "dampratio", "gain"):
                 if key in element.attrib and not element.attrib[key].strip(_C_WHITESPACE):
                     del element.attrib[key]
     dcmotor_parameters = _resolve_dcmotor_parameters(root)

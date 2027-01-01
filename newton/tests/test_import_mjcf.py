@@ -11923,6 +11923,13 @@ class TestMjcfSharedActuatorDefaults(unittest.TestCase):
                         <general gainprm="20"/>
                     </default>
                 </default>
+                <default class="negative_kv">
+                    <velocity kv="-2"/>
+                    <general gainprm="5"/>
+                </default>
+                <default class="empty_gain">
+                    <adhesion gain=""/>
+                </default>
                 <default class="motor_last">
                     <general gainprm="400"/>
                     <motor/>
@@ -11954,12 +11961,14 @@ class TestMjcfSharedActuatorDefaults(unittest.TestCase):
                 <position joint="j" class="inherited_gaintype"/>
                 <position joint="j" class="affine_child"/>
                 <position joint="j" class="motor_last"/>
+                <position joint="j" class="negative_kv"/>
                 <position joint="j" class="scalar"/>
                 <intvelocity joint="j" class="servo" actrange="-1 1"/>
                 <velocity joint="j" class="servo"/>
                 <velocity joint="j" class="position_last"/>
                 <motor joint="j" class="servo"/>
                 <adhesion body="b" class="scalar"/>
+                <adhesion body="b" class="empty_gain" ctrlrange="0 1"/>
             </actuator>
         </mujoco>"""
         expected = mujoco.MjModel.from_xml_string(mjcf)
