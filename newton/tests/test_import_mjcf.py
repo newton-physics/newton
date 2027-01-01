@@ -2221,7 +2221,6 @@ class TestImportMjcfBasic(unittest.TestCase):
         child_pos = body_q[child_idx, :3]
         np.testing.assert_allclose(child_pos, [4, 0, 0], atol=1e-6)  # 2 * 2 = 4
 
-        # An integer or NumPy scale imports the same model as the Python float
         for scale in (2, np.float64(2.0)):
             with self.subTest(scale=type(scale).__name__):
                 other = newton.ModelBuilder()
