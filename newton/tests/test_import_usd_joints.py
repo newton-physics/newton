@@ -145,6 +145,42 @@ class TestImportUsdJoints(unittest.TestCase):
                 self.assertAlmostEqual(builder.joint_limit_kd[dof], default * 5.0)
 
     @requires("pxr.Usd")
+    def test_drive_gains_scaling_matches_between_revolute_and_d6(self):
+        """Scale the drive gains of a D6 rotation like those of the equivalent revolute joint."""
+        from pxr import Usd, UsdGeom, UsdPhysics
+
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+        for name in ("A", "B", "C"):
+            body = UsdGeom.Cube.Define(stage, f"/{name}")
+            UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+            UsdPhysics.MassAPI.Apply(body.GetPrim()).CreateMassAttr(1.0)
+
+        revolute = UsdPhysics.RevoluteJoint.Define(stage, "/Revolute")
+        revolute.CreateAxisAttr("X")
+        d6 = UsdPhysics.Joint.Define(stage, "/D6")
+        for axis in ("transX", "transY", "transZ", "rotY", "rotZ"):
+            limit = UsdPhysics.LimitAPI.Apply(d6.GetPrim(), axis)
+            limit.CreateLowAttr(1.0)
+            limit.CreateHighAttr(-1.0)
+        for joint, child, instance in ((revolute, "/B", "angular"), (d6, "/C", "rotX")):
+            joint.CreateBody0Rel().SetTargets(["/A"])
+            joint.CreateBody1Rel().SetTargets([child])
+            drive = UsdPhysics.DriveAPI.Apply(joint.GetPrim(), instance)
+            drive.CreateStiffnessAttr(4.0)
+            drive.CreateDampingAttr(0.5)
+
+        for scaling in (1.0, 10.0):
+            builder = newton.ModelBuilder()
+            builder.add_usd(stage, joint_drive_gains_scaling=scaling)
+            for label in ("/Revolute", "/D6"):
+                with self.subTest(scaling=scaling, joint=label):
+                    dof = builder.joint_qd_start[builder.joint_label.index(label)]
+                    self.assertAlmostEqual(builder.joint_target_ke[dof], math.degrees(4.0 * scaling), places=3)
+                    self.assertAlmostEqual(builder.joint_target_kd[dof], math.degrees(0.5 * scaling), places=3)
+
+    @requires("pxr.Usd")
     def test_distance_joint(self):
         """Import independently enabled distance-joint limits."""
         from pxr import Usd, UsdGeom, UsdPhysics
