@@ -11896,6 +11896,9 @@ class TestMjcfSharedActuatorDefaults(unittest.TestCase):
                     <default class="servo_kp">
                         <position kp="10"/>
                     </default>
+                    <default class="affine_child">
+                        <general gaintype="affine"/>
+                    </default>
                 </default>
                 <default class="damped_ratio">
                     <general gainprm="400" biastype="affine" biasprm="0 -400 1"/>
@@ -11916,6 +11919,13 @@ class TestMjcfSharedActuatorDefaults(unittest.TestCase):
                 </default>
                 <default class="other_gaintype">
                     <general gaintype="affine" gainprm="6 0 -5"/>
+                    <default class="inherited_gaintype">
+                        <general gainprm="20"/>
+                    </default>
+                </default>
+                <default class="motor_last">
+                    <general gainprm="400"/>
+                    <motor/>
                 </default>
                 <default class="scalar">
                     <general gainprm="40" ctrlrange="0 1"/>
@@ -11941,9 +11951,13 @@ class TestMjcfSharedActuatorDefaults(unittest.TestCase):
                 <position joint="j" class="general_last"/>
                 <position joint="j" class="position_last"/>
                 <position joint="j" class="other_gaintype"/>
+                <position joint="j" class="inherited_gaintype"/>
+                <position joint="j" class="affine_child"/>
+                <position joint="j" class="motor_last"/>
                 <position joint="j" class="scalar"/>
                 <intvelocity joint="j" class="servo" actrange="-1 1"/>
                 <velocity joint="j" class="servo"/>
+                <velocity joint="j" class="position_last"/>
                 <motor joint="j" class="servo"/>
                 <adhesion body="b" class="scalar"/>
             </actuator>

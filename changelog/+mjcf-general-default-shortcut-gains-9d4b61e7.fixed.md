@@ -1,1 +1,1 @@
-Apply gains from MJCF `<general>` defaults to `<position>`, `<intvelocity>`, `<velocity>` and `<adhesion>` actuators in `add_mjcf`, and let an explicit `kv` or `dampratio` replace an inherited value of the other.
+Apply gains from MJCF `<general>` defaults to `<position>`, `<intvelocity>`, `<velocity>` and `<adhesion>` actuators in `add_mjcf`, let a later actuator element in the same default class replace them, and let an explicit `kv` or `dampratio` replace an inherited value of the other.
