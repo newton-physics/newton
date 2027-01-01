@@ -129,6 +129,25 @@ def _parse_actuator_float(text: str) -> float:
     return float(text)
 
 
+def _shortcut_gains_from_general(attrib: dict[str, str]) -> dict[str, dict[str, str]]:
+    """Return the gains that a ``<general>`` default gives to shortcut actuators, by shortcut tag."""
+    if attrib.get("gaintype", "fixed") != "fixed":
+        return {}
+    servo = {}
+    velocity = {}
+    adhesion = {}
+    gainprm = attrib.get("gainprm", "").split()
+    biasprm = attrib.get("biasprm", "").split()
+    if gainprm:
+        servo["kp"] = velocity["kv"] = adhesion["gain"] = gainprm[0]
+    if len(biasprm) > 2:
+        # MuJoCo stores kv as a negative value and an unresolved dampratio as a positive one.
+        damping = _parse_actuator_float(biasprm[2])
+        servo["kv"] = str(max(-damping, 0.0))
+        servo["dampratio"] = str(max(damping, 0.0))
+    return {"position": servo, "intvelocity": servo, "velocity": velocity, "adhesion": adhesion}
+
+
 def _resolve_dcmotor_parameters(root: ET.Element) -> dict[ET.Element, dict[str, str]]:
     # Scalar torque limits need no native backend. Current limits depend on the
     # motor constant MuJoCo infers from the full default hierarchy.
@@ -1212,6 +1231,9 @@ def parse_mjcf(
             for key, value in element.attrib.items()
             if key not in _SHARED_ACTUATOR_NUMERIC_ATTRS or value.strip(_C_WHITESPACE)
         }
+        # kv and dampratio are alternatives, so setting one drops an inherited value of the other.
+        if element.tag in {"position", "intvelocity"} and ("kv" in attrib) != ("dampratio" in attrib):
+            attrib["dampratio" if "kv" in attrib else "kv"] = "0"
         # These shortcuts force clamping, both when writing defaults and on the actual actuator.
         if element.tag in {"damper", "adhesion"}:
             attrib["ctrllimited"] = "true"
@@ -1251,9 +1273,11 @@ def parse_mjcf(
                 shared = {key: value for key, value in attrib.items() if key in _SHARED_ACTUATOR_DEFAULTS}
                 shared |= shortcut_default_resets(child)
                 defaults["actuator"] = merge_attrib(defaults.get("actuator", {}), shared, tag="actuator")
-                defaults[child.tag] = {
-                    key: value for key, value in attrib.items() if key not in _SHARED_ACTUATOR_DEFAULTS
-                }
+                specific = {key: value for key, value in attrib.items() if key not in _SHARED_ACTUATOR_DEFAULTS}
+                defaults[child.tag] = merge_attrib(defaults.get(child.tag, {}), specific, tag=child.tag)
+                if child.tag == "general":
+                    for tag, gains in _shortcut_gains_from_general(attrib).items():
+                        defaults[tag] = defaults.get(tag, {}) | gains
             else:
                 class_defaults[class_name][child.tag] = (
                     material_attrib(child) if child.tag == "material" else child.attrib
