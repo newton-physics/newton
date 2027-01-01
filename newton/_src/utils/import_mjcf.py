@@ -10,7 +10,7 @@ import warnings
 import xml.etree.ElementTree as ET
 from collections import Counter
 from collections.abc import Callable
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 import warp as wp
@@ -127,6 +127,58 @@ def _parse_actuator_float(text: str) -> float:
     if re.fullmatch(r"[+-]?nan\([0-9a-z_]*\)", text, re.ASCII | re.IGNORECASE):
         return float(text.partition("(")[0])
     return float(text)
+
+
+# Gain attributes of the shortcuts that can read a ``<general>`` default with a fixed gain.
+_SHORTCUT_GAIN_ATTRS = {
+    "position": ("kp", "kv", "dampratio"),
+    "intvelocity": ("kp", "kv", "dampratio"),
+    "velocity": ("kv",),
+    "adhesion": ("gain",),
+}
+
+
+class _ActuatorGainDefault(NamedTuple):
+    """Gains in the one actuator default of an MJCF class, which all actuator tags write."""
+
+    tag: str = "general"
+    gaintype: str = "fixed"
+    gain: float = 1.0  # gainprm[0]
+    damping: float = 0.0  # biasprm[2]: kv if negative, unresolved dampratio if positive
+
+
+def _inherited_shortcut_gains(tag: str, class_gains: list[_ActuatorGainDefault]) -> dict[str, str]:
+    """Return the gains a shortcut inherits, given the defaults of its class and then of its ancestors."""
+    for source in class_gains:
+        # MuJoCo skips defaults written by another shortcut or with another gain type.
+        if source.tag == tag or (source.tag == "general" and source.gaintype == "fixed"):
+            values = (source.gain, max(-source.damping, 0.0), max(source.damping, 0.0))
+            return {key: str(value) for key, value in zip(_SHORTCUT_GAIN_ATTRS[tag], values, strict=False)}
+    return {}
+
+
+def _write_gain_default(
+    tag: str, attrib: dict[str, str], class_gains: list[_ActuatorGainDefault]
+) -> _ActuatorGainDefault:
+    """Return the gain default of a class after one of its actuator elements."""
+    current = class_gains[0]
+    if tag == "general":
+        gainprm = attrib.get("gainprm", "").split()
+        biasprm = attrib.get("biasprm", "").split()
+        return _ActuatorGainDefault(
+            tag,
+            attrib.get("gaintype", current.gaintype),
+            _parse_actuator_float(gainprm[0]) if gainprm else current.gain,
+            _parse_actuator_float(biasprm[2]) if len(biasprm) > 2 else current.damping,
+        )
+    if tag not in _SHORTCUT_GAIN_ATTRS:
+        return _ActuatorGainDefault(tag, "fixed" if tag in {"motor", "cylinder"} else tag)
+    gains = _inherited_shortcut_gains(tag, class_gains) | attrib
+    gain, kv, dampratio = (
+        _parse_actuator_float(gains.get(key, default))
+        for key, default in ((_SHORTCUT_GAIN_ATTRS[tag][0], "1"), ("kv", "0"), ("dampratio", "0"))
+    )
+    return _ActuatorGainDefault(tag, "fixed", gain, -kv or dampratio)
 
 
 def _resolve_dcmotor_parameters(root: ET.Element) -> dict[ET.Element, dict[str, str]]:
@@ -1019,8 +1071,8 @@ def parse_mjcf(
     root, base_dir = _load_and_expand_mjcf(source, path_resolver)
     # MuJoCo reads an empty or whitespace-only actuator gain as unset, so the class default applies.
     for element in root.iter():
-        if element.tag in {"position", "velocity", "intvelocity", "damper"}:
-            for key in ("kp", "kv", "dampratio"):
+        if element.tag in {"position", "velocity", "intvelocity", "damper", "adhesion"}:
+            for key in ("kp", "kv", "dampratio", "gain"):
                 if key in element.attrib and not element.attrib[key].strip(_C_WHITESPACE):
                     del element.attrib[key]
     dcmotor_parameters = _resolve_dcmotor_parameters(root)
@@ -1194,6 +1246,7 @@ def parse_mjcf(
     class_parent = {}
     class_children = {}
     class_defaults = {"__all__": {}}
+    actuator_default_elements: dict[str, list[tuple[str, dict[str, str]]]] = {}
 
     def material_attrib(element: ET.Element) -> dict:
         attrib = element.attrib.copy()
@@ -1212,6 +1265,9 @@ def parse_mjcf(
             for key, value in element.attrib.items()
             if key not in _SHARED_ACTUATOR_NUMERIC_ATTRS or value.strip(_C_WHITESPACE)
         }
+        # kv and dampratio are alternatives, so setting one drops an inherited value of the other.
+        if element.tag in {"position", "intvelocity"} and ("kv" in attrib) != ("dampratio" in attrib):
+            attrib["dampratio" if "kv" in attrib else "kv"] = "0"
         # These shortcuts force clamping, both when writing defaults and on the actual actuator.
         if element.tag in {"damper", "adhesion"}:
             attrib["ctrllimited"] = "true"
@@ -1251,9 +1307,9 @@ def parse_mjcf(
                 shared = {key: value for key, value in attrib.items() if key in _SHARED_ACTUATOR_DEFAULTS}
                 shared |= shortcut_default_resets(child)
                 defaults["actuator"] = merge_attrib(defaults.get("actuator", {}), shared, tag="actuator")
-                defaults[child.tag] = {
-                    key: value for key, value in attrib.items() if key not in _SHARED_ACTUATOR_DEFAULTS
-                }
+                specific = {key: value for key, value in attrib.items() if key not in _SHARED_ACTUATOR_DEFAULTS}
+                defaults[child.tag] = merge_attrib(defaults.get(child.tag, {}), specific, tag=child.tag)
+                actuator_default_elements.setdefault(class_name, []).append((child.tag, attrib))
             else:
                 class_defaults[class_name][child.tag] = (
                     material_attrib(child) if child.tag == "material" else child.attrib
@@ -1285,6 +1341,21 @@ def parse_mjcf(
     for default in root.findall("default"):
         parse_default(default, None)
     resolve_defaults("__all__")
+
+    def resolve_shortcut_gains(class_name: str, ancestor_gains: list[_ActuatorGainDefault]):
+        # A class starts from a copy of its parent's gains, and each actuator element then updates them in order.
+        class_gains = [ancestor_gains[0], *ancestor_gains]
+        for tag, attrib in actuator_default_elements.get(class_name, ()):
+            class_gains[0] = _write_gain_default(tag, attrib, class_gains)
+        defaults = class_defaults[class_name]
+        for tag, keys in _SHORTCUT_GAIN_ATTRS.items():
+            other = {key: value for key, value in defaults.get(tag, {}).items() if key not in keys}
+            defaults[tag] = other | _inherited_shortcut_gains(tag, class_gains)
+        for child_name in class_children.get(class_name, ()):
+            resolve_shortcut_gains(child_name, class_gains)
+
+    if actuator_default_elements:
+        resolve_shortcut_gains("__all__", [_ActuatorGainDefault()])
 
     def is_ignored_class(name: str) -> bool:
         return any(re.match(pattern, name) for pattern in ignore_classes)

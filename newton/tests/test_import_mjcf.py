@@ -11882,6 +11882,108 @@ class TestMjcfSharedActuatorDefaults(unittest.TestCase):
                     getattr(actual, f"actuator_{field}"), getattr(expected, f"actuator_{field}"), atol=1e-7
                 )
 
+    def test_shortcut_gains_from_general_defaults_match_native(self):
+        """Give shortcut actuators the gains that a ``<general>`` default sets."""
+        import mujoco
+
+        mjcf = """<mujoco>
+            <default>
+                <default class="servo">
+                    <general gainprm="400" biastype="affine" biasprm="0 -400 -100"/>
+                    <default class="servo_range">
+                        <position ctrlrange="0 1"/>
+                    </default>
+                    <default class="servo_kp">
+                        <position kp="10"/>
+                    </default>
+                    <default class="affine_child">
+                        <general gaintype="affine"/>
+                    </default>
+                </default>
+                <default class="damped_ratio">
+                    <general gainprm="400" biastype="affine" biasprm="0 -400 1"/>
+                </default>
+                <default class="position_first">
+                    <position kp="10" kv="3"/>
+                    <default class="general_child">
+                        <general gainprm="20"/>
+                    </default>
+                </default>
+                <default class="general_last">
+                    <position kp="10" kv="3"/>
+                    <general gainprm="30" biasprm="0 -30 -5"/>
+                </default>
+                <default class="position_last">
+                    <general gainprm="30" biasprm="0 -30 -5"/>
+                    <position kp="10"/>
+                </default>
+                <default class="other_gaintype">
+                    <general gaintype="affine" gainprm="6 0 -5"/>
+                    <default class="inherited_gaintype">
+                        <general gainprm="20"/>
+                    </default>
+                </default>
+                <default class="negative_kv">
+                    <velocity kv="-2"/>
+                    <general gainprm="5"/>
+                </default>
+                <default class="empty_gain">
+                    <adhesion gain=""/>
+                </default>
+                <default class="motor_last">
+                    <general gainprm="400"/>
+                    <motor/>
+                </default>
+                <default class="scalar">
+                    <general gainprm="40" ctrlrange="0 1"/>
+                </default>
+            </default>
+            <worldbody>
+                <body name="b">
+                    <joint name="j" type="slide"/>
+                    <geom type="sphere" size="0.1"/>
+                </body>
+            </worldbody>
+            <actuator>
+                <position joint="j" class="servo"/>
+                <position joint="j" class="servo" kp="30"/>
+                <position joint="j" class="servo" kv="7"/>
+                <position joint="j" class="servo" dampratio="1"/>
+                <position joint="j" class="servo_range"/>
+                <position joint="j" class="servo_kp"/>
+                <position joint="j" class="damped_ratio"/>
+                <position joint="j" class="damped_ratio" kv="3"/>
+                <position joint="j" class="position_first" dampratio="1"/>
+                <position joint="j" class="general_child"/>
+                <position joint="j" class="general_last"/>
+                <position joint="j" class="position_last"/>
+                <position joint="j" class="other_gaintype"/>
+                <position joint="j" class="inherited_gaintype"/>
+                <position joint="j" class="affine_child"/>
+                <position joint="j" class="motor_last"/>
+                <position joint="j" class="negative_kv"/>
+                <position joint="j" class="scalar"/>
+                <intvelocity joint="j" class="servo" actrange="-1 1"/>
+                <velocity joint="j" class="servo"/>
+                <velocity joint="j" class="position_last"/>
+                <motor joint="j" class="servo"/>
+                <adhesion body="b" class="scalar"/>
+                <adhesion body="b" class="empty_gain" ctrlrange="0 1"/>
+            </actuator>
+        </mujoco>"""
+        expected = mujoco.MjModel.from_xml_string(mjcf)
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf, ctrl_direct=True)
+        model = builder.finalize(device="cpu")
+        actual = SolverMuJoCo(model, use_mujoco_cpu=True).mj_model
+
+        for field in ("gainprm", "biasprm"):
+            for i in range(expected.nu):
+                with self.subTest(field=field, actuator=i):
+                    np.testing.assert_allclose(
+                        getattr(actual, f"actuator_{field}")[i], getattr(expected, f"actuator_{field}")[i], rtol=1e-5
+                    )
+
     def test_shortcut_limit_resets_match_native(self):
         """Clear inherited limits where native shortcut defaults overwrite them."""
         import mujoco
