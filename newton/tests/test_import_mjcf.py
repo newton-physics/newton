@@ -2221,6 +2221,13 @@ class TestImportMjcfBasic(unittest.TestCase):
         child_pos = body_q[child_idx, :3]
         np.testing.assert_allclose(child_pos, [4, 0, 0], atol=1e-6)  # 2 * 2 = 4
 
+        for scale in (2, np.float64(2.0)):
+            with self.subTest(scale=type(scale).__name__):
+                other = newton.ModelBuilder()
+                other.add_mjcf(mjcf_content, scale=scale)
+                np.testing.assert_allclose(other.finalize().body_q.numpy(), body_q, atol=1e-6)
+                np.testing.assert_allclose(np.array(other.shape_scale), np.array(builder.shape_scale), atol=1e-6)
+
     def test_tree_hierarchy_with_branching(self):
         """Test 3: Tree hierarchy with branching → verify transforms are correctly composed in all branches."""
         # Test a tree structure: root -> branch1 -> leaf1, and root -> branch2 -> leaf2
