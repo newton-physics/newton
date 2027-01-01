@@ -4662,20 +4662,28 @@ def parse_mjcf(
             if verbose:
                 logger.info("Parsed spatial tendon: %s (%s wrap elements)", tendon_name, len(wrap_entries))
 
-    def inherit_actuator_range(attrib: dict[str, str], joint_name: str | None, dof: int, prefix: str) -> bool:
+    def inherit_actuator_range(
+        attrib: dict[str, str], joint_name: str | None, dof: int, tendon_idx: int, prefix: str
+    ) -> bool:
         inheritrange = parse_float(attrib, "inheritrange", 0.0)
-        if not (inheritrange > 0 and joint_name and dof >= 0):
+        if inheritrange <= 0:
             return False
 
-        # Newton limits are relative to ref; actuator ranges use absolute qpos.
-        dof_ref = 0.0
-        ref_attr = builder.custom_attributes.get("mujoco:dof_ref")
-        if ref_attr is not None and isinstance(ref_attr.values, dict):
-            dof_ref = float(ref_attr.values.get(dof, ref_attr.default))
-        lower = builder.joint_limit_lower[dof] + dof_ref
-        upper = builder.joint_limit_upper[dof] + dof_ref
-        if dof in disabled_joint_ranges:
-            lower, upper = disabled_joint_ranges[dof]
+        if joint_name and dof >= 0:
+            # Newton limits are relative to ref; actuator ranges use absolute qpos.
+            dof_ref = 0.0
+            ref_attr = builder.custom_attributes.get("mujoco:dof_ref")
+            if ref_attr is not None and isinstance(ref_attr.values, dict):
+                dof_ref = float(ref_attr.values.get(dof, ref_attr.default))
+            lower = builder.joint_limit_lower[dof] + dof_ref
+            upper = builder.joint_limit_upper[dof] + dof_ref
+            if dof in disabled_joint_ranges:
+                lower, upper = disabled_joint_ranges[dof]
+        elif tendon_idx >= 0:
+            lower, upper = (float(v) for v in builder.custom_attributes["mujoco:tendon_range"].values[tendon_idx])
+        else:
+            return False
+
         if lower < upper:
             mean = (upper + lower) / 2.0
             radius = (upper - lower) / 2.0 * inheritrange
@@ -4849,6 +4857,7 @@ def parse_mjcf(
             # Folding gear g into the actuator scales stiffness/damping/armature by g**2.
             gear_sq = folded_gear**2
             ctrlrange_is_derived = False
+            tendon_target_idx = target_idx if trntype == int(SolverMuJoCo.TrnType.TENDON) else -1
             if actuator_type == "position":
                 kp = parse_float(merged_attrib, "kp", 1.0) * gear_sq  # MuJoCo default kp=1
                 kv = parse_float(merged_attrib, "kv", 0.0) * gear_sq  # Optional velocity damping
@@ -4867,7 +4876,9 @@ def parse_mjcf(
                 elif dampratio > 0.0:
                     # Store unresolved dampratio in biasprm[2] (USD convention).
                     biasprm = vec10(0.0, -kp, dampratio, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-                ctrlrange_is_derived = inherit_actuator_range(merged_attrib, joint_name, qd_start, "ctrl")
+                ctrlrange_is_derived = inherit_actuator_range(
+                    merged_attrib, joint_name, qd_start, tendon_target_idx, "ctrl"
+                )
                 if ctrl_source_val == SolverMuJoCo.CtrlSource.JOINT_TARGET:
                     for i in range(total_dofs):
                         dof_idx = qd_start + i
@@ -4903,7 +4914,9 @@ def parse_mjcf(
                 dampratio = parse_float(merged_attrib, "dampratio", 0.0)
                 gainprm = vec10(kp, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
                 biasprm = vec10(0.0, -kp, -kv if kv > 0.0 else dampratio, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-                actrange_is_derived = inherit_actuator_range(merged_attrib, joint_name, qd_start, "act")
+                actrange_is_derived = inherit_actuator_range(
+                    merged_attrib, joint_name, qd_start, tendon_target_idx, "act"
+                )
 
             elif actuator_type == "motor":
                 gainprm = vec10(1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)

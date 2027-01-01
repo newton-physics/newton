@@ -14408,6 +14408,60 @@ class TestActuatorInheritrangeFractional(unittest.TestCase):
         np.testing.assert_allclose(cr, [-1.0, 1.0], atol=1e-6)
 
 
+@requires(*MUJOCO_MODULES)
+class TestActuatorInheritrangeTendon(unittest.TestCase):
+    """Verify inheritrange on tendon actuators copies the tendon range, as MuJoCo does."""
+
+    MJCF = """<?xml version="1.0" ?>
+    <mujoco>
+        <compiler angle="radian"/>
+        <worldbody>
+            <site name="anchor" pos="0 0 1"/>
+            <body name="b1">
+                <joint name="j1" type="slide" axis="0 0 1"/>
+                <geom type="sphere" size="0.1" mass="1"/>
+                <site name="tip"/>
+            </body>
+            <body name="b2" pos="1 0 0">
+                <joint name="j2" type="hinge" axis="0 1 0" range="-3 3"/>
+                <geom type="box" size="0.1 0.1 0.1" mass="1"/>
+            </body>
+        </worldbody>
+        <tendon>
+            <spatial name="cable" limited="true" range="0.2 1.5">
+                <site site="anchor"/>
+                <site site="tip"/>
+            </spatial>
+            <fixed name="coupling" limited="false" range="-0.5 1.5">
+                <joint joint="j2" coef="2"/>
+            </fixed>
+        </tendon>
+        <actuator>
+            <position name="cable_full" tendon="cable" kp="5" inheritrange="1"/>
+            <position name="coupling_half" tendon="coupling" kp="5" inheritrange="0.5"/>
+            <intvelocity name="cable_act" tendon="cable" kp="5" inheritrange="0.5"/>
+            <position name="joint" joint="j2" kp="5" inheritrange="1"/>
+            <position name="no_inherit" tendon="cable" kp="5"/>
+        </actuator>
+    </mujoco>"""
+
+    def test_ranges_match_mujoco(self):
+        """Compare the derived control and activation ranges with MuJoCo's own compiler."""
+        import mujoco
+
+        expected = mujoco.MjModel.from_xml_string(self.MJCF)
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(self.MJCF, ctrl_direct=True)
+        actual = SolverMuJoCo(builder.finalize()).mj_model
+
+        np.testing.assert_allclose(expected.actuator_ctrlrange[:2], [[0.2, 1.5], [0.0, 1.0]], atol=1e-12)
+        for field in ("ctrlrange", "ctrllimited", "actrange", "actlimited"):
+            with self.subTest(field=field):
+                np.testing.assert_allclose(
+                    getattr(actual, f"actuator_{field}"), getattr(expected, f"actuator_{field}"), atol=1e-6
+                )
+
+
 def _create_actuator_test_stage(extra_joint_attrs=None, extra_actuator_attrs=None):
     """Create a minimal USD stage with one revolute joint and one MjcActuator.
 
