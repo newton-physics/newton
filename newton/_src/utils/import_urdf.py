@@ -428,16 +428,6 @@ def parse_urdf(
             "texture": texture,
         }
 
-    # A material defined inside a visual can be referenced by name from any link. The links are
-    # not imported in document order, so register these definitions before importing them.
-    for material in urdf_root.findall("link/visual/material"):
-        mat_name = material.get("name")
-        if not mat_name or mat_name in materials or len(material) == 0:
-            continue
-        color, opacity, texture = _parse_material_properties(material)
-        if any(value is not None for value in (color, opacity, texture)):
-            materials[mat_name] = {"color": color, "opacity": opacity, "texture": texture}
-
     def resolve_material(material_element):
         if material_element is None:
             return {"color": None, "opacity": None, "texture": None}
@@ -711,6 +701,18 @@ def parse_urdf(
                 urdf_links.append(urdf_link)
     if len(urdf_links) == 0:
         urdf_links = urdf_root.findall("link")
+
+    # A visual can name a material that is defined inside a visual imported after it, so register
+    # these definitions before importing any shape. Following the import order keeps the first
+    # imported definition when several visuals define the same name.
+    for urdf_link in urdf_links:
+        for material in urdf_link.findall("visual/material"):
+            mat_name = material.get("name")
+            if not mat_name or mat_name in materials or len(material) == 0:
+                continue
+            color, opacity, texture = _parse_material_properties(material)
+            if any(value is not None for value in (color, opacity, texture)):
+                materials[mat_name] = {"color": color, "opacity": opacity, "texture": texture}
 
     # add links and shapes
 

@@ -3007,7 +3007,7 @@ class TestUrdfJointFriction(unittest.TestCase):
         self.assertEqual(tuple(builder.shape_color[0]), (0.0, 1.0, 0.0))
 
     def test_inline_named_material_resolves_across_links(self):
-        """A material defined inside a visual should resolve by name on a link imported before it."""
+        """Resolve an inline named material on a link imported before its definition."""
         urdf = """
 <robot name="inline_named_mat_test">
     <link name="wheel">
@@ -3035,6 +3035,40 @@ class TestUrdfJointFriction(unittest.TestCase):
         self.assertEqual(builder.body_label[builder.shape_body[0]], "inline_named_mat_test/base_link")
         for i in range(2):
             self.assertEqual(tuple(builder.shape_color[i]), (1.0, 0.0, 0.0), f"shape {i}")
+
+    def test_inline_named_material_keeps_first_imported_definition(self):
+        """Resolve a name that several links define to the definition imported first, not the first in the file."""
+        urdf = """
+<robot name="duplicate_named_mat_test">
+    <link name="wheel">
+        <visual>
+            <geometry><sphere radius="0.5"/></geometry>
+            <material name="paint"><color rgba="1.0 0.0 0.0 1.0"/></material>
+        </visual>
+    </link>
+    <link name="base_link">
+        <visual>
+            <geometry><box size="1 1 1"/></geometry>
+            <material name="paint"><color rgba="0.0 1.0 0.0 1.0"/></material>
+        </visual>
+        <visual>
+            <geometry><box size="2 2 2"/></geometry>
+            <material name="paint"/>
+        </visual>
+    </link>
+    <joint name="wheel_joint" type="continuous">
+        <parent link="base_link"/>
+        <child link="wheel"/>
+    </joint>
+</robot>
+"""
+        builder = newton.ModelBuilder()
+        parse_urdf(urdf, builder)
+        colors = {"base_link": [], "wheel": []}
+        for body, color in zip(builder.shape_body, builder.shape_color, strict=True):
+            colors[builder.body_label[body].rsplit("/", 1)[-1]].append(tuple(color))
+        self.assertEqual(colors["base_link"], [(0.0, 1.0, 0.0), (0.0, 1.0, 0.0)])
+        self.assertEqual(colors["wheel"], [(1.0, 0.0, 0.0)])
 
     @requires("trimesh")
     def test_named_material_color_on_mesh(self):
