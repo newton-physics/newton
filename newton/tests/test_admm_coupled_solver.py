@@ -1745,6 +1745,132 @@ class TestAdmmCollisionDetection(unittest.TestCase):
         self.assertGreater(final_gap, 0.02)
         self.assertLess(final_tray_z, initial_tray_z - 1.0e-3)
 
+    def test_dynamic_contact_candidate_buffers_are_allocated_lazily(self):
+        """Allocate dynamic contact candidate buffers only for non-refreshing entries when gamma > 0."""
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+        cfg = newton.ModelBuilder.ShapeConfig(has_shape_collision=True, has_particle_collision=True)
+        inertia = wp.mat33(np.eye(3) * 0.01)
+        body_a = builder.add_body(
+            xform=wp.transform(wp.vec3(0.0, 0.0, 0.0), wp.quat_identity()), mass=1.5, inertia=inertia
+        )
+        body_b = builder.add_body(
+            xform=wp.transform(wp.vec3(0.0, 0.0, 0.14), wp.quat_identity()), mass=1.0, inertia=inertia
+        )
+        builder.add_shape_sphere(body_a, radius=0.08, cfg=cfg)
+        builder.add_shape_sphere(body_b, radius=0.08, cfg=cfg)
+        pa = [
+            builder.add_particle(pos=(0.03 * i, 0.0, 0.09), vel=wp.vec3(), mass=0.1 + 0.05 * i, radius=0.03)
+            for i in range(2)
+        ]
+        pb = [
+            builder.add_particle(pos=(0.03 * i, 0.04, 0.09), vel=wp.vec3(), mass=0.2 + 0.07 * i, radius=0.03)
+            for i in range(3)
+        ]
+        builder.set_coloring([pa + pb])
+        model = builder.finalize(device="cpu")
+        model.soft_contact_ke = model.soft_contact_kd = model.soft_contact_kf = model.soft_contact_mu = 0.0
+
+        def make_solver(dynamic, gamma):
+            def factory(name):
+                if name in dynamic:
+                    return lambda v: SolverXPBD(v, iterations=2)
+                return lambda v: SolverSemiImplicit(v, enable_tri_contact=False)
+
+            return SolverCoupledADMM(
+                model=model,
+                entries=[
+                    SolverCoupled.Entry("ra", factory("ra"), bodies=[body_a]),
+                    SolverCoupled.Entry("rb", factory("rb"), bodies=[body_b]),
+                    SolverCoupled.Entry("pa", factory("pa"), particles=pa),
+                    SolverCoupled.Entry("pb", factory("pb"), particles=pb),
+                ],
+                coupling=SolverCoupledADMM.Config(
+                    iterations=2,
+                    rho=40.0,
+                    gamma=gamma,
+                    contact_pairs=[
+                        SolverCoupledADMM.ContactPair("ra", "rb"),
+                        SolverCoupledADMM.ContactPair("ra", "pa"),
+                        SolverCoupledADMM.ContactPair("rb", "pb"),
+                        SolverCoupledADMM.ContactPair("pa", "pb"),
+                    ],
+                ),
+            )
+
+        for label, dynamic, gamma in (("gamma_zero", (), 0.0), ("dynamic_refresh", ("ra", "rb", "pa", "pb"), 0.1)):
+            with self.subTest(case=label):
+                solver = make_solver(dynamic, gamma)
+                rr = solver._admm_dynamic_rr_contact_groups[0]
+                rps = solver._admm_dynamic_rp_contact_groups
+                pp = solver._admm_dynamic_pp_contact_groups[0]
+                self.assertEqual((rr.candidate_body_ids_a, rr.candidate_body_ids_b, rr.candidate_W), (None, None, None))
+                for rp in rps:
+                    self.assertEqual(
+                        (rp.candidate_body_ids, rp.candidate_particle_ids, rp.candidate_W), (None, None, None)
+                    )
+                self.assertEqual(
+                    (pp.candidate_particle_ids_a, pp.candidate_particle_ids_b, pp.candidate_W), (None, None, None)
+                )
+
+                state_in, state_out, control = model.state(), model.state(), model.control()
+                solver.step(state_in, state_out, control, contacts=None, dt=1.0 / 120.0)
+                self.assertGreater(int(rr.active_count_max.numpy()[0]), 0)
+                self.assertGreater(int(rps[0].active_count_max.numpy()[0]), 0)
+                self.assertGreater(int(pp.active_count_max.numpy()[0]), 0)
+                self.assertTrue(np.all(np.isfinite(state_out.body_q.numpy())))
+                self.assertTrue(np.all(np.isfinite(state_out.particle_q.numpy())))
+                if gamma > 0.0:
+                    self.assertGreater(float(np.max(solver._admm_buffers["ra"].body_proximal_mass.numpy())), 0.0)
+                    self.assertGreater(float(np.max(solver._admm_buffers["pa"].particle_proximal_mass.numpy())), 0.0)
+                    solver.reset(state_out)
+                    self.assertEqual(float(np.max(solver._admm_buffers["ra"].body_proximal_mass.numpy())), 0.0)
+                    self.assertEqual(float(np.max(solver._admm_buffers["pa"].particle_proximal_mass.numpy())), 0.0)
+
+        with self.subTest(case="mixed_sides"):
+            solver = make_solver(("rb", "pa"), 0.1)
+            rr = solver._admm_dynamic_rr_contact_groups[0]
+            rp = {(g.body_entry_name, g.particle_entry_name): g for g in solver._admm_dynamic_rp_contact_groups}
+            rp_a, rp_b = rp[("ra", "pa")], rp[("rb", "pb")]
+            pp = solver._admm_dynamic_pp_contact_groups[0]
+
+            self.assertEqual((rr.candidate_body_ids_a is not None, rr.candidate_body_ids_b is not None), (True, False))
+            self.assertEqual(
+                (rp_a.candidate_body_ids is not None, rp_a.candidate_particle_ids is not None), (True, False)
+            )
+            self.assertEqual(
+                (rp_b.candidate_body_ids is not None, rp_b.candidate_particle_ids is not None), (False, True)
+            )
+            self.assertEqual(
+                (pp.candidate_particle_ids_a is not None, pp.candidate_particle_ids_b is not None), (False, True)
+            )
+            for group in (rr, rp_a, rp_b, pp):
+                self.assertIsNotNone(group.candidate_W)
+
+            m_a, m_b = float(model.body_mass.numpy()[body_a]), float(model.body_mass.numpy()[body_b])
+            m_pa, m_pb = model.particle_mass.numpy()[pa], model.particle_mass.numpy()[pb]
+            ma_pp, mb_pp = np.repeat(m_pa, len(pb)), np.tile(m_pb, len(pa))
+            np.testing.assert_array_equal(pp.candidate_particle_ids_b.numpy(), np.tile(pb, len(pa)))
+            np.testing.assert_allclose(pp.candidate_W.numpy(), np.sqrt((ma_pp * mb_pp) / (ma_pp + mb_pp)), rtol=1.0e-5)
+
+            expected_ra = 4.0 * ((m_a * m_b) / (m_a + m_b) + float(np.sum((m_a * m_pa) / (m_a + m_pa))))
+            expected_pb = 4.0 * (
+                (m_b * m_pb) / (m_b + m_pb)
+                + np.sum((m_pa[:, None] * m_pb[None, :]) / (m_pa[:, None] + m_pb[None, :]), axis=0)
+            )
+            pb_local = solver._entries["pb"].particle_global_to_local.numpy()[pb]
+            np.testing.assert_allclose(solver._admm_buffers["ra"].body_proximal_mass.numpy()[0], expected_ra, rtol=1e-5)
+            np.testing.assert_allclose(
+                solver._admm_buffers["pb"].particle_proximal_mass.numpy()[pb_local], expected_pb, rtol=1e-5
+            )
+
+            state_in, state_out, control = model.state(), model.state(), model.control()
+            solver.step(state_in, state_out, control, contacts=None, dt=1.0 / 120.0)
+            solver.reset(state_out)
+            np.testing.assert_allclose(solver._admm_buffers["ra"].body_proximal_mass.numpy()[0], expected_ra, rtol=1e-5)
+            np.testing.assert_allclose(
+                solver._admm_buffers["pb"].particle_proximal_mass.numpy()[pb_local], expected_pb, rtol=1e-5
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

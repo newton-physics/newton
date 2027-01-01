@@ -1,0 +1,1 @@
+Skip allocating unused proximal candidate buffers during `SolverCoupledADMM` setup for dynamic rigid-rigid, rigid-particle, and particle-particle contact groups when `gamma == 0` or the corresponding entry supports dynamic inertial refresh. No migration is required.

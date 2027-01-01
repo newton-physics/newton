@@ -1086,7 +1086,9 @@ class SolverCoupledADMM(SolverCoupled):
             )
             rigid_contact_max = self._admm_rigid_contact_capacity() if self._admm_rigid_rigid_contact_specs else None
             if self._admm_rigid_rigid_contact_specs:
-                self._admm_dynamic_rr_contact_groups = self._build_collision_rigid_rigid_contact_groups()
+                self._admm_dynamic_rr_contact_groups = self._build_collision_rigid_rigid_contact_groups(
+                    rigid_contact_max
+                )
             from ...sim import CollisionPipeline  # noqa: PLC0415
 
             collision_kwargs = {}
@@ -2011,9 +2013,9 @@ class SolverCoupledADMM(SolverCoupled):
 
     def _compute_interface_weights(
         self,
-        indices_a: Sequence[int],
+        indices_a: Sequence[int] | np.ndarray,
         masses_a: wp.array[float] | None,
-        indices_b: Sequence[int],
+        indices_b: Sequence[int] | np.ndarray,
         masses_b: wp.array[float] | None,
     ) -> wp.array[float]:
         """Compute indexed endpoint-pair weights on the model device."""
@@ -3346,7 +3348,10 @@ class SolverCoupledADMM(SolverCoupled):
             return [shape for shape in range(self.model.shape_count) if int(shape_body[shape]) in owner_bodies]
         return list(dict.fromkeys(int(shape) for shape in shapes))
 
-    def _build_collision_rigid_rigid_contact_groups(self) -> list[_AdmmRigidRigidContactGroup]:
+    def _needs_static_proximal_candidates(self, buf: _AdmmBuffers) -> bool:
+        return float(self._coupling.gamma) > 0.0 and not buf.supports_dynamic_inertial_refresh
+
+    def _build_collision_rigid_rigid_contact_groups(self, contact_capacity: int) -> list[_AdmmRigidRigidContactGroup]:
         device = self.model.device
         groups = []
         shape_body = self.model.shape_body.numpy() if self.model.shape_body is not None else []
@@ -3357,29 +3362,43 @@ class SolverCoupledADMM(SolverCoupled):
             body_candidates_a = {int(shape_body[shape]) for shape in shapes_a if 0 <= shape < len(shape_body)}
             body_candidates_b = {int(shape_body[shape]) for shape in shapes_b if 0 <= shape < len(shape_body)}
             # Primitive pairs may emit a small manifold rather than one row.
-            capacity = 8 * len(self._rigid_rigid_spec_shape_pairs(spec))
-            contact_capacity = self._admm_rigid_contact_capacity()
+            shape_pairs = self._rigid_rigid_spec_shape_pairs(spec)
+            capacity = 8 * len(shape_pairs)
             if capacity == 0:
                 continue
             self._require_effective_mass(spec.owner_a, CouplingEndpointKind.BODY)
             self._require_effective_mass(spec.owner_b, CouplingEndpointKind.BODY)
-            body_global_ids_a = []
-            body_global_ids_b = []
-            candidate_body_ids_a = []
-            candidate_body_ids_b = []
-            for shape_a, shape_b in self._rigid_rigid_spec_shape_pairs(spec):
-                body_a = int(shape_body[shape_a])
-                body_b = int(shape_body[shape_b])
-                body_global_ids_a.append(body_a)
-                body_global_ids_b.append(body_b)
-                candidate_body_ids_a.append(self._body_local_id(spec.owner_a, body_a))
-                candidate_body_ids_b.append(self._body_local_id(spec.owner_b, body_b))
-            candidate_W = self._compute_interface_weights(
-                body_global_ids_a,
-                self._admm_buffers[spec.owner_a].body_effective_mass,
-                body_global_ids_b,
-                self._admm_buffers[spec.owner_b].body_effective_mass,
-            )
+            buf_a = self._admm_buffers[spec.owner_a]
+            buf_b = self._admm_buffers[spec.owner_b]
+            need_a = self._needs_static_proximal_candidates(buf_a)
+            need_b = self._needs_static_proximal_candidates(buf_b)
+            candidate_body_ids_a: wp.array | None = None
+            candidate_body_ids_b: wp.array | None = None
+            candidate_W: wp.array | None = None
+            if need_a or need_b:
+                body_global_ids_a = []
+                body_global_ids_b = []
+                local_ids_a = []
+                local_ids_b = []
+                for shape_a, shape_b in shape_pairs:
+                    body_a = int(shape_body[shape_a])
+                    body_b = int(shape_body[shape_b])
+                    body_global_ids_a.append(body_a)
+                    body_global_ids_b.append(body_b)
+                    if need_a:
+                        local_ids_a.append(self._body_local_id(spec.owner_a, body_a))
+                    if need_b:
+                        local_ids_b.append(self._body_local_id(spec.owner_b, body_b))
+                candidate_W = self._compute_interface_weights(
+                    body_global_ids_a,
+                    buf_a.body_effective_mass,
+                    body_global_ids_b,
+                    buf_b.body_effective_mass,
+                )
+                if need_a:
+                    candidate_body_ids_a = wp.array(local_ids_a, dtype=int, device=device)
+                if need_b:
+                    candidate_body_ids_b = wp.array(local_ids_b, dtype=int, device=device)
 
             groups.append(
                 _AdmmRigidRigidContactGroup(
@@ -3413,8 +3432,8 @@ class SolverCoupledADMM(SolverCoupled):
                     body_mask_b=self._make_int_mask_array(self.model.body_count, body_candidates_b),
                     shape_mask_a=self._make_int_mask_array(self.model.shape_count, set(shapes_a)),
                     shape_mask_b=self._make_int_mask_array(self.model.shape_count, set(shapes_b)),
-                    candidate_body_ids_a=wp.array(candidate_body_ids_a, dtype=int, device=device),
-                    candidate_body_ids_b=wp.array(candidate_body_ids_b, dtype=int, device=device),
+                    candidate_body_ids_a=candidate_body_ids_a,
+                    candidate_body_ids_b=candidate_body_ids_b,
                     candidate_W=candidate_W,
                 )
             )
@@ -3443,18 +3462,31 @@ class SolverCoupledADMM(SolverCoupled):
                 continue
             self._require_effective_mass(spec.body_owner, CouplingEndpointKind.BODY)
             self._require_effective_mass(spec.particle_owner, CouplingEndpointKind.PARTICLE)
-            # Particle-major Cartesian product of the candidates.
-            shape_bodies = np.asarray(shape_body, dtype=np.int32)[np.asarray(shape_candidates, dtype=np.int64)]
-            local_bodies = self._body_local_ids(spec.body_owner, shape_bodies)
-            body_global_ids = np.tile(shape_bodies, len(particle_candidates))
-            candidate_body_ids = np.tile(local_bodies, len(particle_candidates))
-            candidate_particle_ids = np.repeat(np.asarray(particle_candidates, dtype=np.int32), len(shape_candidates))
-            candidate_W = self._compute_interface_weights(
-                body_global_ids,
-                self._admm_buffers[spec.body_owner].body_effective_mass,
-                candidate_particle_ids,
-                self._admm_buffers[spec.particle_owner].particle_effective_mass,
-            )
+            body_buf = self._admm_buffers[spec.body_owner]
+            particle_buf = self._admm_buffers[spec.particle_owner]
+            need_body = self._needs_static_proximal_candidates(body_buf)
+            need_particle = self._needs_static_proximal_candidates(particle_buf)
+            candidate_body_ids: wp.array | None = None
+            candidate_particle_ids: wp.array | None = None
+            candidate_W: wp.array | None = None
+            if need_body or need_particle:
+                # Particle-major Cartesian product of the candidates.
+                shape_bodies = np.asarray(shape_body, dtype=np.int32)[np.asarray(shape_candidates, dtype=np.int64)]
+                body_global_ids = np.tile(shape_bodies, len(particle_candidates))
+                particle_ids_np = np.repeat(np.asarray(particle_candidates, dtype=np.int32), len(shape_candidates))
+                candidate_W = self._compute_interface_weights(
+                    body_global_ids,
+                    body_buf.body_effective_mass,
+                    particle_ids_np,
+                    particle_buf.particle_effective_mass,
+                )
+                if need_body:
+                    local_bodies = self._body_local_ids(spec.body_owner, shape_bodies)
+                    candidate_body_ids = wp.array(
+                        np.tile(local_bodies, len(particle_candidates)), dtype=int, device=device
+                    )
+                if need_particle:
+                    candidate_particle_ids = wp.array(particle_ids_np, dtype=int, device=device)
 
             groups.append(
                 _AdmmRigidParticleContactGroup(
@@ -3485,8 +3517,8 @@ class SolverCoupledADMM(SolverCoupled):
                     prev_active=wp.zeros(capacity, dtype=int, device=device),
                     prev_W=wp.zeros(capacity, dtype=float, device=device),
                     prev_lambda=wp.zeros(capacity, dtype=wp.vec3, device=device),
-                    candidate_body_ids=wp.array(candidate_body_ids, dtype=int, device=device),
-                    candidate_particle_ids=wp.array(candidate_particle_ids, dtype=int, device=device),
+                    candidate_body_ids=candidate_body_ids,
+                    candidate_particle_ids=candidate_particle_ids,
                     candidate_W=candidate_W,
                 )
             )
@@ -3505,18 +3537,26 @@ class SolverCoupledADMM(SolverCoupled):
                 continue
             self._require_effective_mass(spec.owner_a, CouplingEndpointKind.PARTICLE)
             self._require_effective_mass(spec.owner_b, CouplingEndpointKind.PARTICLE)
-            candidate_particle_ids_a = []
-            candidate_particle_ids_b = []
-            for particle_a in particles_a:
-                for particle_b in particles_b:
-                    candidate_particle_ids_a.append(int(particle_a))
-                    candidate_particle_ids_b.append(int(particle_b))
-            candidate_W = self._compute_interface_weights(
-                candidate_particle_ids_a,
-                self._admm_buffers[spec.owner_a].particle_effective_mass,
-                candidate_particle_ids_b,
-                self._admm_buffers[spec.owner_b].particle_effective_mass,
-            )
+            buf_a = self._admm_buffers[spec.owner_a]
+            buf_b = self._admm_buffers[spec.owner_b]
+            need_a = self._needs_static_proximal_candidates(buf_a)
+            need_b = self._needs_static_proximal_candidates(buf_b)
+            candidate_particle_ids_a: wp.array | None = None
+            candidate_particle_ids_b: wp.array | None = None
+            candidate_W: wp.array | None = None
+            if need_a or need_b:
+                pa_np = np.repeat(np.asarray(particles_a, dtype=np.int32), len(particles_b))
+                pb_np = np.tile(np.asarray(particles_b, dtype=np.int32), len(particles_a))
+                candidate_W = self._compute_interface_weights(
+                    pa_np,
+                    buf_a.particle_effective_mass,
+                    pb_np,
+                    buf_b.particle_effective_mass,
+                )
+                if need_a:
+                    candidate_particle_ids_a = wp.array(pa_np, dtype=int, device=device)
+                if need_b:
+                    candidate_particle_ids_b = wp.array(pb_np, dtype=int, device=device)
 
             query_radius = 2.0 * float(self.model.particle_max_radius)
             contact_stream = AdmmContactStream.allocate(
@@ -3551,8 +3591,8 @@ class SolverCoupledADMM(SolverCoupled):
                     prev_active=wp.zeros(capacity, dtype=int, device=device),
                     prev_W=wp.zeros(capacity, dtype=float, device=device),
                     prev_lambda=wp.zeros(capacity, dtype=wp.vec3, device=device),
-                    candidate_particle_ids_a=wp.array(candidate_particle_ids_a, dtype=int, device=device),
-                    candidate_particle_ids_b=wp.array(candidate_particle_ids_b, dtype=int, device=device),
+                    candidate_particle_ids_a=candidate_particle_ids_a,
+                    candidate_particle_ids_b=candidate_particle_ids_b,
                     candidate_W=candidate_W,
                 )
             )
