@@ -15,3 +15,5 @@ Experimental policies for implicit MPM particle activity.
 
 .. autoclass:: ParticleSleeping
 
+.. autoclass:: ParticleStreaming
+
