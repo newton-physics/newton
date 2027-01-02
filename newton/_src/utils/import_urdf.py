@@ -373,9 +373,14 @@ def parse_urdf(
 
         return filename, file_tmp
 
+    # Parsed properties per material element, so that an element is read (and warns) only once.
+    material_properties: dict[ET.Element, tuple] = {}
+
     def _parse_material_properties(material_element):
         if material_element is None:
             return None, None, None
+        if material_element in material_properties:
+            return material_properties[material_element]
 
         color = None
         opacity = None
@@ -408,6 +413,7 @@ def parse_urdf(
                     if tmpfile is not None:
                         os.remove(tmpfile.name)
 
+        material_properties[material_element] = (color, opacity, texture)
         return color, opacity, texture
 
     materials: dict[str, dict[str, object | None]] = {}
@@ -695,6 +701,17 @@ def parse_urdf(
                 urdf_links.append(urdf_link)
     if len(urdf_links) == 0:
         urdf_links = urdf_root.findall("link")
+
+    # A shape can name a material that is defined inside a shape imported after it, so register these
+    # definitions before importing any shape. Visiting the shapes in import order keeps the first
+    # imported definition when several shapes define the same name.
+    for urdf_link in urdf_links:
+        geom_groups = urdf_link.findall("visual")
+        if not parse_visuals_as_colliders:
+            geom_groups += urdf_link.findall("collision")
+        for geom_group in geom_groups:
+            if geom_group.find("geometry") is not None:
+                resolve_material(geom_group.find("material"))
 
     # add links and shapes
 

@@ -3006,6 +3006,124 @@ class TestUrdfJointFriction(unittest.TestCase):
         self.assertEqual(builder.shape_count, 1)
         self.assertEqual(tuple(builder.shape_color[0]), (0.0, 1.0, 0.0))
 
+    def test_inline_named_material_resolves_across_links(self):
+        """Resolve an inline named material on a link imported before its definition."""
+        urdf = """
+<robot name="inline_named_mat_test">
+    <link name="wheel">
+        <visual>
+            <geometry><sphere radius="0.5"/></geometry>
+            <material name="red"><color rgba="1.0 0.0 0.0 1.0"/></material>
+        </visual>
+    </link>
+    <link name="base_link">
+        <visual>
+            <geometry><box size="1 1 1"/></geometry>
+            <material name="red"/>
+        </visual>
+    </link>
+    <joint name="wheel_joint" type="continuous">
+        <parent link="base_link"/>
+        <child link="wheel"/>
+    </joint>
+</robot>
+"""
+        builder = newton.ModelBuilder()
+        parse_urdf(urdf, builder)
+        self.assertEqual(builder.shape_count, 2)
+        # base_link is the root, so its visual is imported before the wheel's defines the material.
+        self.assertEqual(builder.body_label[builder.shape_body[0]], "inline_named_mat_test/base_link")
+        for i in range(2):
+            self.assertEqual(tuple(builder.shape_color[i]), (1.0, 0.0, 0.0), f"shape {i}")
+
+    def test_inline_named_material_keeps_first_imported_definition(self):
+        """Resolve a name that several links define to the definition imported first, not the first in the file."""
+        urdf = """
+<robot name="duplicate_named_mat_test">
+    <link name="wheel">
+        <visual>
+            <geometry><sphere radius="0.5"/></geometry>
+            <material name="paint"><color rgba="1.0 0.0 0.0 1.0"/></material>
+        </visual>
+    </link>
+    <link name="base_link">
+        <visual>
+            <geometry><box size="1 1 1"/></geometry>
+            <material name="paint"><color rgba="0.0 1.0 0.0 1.0"/></material>
+        </visual>
+        <visual>
+            <geometry><box size="2 2 2"/></geometry>
+            <material name="paint"/>
+        </visual>
+    </link>
+    <joint name="wheel_joint" type="continuous">
+        <parent link="base_link"/>
+        <child link="wheel"/>
+    </joint>
+</robot>
+"""
+        builder = newton.ModelBuilder()
+        parse_urdf(urdf, builder)
+        colors = {"base_link": [], "wheel": []}
+        for body, color in zip(builder.shape_body, builder.shape_color, strict=True):
+            colors[builder.body_label[body].rsplit("/", 1)[-1]].append(tuple(color))
+        self.assertEqual(colors["base_link"], [(0.0, 1.0, 0.0), (0.0, 1.0, 0.0)])
+        self.assertEqual(colors["wheel"], [(1.0, 0.0, 0.0)])
+
+    def test_inline_named_material_defined_on_collision_shape(self):
+        """Resolve names defined on collision shapes, keeping the first definition in import order."""
+        template = """
+<robot name="collision_named_mat_test">
+    <link name="wheel">
+        {wheel}
+    </link>
+    <link name="base_link">
+        {base}
+    </link>
+    <joint name="wheel_joint" type="continuous">
+        <parent link="base_link"/>
+        <child link="wheel"/>
+    </joint>
+</robot>
+"""
+        box = "<geometry><box size='1 1 1'/></geometry>"
+        red = "<material name='paint'><color rgba='1.0 0.0 0.0 1.0'/></material>"
+        green = "<material name='paint'><color rgba='0.0 1.0 0.0 1.0'/></material>"
+        reference = "<material name='paint'/>"
+        r, g = (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)
+        # The shapes of base_link are imported first. Each case lists the colors in import order.
+        cases = {
+            "collision defined first": (
+                f"<collision>{box}{green}</collision>",
+                f"<visual>{box}{red}</visual><visual>{box}{reference}</visual>",
+                {},
+                [g, r, g],
+            ),
+            "collision defined last": (
+                f"<visual>{box}{reference}</visual>",
+                f"<collision>{box}{red}</collision>",
+                {},
+                [r, r],
+            ),
+            "collision not imported": (
+                f"<collision>{box}{green}</collision>",
+                f"<visual>{box}{red}</visual><visual>{box}{reference}</visual>",
+                {"parse_visuals_as_colliders": True},
+                [r, r],
+            ),
+            "visual without geometry": (
+                f"<visual>{red}</visual><visual>{box}{green}</visual>",
+                f"<visual>{box}{reference}</visual>",
+                {},
+                [g, g],
+            ),
+        }
+        for name, (base, wheel, options, expected) in cases.items():
+            with self.subTest(name):
+                builder = newton.ModelBuilder()
+                builder.add_urdf(template.format(base=base, wheel=wheel), **options)
+                self.assertEqual([tuple(color) for color in builder.shape_color], expected)
+
     @requires("trimesh")
     def test_named_material_color_on_mesh(self):
         """Robot-level named materials should resolve to colors on mesh shapes."""
