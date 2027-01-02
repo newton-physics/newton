@@ -11,6 +11,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.core.types import warp_int_types
 from newton._src.geometry.flags import ParticleFlags, ShapeFlags
 from newton._src.solvers.coupled.interface import CouplingEndpointKind, CouplingInterface
 from newton._src.solvers.coupled.solver_coupled import _filter_soft_contacts_global_shape_ids_kernel
@@ -5083,6 +5084,47 @@ class TestSolverCoupledVBDColoring(unittest.TestCase):
         np.testing.assert_array_equal(view.test.item_body.numpy(), [0, 1])
         np.testing.assert_array_equal(view.test.item_world.numpy(), [0, 1])
         np.testing.assert_array_equal(view.test.item_world_start.numpy(), [0, 1, 2, 2])
+
+    def test_custom_slices_accept_every_integer_dtype(self):
+        """Remap ``*_adr`` slice starts of every integer dtype and keep the dtype."""
+        builder = newton.ModelBuilder()
+        builder.add_custom_frequency(newton.ModelBuilder.CustomFrequency(name="span", namespace="test"))
+        for dtype in warp_int_types:
+            for suffix, references in (("adr", "body"), ("num", None)):
+                builder.add_custom_attribute(
+                    newton.ModelBuilder.CustomAttribute(
+                        name=f"{dtype.__name__}_{suffix}",
+                        frequency="test:span",
+                        dtype=dtype,
+                        namespace="test",
+                        references=references,
+                    )
+                )
+        for _ in range(4):
+            builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        # Bodies 0 and 2 are hidden in the view. The span of body 0 is dropped, and the empty span at body 2 stays.
+        for start, length in ((1, 1), (0, 1), (3, 1), (2, 0)):
+            builder.add_custom_values(
+                **{f"test:{dtype.__name__}_adr": start for dtype in warp_int_types},
+                **{f"test:{dtype.__name__}_num": length for dtype in warp_int_types},
+            )
+        model = builder.finalize(device="cpu")
+
+        coupled = SolverCoupled(
+            model=model,
+            entries=[
+                SolverCoupled.Entry(name="src", solver=SolverSemiImplicit, bodies=[0, 2]),
+                SolverCoupled.Entry(name="dst", solver=SolverSemiImplicit, bodies=[1, 3]),
+            ],
+        )
+
+        view = coupled.view("dst")
+        self.assertEqual(view.test.span_count, 3)
+        for dtype in warp_int_types:
+            with self.subTest(dtype=dtype.__name__):
+                starts = getattr(view.test, f"{dtype.__name__}_adr")
+                self.assertIs(starts.dtype, dtype)
+                np.testing.assert_array_equal(starts.numpy(), [0, 1, 1])
 
     def test_metadata_projects_nonprefix_custom_references(self):
         """Project custom-frequency metadata without claiming reset ownership."""

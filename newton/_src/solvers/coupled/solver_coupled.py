@@ -15,7 +15,7 @@ import numpy as np
 import warp as wp
 
 from ...core.reset import reset_world_selected as _reset_world_selected
-from ...core.types import override
+from ...core.types import override, warp_int_types
 from ...geometry import ParticleFlags, ShapeFlags
 from ...geometry.sdf_planar_recovery import MeshRecoveryData
 from ...sim import JointType, Model, ModelFlags, StateFlags
@@ -1760,20 +1760,19 @@ class SolverCoupled(SolverBase, CouplingInterface):
         value = self._model_attribute_value(attribute_name)
         # Finalization converts stored values without rewriting the registered default.
         if isinstance(value, wp.array):
-            return value.ndim == 1 and value.dtype in (wp.int32, wp.int64)
+            return value.ndim == 1 and value.dtype in warp_int_types
         if isinstance(value, np.ndarray):
             return value.ndim == 1 and bool(np.issubdtype(value.dtype, np.integer)) and value.dtype != np.bool_
         if spec.default is not None and (
             isinstance(spec.default, bool)
-            or (not isinstance(spec.default, (int, np.integer)) and type(spec.default) not in (wp.int32, wp.int64))
+            or (not isinstance(spec.default, (int, np.integer)) and type(spec.default) not in warp_int_types)
         ):
             return False
         if value is None:
             return True
         if isinstance(value, list):
             return all(
-                (isinstance(item, (int, np.integer)) or type(item) in (wp.int32, wp.int64))
-                and not isinstance(item, bool)
+                (isinstance(item, (int, np.integer)) or type(item) in warp_int_types) and not isinstance(item, bool)
                 for item in value
             )
         return False
