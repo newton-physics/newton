@@ -710,7 +710,7 @@ def test_vbd_self_contact_rebinds_owned_buffer(test, device):
         collision_frequency_type={Slot.RIGID: Frequency.NONE},
     )
     test.assertEqual(solver.particle_self_contact_margin, 0.002)
-    test.assertEqual(solver.particle_self_contact_gap, 0.003)
+    test.assertEqual(solver.particle_self_contact_gap, 0.001)
     state = model.state()
     other_contacts = pipeline.contacts()
 
@@ -785,7 +785,7 @@ def test_vbd_pipeline_parity_and_self_contact_margin(test, device):
             particle_self_contact_margin=0.1,
         )
     test.assertEqual(margin_only.particle_self_contact_margin, 0.1)
-    test.assertEqual(margin_only.particle_self_contact_gap, 0.003)
+    test.assertEqual(margin_only.particle_self_contact_gap, 0.001)
     with test.assertRaises(ValueError):
         SolverVBD(_build_cloth_model(device), iterations=1, particle_self_contact_margin=-0.1)
 

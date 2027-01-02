@@ -704,8 +704,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 which vertex-triangle and edge-edge pairs start to interact. Defaults to 0.002.
             particle_self_contact_gap: Additional detection-only distance [m]; self-contact detection
                 queries use ``margin + gap``, mirroring the ``ShapeConfig.margin`` / ``gap`` convention.
-                Defaults to 0.003. With the default margin and relaxation, DAT limits displacement
-                to 2.125 mm between detections. Increase the gap if this slows free motion.
+                Defaults to 0.001. With the default margin and relaxation, DAT limits displacement
+                to 1.275 mm between detections. Increase the gap if this slows free motion.
             particle_vertex_contact_buffer_size: Preallocation size for each vertex's vertex-triangle collision
                 buffer. Pairs beyond this capacity are silently dropped during detection.
             particle_edge_contact_buffer_size: Preallocation size for each edge's edge-edge collision buffer. Pairs
@@ -986,7 +986,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
 
         # Self-contact margin is the interaction distance; detection queries use margin + gap.
         _sc_margin = particle_self_contact_margin if particle_self_contact_margin is not None else 0.002
-        _sc_gap = particle_self_contact_gap if particle_self_contact_gap is not None else 0.003
+        _sc_gap = particle_self_contact_gap if particle_self_contact_gap is not None else 0.001
         if _sc_margin < 0.0:
             raise ValueError(f"particle_self_contact_margin must be >= 0, got {_sc_margin}")
         if _sc_gap < 0.0:
