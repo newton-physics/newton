@@ -81,7 +81,8 @@ def _update_lm_state(
         for i in range(num_residuals):
             residuals_current[row, i] = residuals_proposed[row, i]
         costs[row] = costs_proposed[row]
-        lambda_values[row] = lambda_values[row] / lambda_factor
+        new_lambda = lambda_values[row] / lambda_factor
+        lambda_values[row] = wp.clamp(new_lambda, lambda_min, lambda_max)
     else:
         new_lambda = lambda_values[row] * lambda_factor
         lambda_values[row] = wp.clamp(new_lambda, lambda_min, lambda_max)
@@ -560,7 +561,8 @@ class IKOptimizerLM:
 
         joint_q = joint_q_out
 
-        self.lambda_values.fill_(self.lambda_initial)
+        lambda_init = min(max(self.lambda_initial, self.lambda_min), self.lambda_max)
+        self.lambda_values.fill_(lambda_init)
         for i in range(iterations):
             self._step(joint_q, step_size=step_size, iteration=i)
 
