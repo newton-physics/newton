@@ -702,17 +702,16 @@ def parse_urdf(
     if len(urdf_links) == 0:
         urdf_links = urdf_root.findall("link")
 
-    # A visual can name a material that is defined inside a visual imported after it, so register
-    # these definitions before importing any shape. Following the import order keeps the first
-    # imported definition when several visuals define the same name.
+    # A shape can name a material that is defined inside a shape imported after it, so register these
+    # definitions before importing any shape. Visiting the shapes in import order keeps the first
+    # imported definition when several shapes define the same name.
     for urdf_link in urdf_links:
-        for material in urdf_link.findall("visual/material"):
-            mat_name = material.get("name")
-            if not mat_name or mat_name in materials or len(material) == 0:
-                continue
-            color, opacity, texture = _parse_material_properties(material)
-            if any(value is not None for value in (color, opacity, texture)):
-                materials[mat_name] = {"color": color, "opacity": opacity, "texture": texture}
+        geom_groups = urdf_link.findall("visual")
+        if not parse_visuals_as_colliders:
+            geom_groups += urdf_link.findall("collision")
+        for geom_group in geom_groups:
+            if geom_group.find("geometry") is not None:
+                resolve_material(geom_group.find("material"))
 
     # add links and shapes
 
