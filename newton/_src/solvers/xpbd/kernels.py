@@ -3,6 +3,7 @@
 
 import warp as wp
 
+from ...core.reset import reset_world_selected
 from ...geometry import ParticleFlags
 from ...geometry.heightfield_recovery import HEIGHTFIELD_RECOVERY_SPEED
 from ...geometry.materials import MaterialPairProperties, material_pair_value
@@ -1158,30 +1159,54 @@ def apply_joint_damping(
     joint_dof_dim: wp.array2d[int],
     joint_axis: wp.array[wp.vec3],
     joint_damping: wp.array[float],
+    joint_target_ke: wp.array[float],
+    joint_target_kd: wp.array[float],
     joint_f: wp.array[float],
     joint_linear_compliance: float,
     joint_angular_compliance: float,
     dt: float,
-    body_f: wp.array[wp.spatial_vector],
+    predict: bool,
+    joint_damping_f_in: wp.array[wp.spatial_vector],
+    joint_damping_f_out: wp.array[wp.spatial_vector],
+    body_wrench: wp.array[wp.spatial_vector],
     joint_impulse: wp.array[wp.spatial_vector],
 ):
-    """Apply passive ``Model.joint_damping`` as body wrenches.
+    """Apply passive ``Model.joint_damping`` to the bodies, before and after the solver's iterations.
 
-    Passive damping adds ``-joint_damping * qd`` to each DOF's generalized force, taken implicitly over all of
-    the joint's DOFs together, from the joint rates at the start of the step and ``joint_f``, which
-    :func:`apply_joint_forces` applies: the damped rates ``y`` solve ``y = q - dt * A * D * y``, with ``q`` the rates
-    without damping and ``A`` the DOFs' generalized inverse mass. The bodies cannot move in the directions the joint
-    locks, so ``q`` and ``A`` account for the joint's reaction there, and that reaction is applied with the damping: to
-    ``joint_f`` and to motion the joint removes as well as to the damping, so that damping and ``joint_f`` balance at
-    ``joint_f / joint_damping``. Solving all DOFs together keeps the damping dissipative for any ``D`` and any
-    inertia: damping each DOF on its own can overshoot when the DOFs are coupled, such as a BALL joint on an
-    anisotropic body. Linear DOF rates are measured in the rotating parent frame, as in :func:`~newton.eval_ik`. All joints are damped at once, so each joint is solved with its share of
-    the bodies' mass (see :func:`compute_joint_damping_weights`); otherwise stiff damping on a chain, where every
-    link sits between two joints, overshoots. BALL joints are damped about their three axes in the parent joint
-    frame, as in :class:`~newton.solvers.SolverSemiImplicit`. Joints without damping are skipped unless
-    ``differentiate_damping`` is set, which keeps the gradient with respect to a zero coefficient.
+    Passive damping adds ``-joint_damping * qd`` to each DOF's generalized force, taken implicitly over all of the
+    joint's DOFs together: the damped rates ``y`` solve ``y = q + dt * A * (f - f_in)`` with ``f = -D * y``, ``q`` the
+    rates in ``body_qd``, which already contain the damping forces ``f_in``, and ``A`` the DOFs' generalized inverse
+    mass. What holds a joint (drives, contacts, limits, its neighbors) is only known once the iterations have run, so
+    the kernel runs twice:
+
+    - with ``predict``, before the iterations, on the rates at the start of the step, as forces to integrate. Most of
+      the damping is applied here, where the iterations can still respond to it. Loads are left out, so a joint at
+      rest gets no damping.
+    - without, after the iterations, on their result, as impulses. This corrects the damping for the loads, so that it
+      vanishes on a joint that something holds, and balances the loads at ``load / joint_damping`` on a joint that
+      moves.
+
+    The bodies cannot move in the directions the joint locks, so ``q`` and ``A`` account for the joint's reaction
+    there, which is applied with the damping. A change of the rates also changes the force of an implicit drive, which
+    ``A`` accounts for as well.
+
+    All joints are damped at once, so each joint is solved with its share of the bodies' mass (see
+    :func:`compute_joint_damping_weights`); otherwise stiff damping on a chain, where every link sits between two
+    joints, overshoots. With shares, one step cannot balance ``joint_f`` on a chain, so ``predict`` starts from the
+    damping of the last step, limited to what cancels ``joint_f``. At a steady speed the two then cancel before the
+    iterations, whose relaxation would disturb the balance, and a chain settles at ``joint_f / joint_damping`` over
+    several steps. Without ``joint_f`` nothing carries over that could add energy.
+
+    Solving all DOFs together keeps the damping dissipative for any ``D`` and any inertia: damping each DOF on its own
+    can overshoot when the DOFs are coupled, such as a BALL joint on an anisotropic body. Linear DOF rates are
+    measured in the rotating parent frame, as in :func:`~newton.eval_ik`. BALL joints are damped about their three
+    axes in the parent joint frame, as in :class:`~newton.solvers.SolverSemiImplicit`. Joints without damping are
+    skipped unless ``differentiate_damping`` is set, which keeps the gradient with respect to a zero coefficient.
     """
     tid = wp.tid()
+    # a State that was not created by Model.state() has no array for the damping carried over between steps
+    if joint_damping_f_out:
+        joint_damping_f_out[tid] = wp.spatial_vector()
     type = joint_type[tid]
     if not joint_enabled[tid]:
         return
@@ -1216,7 +1241,7 @@ def apply_joint_damping(
     ang_axis_count = joint_dof_dim[tid, 1]
 
     # World-frame directions: linear axes (rows of L) and angular torque directions (rows of G), with each DOF's
-    # joint_f and damping. The rows after a joint's DOFs are the directions it locks.
+    # joint_f, damping and drive force per change of rate. The rows after a joint's DOFs are the directions it locks.
     lin_0 = wp.vec3(1.0, 0.0, 0.0)
     lin_1 = wp.vec3(0.0, 1.0, 0.0)
     lin_2 = wp.vec3(0.0, 0.0, 1.0)
@@ -1227,6 +1252,8 @@ def apply_joint_damping(
     f_ang = wp.vec3(0.0)
     d_lin = wp.vec3(0.0)
     d_ang = wp.vec3(0.0)
+    k_lin = wp.vec3(0.0)
+    k_ang = wp.vec3(0.0)
 
     if type == JointType.BALL:
         ang_0 = wp.transform_vector(X_wp, joint_axis[qd_start + 0])
@@ -1246,24 +1273,31 @@ def apply_joint_damping(
         d_l0 = float(0.0)
         d_l1 = float(0.0)
         d_l2 = float(0.0)
+        k_l0 = float(0.0)
+        k_l1 = float(0.0)
+        k_l2 = float(0.0)
         if lin_axis_count > 0:
             lin_0 = wp.transform_vector(X_wp, joint_axis[qd_start + 0])
             f_l0 = joint_f[qd_start + 0]
             d_l0 = joint_damping[qd_start + 0]
+            k_l0 = dt * joint_target_ke[qd_start + 0] + joint_target_kd[qd_start + 0]
         if lin_axis_count > 1:
             lin_1 = wp.transform_vector(X_wp, joint_axis[qd_start + 1])
             f_l1 = joint_f[qd_start + 1]
             d_l1 = joint_damping[qd_start + 1]
+            k_l1 = dt * joint_target_ke[qd_start + 1] + joint_target_kd[qd_start + 1]
         if lin_axis_count > 2:
             lin_2 = wp.transform_vector(X_wp, joint_axis[qd_start + 2])
             f_l2 = joint_f[qd_start + 2]
             d_l2 = joint_damping[qd_start + 2]
+            k_l2 = dt * joint_target_ke[qd_start + 2] + joint_target_kd[qd_start + 2]
         if lin_axis_count == 1:
             lin_1, lin_2 = _complete_basis(lin_0)
         elif lin_axis_count == 2:
             lin_2 = wp.normalize(wp.cross(lin_0, lin_1))
         f_lin = wp.vec3(f_l0, f_l1, f_l2)
         d_lin = wp.vec3(d_l0, d_l1, d_l2)
+        k_lin = wp.vec3(k_l0, k_l1, k_l2)
 
         ang_start = qd_start + lin_axis_count
         if ang_axis_count == 1:
@@ -1271,6 +1305,7 @@ def apply_joint_damping(
             ang_1, ang_2 = _complete_basis(ang_0)
             f_ang = wp.vec3(joint_f[ang_start], 0.0, 0.0)
             d_ang = wp.vec3(joint_damping[ang_start], 0.0, 0.0)
+            k_ang = wp.vec3(dt * joint_target_ke[ang_start] + joint_target_kd[ang_start], 0.0, 0.0)
         elif ang_axis_count > 1:
             # covectors map the relative angular velocity to coordinate rates, and their transpose maps
             # generalized forces back to a torque; for two axes, covector 2 is the locked rotation
@@ -1282,11 +1317,16 @@ def apply_joint_damping(
             ang_2 = covectors[2]
             f_a2 = float(0.0)
             d_a2 = float(0.0)
+            k_a2 = float(0.0)
             if ang_axis_count == 3:
                 f_a2 = joint_f[ang_start + 2]
                 d_a2 = joint_damping[ang_start + 2]
+                k_a2 = dt * joint_target_ke[ang_start + 2] + joint_target_kd[ang_start + 2]
             f_ang = wp.vec3(joint_f[ang_start], joint_f[ang_start + 1], f_a2)
             d_ang = wp.vec3(joint_damping[ang_start], joint_damping[ang_start + 1], d_a2)
+            k_a0 = dt * joint_target_ke[ang_start] + joint_target_kd[ang_start]
+            k_a1 = dt * joint_target_ke[ang_start + 1] + joint_target_kd[ang_start + 1]
+            k_ang = wp.vec3(k_a0, k_a1, k_a2)
 
     if d_lin == wp.vec3(0.0) and d_ang == wp.vec3(0.0) and not differentiate_damping:
         return
@@ -1343,13 +1383,7 @@ def apply_joint_damping(
     A_ll, A_la, A_aa = _joint_inverse_mass(
         L, G, n_c * inv_m_c + n_p * inv_m_p, n_c * inv_inertia_c, r_c, n_p * inv_inertia_p, r_p
     )
-    # The squared weight takes what is added to a weakly damped joint, and its gradient, to zero with the damping.
-    weight = wp.float64(wp.max(weights[0], weights[1]))
-    blend = weight * weight
-    # joint_f moves a small share of a body far too much, so a weakly damped joint predicts it on the full mass
-    f_scale = blend + (wp.float64(1.0) - blend) / wp.float64(wp.max(n_c, n_p))
-    # Rates after joint_f and the joint's reaction to it and to motion along the locked directions, which must not be
-    # damped as DOF motion.
+    # Rates after the joint's reaction to motion along the locked directions, which must not be damped as DOF motion.
     x_lin, x_ang = _solve_joint_forces(
         A_ll,
         A_la,
@@ -1360,16 +1394,30 @@ def apply_joint_damping(
         alpha_ang,
         zero,
         zero,
-        f_scale * wp.vec3d(f_lin) - wp.cw_mul(locked_lin, q_lin) / dt_d,
-        f_scale * wp.vec3d(f_ang) - wp.cw_mul(locked_ang, q_ang) / dt_d,
+        -wp.cw_mul(locked_lin, q_lin) / dt_d,
+        -wp.cw_mul(locked_ang, q_ang) / dt_d,
         dt_d,
     )
     q_lin += dt_d * (A_ll * x_lin + A_la * x_ang)
     q_ang += dt_d * (wp.transpose(A_la) * x_lin + A_aa * x_ang)
 
-    # damping forces and the joint's reaction to them
+    # damping forces already in the rates
+    f_in = wp.spatial_vector()
+    if joint_damping_f_in:
+        f_in = joint_damping_f_in[tid]
+    f_in_lin = wp.spatial_top(f_in)
+    f_in_ang = wp.spatial_bottom(f_in)
+    if predict:
+        f_in_lin = wp.max(wp.min(f_in_lin, wp.max(-f_lin, wp.vec3(0.0))), wp.min(-f_lin, wp.vec3(0.0)))
+        f_in_ang = wp.max(wp.min(f_in_ang, wp.max(-f_ang, wp.vec3(0.0))), wp.min(-f_ang, wp.vec3(0.0)))
+    fd_lin = wp.vec3d(f_in_lin)
+    fd_ang = wp.vec3d(f_in_ang)
+
+    # change of the DOFs' forces (damping and drive), and the joint's reaction to it
     d_lin_d = wp.vec3d(wp.min(d_lin, wp.vec3(_DAMPING_MAX)))
     d_ang_d = wp.vec3d(wp.min(d_ang, wp.vec3(_DAMPING_MAX)))
+    k_lin_d = wp.vec3d(wp.min(k_lin, wp.vec3(_DAMPING_MAX)))
+    k_ang_d = wp.vec3d(wp.min(k_ang, wp.vec3(_DAMPING_MAX)))
     y_lin, y_ang = _solve_joint_forces(
         A_ll,
         A_la,
@@ -1378,30 +1426,50 @@ def apply_joint_damping(
         locked_ang,
         alpha_lin,
         alpha_ang,
-        d_lin_d,
-        d_ang_d,
-        -wp.cw_mul(d_lin_d, q_lin),
-        -wp.cw_mul(d_ang_d, q_ang),
+        d_lin_d + k_lin_d,
+        d_ang_d + k_ang_d,
+        -wp.cw_mul(d_lin_d, q_lin) - fd_lin,
+        -wp.cw_mul(d_ang_d, q_ang) - fd_ang,
         dt_d,
     )
-    # The damping balances joint_f only together with the reaction it was predicted with, so apply that too instead of
-    # leaving it to the solver's relaxed iterations.
-    y_lin += blend * wp.cw_mul(locked_lin, x_lin)
-    y_ang += blend * wp.cw_mul(locked_ang, x_ang)
+    one = wp.vec3d(wp.float64(1.0), wp.float64(1.0), wp.float64(1.0))
+    dq_lin = dt_d * (A_ll * y_lin + A_la * y_ang)
+    dq_ang = dt_d * (wp.transpose(A_la) * y_lin + A_aa * y_ang)
+    f_out_lin = wp.cw_mul(one - locked_lin, fd_lin + y_lin + wp.cw_mul(k_lin_d, dq_lin))
+    f_out_ang = wp.cw_mul(one - locked_ang, fd_ang + y_ang + wp.cw_mul(k_ang_d, dq_ang))
+    if joint_damping_f_out:
+        joint_damping_f_out[tid] = wp.spatial_vector(wp.vec3(f_out_lin), wp.vec3(f_out_ang))
+
+    if predict:
+        y_lin += fd_lin
+        y_ang += fd_ang
 
     # The torque about a COM is summed in float64: far from the COM, the joint torque nearly cancels r x f.
     f_total = wp.transpose(wp.mat33d(L)) * y_lin
     t_total = wp.transpose(wp.mat33d(G)) * y_ang
     force = wp.vec3(f_total)
     child_wrench_at_com = wp.spatial_vector(force, wp.vec3(t_total + wp.cross(wp.vec3d(r_c), f_total)))
+    scale = wp.where(predict, 1.0, dt)
     if id_p >= 0:
         parent_torque = wp.vec3(t_total + wp.cross(wp.vec3d(r_p), f_total))
-        wp.atomic_sub(body_f, id_p, wp.spatial_vector(force, parent_torque))
-    wp.atomic_add(body_f, id_c, child_wrench_at_com)
+        wp.atomic_sub(body_wrench, id_p, wp.spatial_vector(force, parent_torque) * scale)
+    wp.atomic_add(body_wrench, id_c, child_wrench_at_com * scale)
 
     # record the damping's part of the inbound joint wrench, as in apply_joint_forces
     if joint_impulse:
         wp.atomic_add(joint_impulse, tid, child_wrench_at_com * dt)
+
+
+@wp.kernel(enable_backward=False)
+def reset_joint_damping_forces(
+    joint_world: wp.array[wp.int32],
+    world_mask: wp.array[wp.bool],
+    world_count: int,
+    joint_damping_f: wp.array[wp.spatial_vector],
+):
+    tid = wp.tid()
+    if reset_world_selected(joint_world[tid], world_mask, world_count):
+        joint_damping_f[tid] = wp.spatial_vector()
 
 
 @wp.func

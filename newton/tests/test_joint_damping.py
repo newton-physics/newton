@@ -817,8 +817,8 @@ def test_xpbd_damping_ignores_motion_the_joint_removes(test: TestJointDamping, d
 def test_xpbd_offset_joint_damping_balances_joint_f(test: TestJointDamping, device):
     """Damped joints with anchors away from the COM settle at ``joint_f / damping``, alone and in a chain.
 
-    A joint predicts its reaction to ``joint_f``; leaving that reaction to the solver's relaxed iterations made the
-    balance depend on the relaxation factors.
+    The damping must cancel ``joint_f`` before the solver's relaxed iterations, or the balance depends on the relaxation
+    factors.
     """
     inertia, dt, joint_f = 0.01 / 6.0, 1.0 / 60.0, 0.01
 
@@ -853,10 +853,134 @@ def test_xpbd_offset_joint_damping_balances_joint_f(test: TestJointDamping, devi
 
     # The reactions of neighboring joints reach each other over many steps.
     for count, damping, steps, rtol in ((1, 1.0, 30, 0.01), (1, 10.0, 30, 0.01), (2, 10.0, 200, 0.03)):
-        for relaxation in (0.4, 0.7, 1.0):
+        # two such hinges at an angular relaxation of 1 gain energy without damping, too
+        for relaxation in (0.4, 0.7, 1.0) if count == 1 else (0.4, 0.7):
             with test.subTest(count=count, damping=damping, relaxation=relaxation):
                 qd = simulate(count, damping, relaxation, steps)
                 np.testing.assert_allclose(qd, joint_f / damping, rtol=rtol)
+
+
+def _build_vertical_sliders(device, count, damping, fixed_base=False, gravity=-9.81, target_ke=0.0, world_count=1):
+    """Stack ``count`` vertical 1 kg sliders, optionally on a 1 kg body that a FIXED joint holds to the world."""
+    inertia = wp.mat33(np.eye(3) * 0.01 / 6.0)
+    stack = newton.ModelBuilder(gravity=(0.0, 0.0, gravity), up_axis=newton.Axis.Z)
+    parent, joints = -1, []
+    if fixed_base:
+        parent = stack.add_link(mass=1.0, inertia=inertia, lock_inertia=True)
+        joints.append(stack.add_joint_fixed(parent=-1, child=parent))
+    for _ in range(count):
+        body = stack.add_link(mass=1.0, inertia=inertia, lock_inertia=True)
+        joints.append(
+            stack.add_joint_prismatic(
+                parent=parent,
+                child=body,
+                axis=newton.Axis.Z,
+                damping=damping,
+                target_q=0.0,
+                target_ke=target_ke,
+                target_kd=0.0,
+            )
+        )
+        parent = body
+    stack.add_articulation(joints)
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, gravity), up_axis=newton.Axis.Z)
+    builder.replicate(stack, world_count)
+    return builder.finalize(device=device)
+
+
+def _simulate_sliders(model, joint_f, steps, dt=1.0 / 60.0):
+    """Step from rest under ``joint_f`` and return ``joint_q`` and ``joint_qd``."""
+    solver = _xpbd(model)
+    state_0, state_1 = model.state(), model.state()
+    control = model.control()
+    control.joint_f.assign(np.asarray(joint_f, dtype=np.float32))
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+    state_0, _ = _step(model, solver, state_0, state_1, control, steps, dt)
+    newton.eval_ik(model, state_0, state_0.joint_q, state_0.joint_qd)
+    return state_0.joint_q.numpy(), state_0.joint_qd.numpy()
+
+
+def test_xpbd_damping_keeps_balanced_loads_at_rest(test: TestJointDamping, device):
+    """Damped sliders whose ``joint_f`` carries their weight stay put, also when the load goes through a parent.
+
+    Damping that predicts the motion from ``joint_f`` alone, or from ``joint_f`` and gravity but not the support of
+    the parent, lets them fall.
+    """
+    weight = 9.81
+    for count, fixed_base in ((1, False), (1, True), (2, False), (2, True)):
+        for damping in (10.0, 1000.0):
+            with test.subTest(count=count, fixed_base=fixed_base, damping=damping):
+                model = _build_vertical_sliders(device, count, damping, fixed_base)
+                joint_f = weight * np.arange(count, 0, -1)  # each slider also carries the ones above it
+                q, qd = _simulate_sliders(model, joint_f, 120)
+                np.testing.assert_allclose(q, 0.0, atol=2.0e-3)
+                np.testing.assert_allclose(qd, 0.0, atol=1.0e-4)
+
+
+def test_xpbd_damping_balances_gravity(test: TestJointDamping, device):
+    """A damped slider falls at ``weight / damping``."""
+    for damping in (100.0, 1000.0):
+        with test.subTest(damping=damping):
+            _, qd = _simulate_sliders(_build_vertical_sliders(device, 1, damping), [0.0], 60)
+            np.testing.assert_allclose(qd, -9.81 / damping, rtol=0.01)
+
+
+def test_xpbd_damping_keeps_drive_sag(test: TestJointDamping, device):
+    """Damping does not change where a drive holds a load, from gravity or from ``joint_f``."""
+    for gravity, joint_f in ((-9.81, 0.0), (0.0, -9.81)):
+        sag = [
+            _simulate_sliders(_build_vertical_sliders(device, 1, d, gravity=gravity, target_ke=2000.0), [joint_f], 600)
+            for d in (0.0, 10.0, 1000.0)
+        ]
+        test.assertLess(sag[0][0][0], -1.0e-3)
+        for damped in sag[1:]:
+            with test.subTest(gravity=gravity, joint_f=joint_f):
+                np.testing.assert_allclose(damped[0], sag[0][0], rtol=0.01)
+
+
+def test_xpbd_stiff_drive_moves_damped_joint(test: TestJointDamping, device):
+    """A stiff drive pulls a stiffly damped slider to its target at the rate ``target_ke / damping``."""
+    model = _build_vertical_sliders(device, 1, 1.0e4, gravity=0.0, target_ke=1.0e5)
+    model.joint_q.fill_(-1.0)
+    q, _ = _simulate_sliders(model, [0.0], 12)
+    test.assertAlmostEqual(float(q[0]), -np.exp(-10.0 * 12 / 60.0), delta=0.05)
+
+
+def test_xpbd_damping_history_is_in_the_state(test: TestJointDamping, device):
+    """The damping carried over between steps follows the state, and a reset clears it in the selected worlds only."""
+    model = _build_vertical_sliders(device, 2, 100.0, gravity=0.0, world_count=2)
+    solver = _xpbd(model)
+    control = model.control()
+    control.joint_f.fill_(1.0)
+    state_0, state_1 = model.state(), model.state()
+    state_0, state_1 = _step(model, solver, state_0, state_1, control, 20)
+    start = model.state()
+    start.assign(state_0)
+
+    # the same state steps the same way, whatever the solver did in between
+    expected, _ = _step(model, solver, state_0, state_1, control, 1)
+    expected = expected.body_qd.numpy()
+    other_0, other_1 = model.state(), model.state()
+    _step(model, solver, other_0, other_1, control, 5)
+    replay = model.state()
+    replay.assign(start)
+    replay, _ = _step(model, solver, replay, model.state(), control, 1)
+    np.testing.assert_array_equal(replay.body_qd.numpy(), expected)
+
+    test.assertTrue(np.all(np.any(start._joint_damping_f.numpy() != 0.0, axis=1)))
+    solver.reset(start, wp.array([True, False, False], dtype=wp.bool, device=device))
+    cleared = np.all(start._joint_damping_f.numpy() == 0.0, axis=1)
+    np.testing.assert_array_equal(cleared, model.joint_world.numpy() == 0)
+    solver.reset(start)
+    np.testing.assert_array_equal(start._joint_damping_f.numpy(), 0.0)
+
+    # a state without the array steps as from a reset
+    bare_0, bare_1 = model.state(), model.state()
+    bare_0.assign(start)
+    bare_0._joint_damping_f = bare_1._joint_damping_f = None
+    bare_0, _ = _step(model, solver, bare_0, bare_1, control, 1)
+    start, _ = _step(model, solver, start, model.state(), control, 1)
+    np.testing.assert_array_equal(bare_0.body_qd.numpy(), start.body_qd.numpy())
 
 
 def test_xpbd_replayed_reset_keeps_damping(test: TestJointDamping, device):
@@ -1101,6 +1225,36 @@ for device in devices:
         TestJointDamping,
         "test_xpbd_offset_joint_damping_balances_joint_f",
         test_xpbd_offset_joint_damping_balances_joint_f,
+        devices=[device],
+    )
+    add_function_test(
+        TestJointDamping,
+        "test_xpbd_damping_keeps_balanced_loads_at_rest",
+        test_xpbd_damping_keeps_balanced_loads_at_rest,
+        devices=[device],
+    )
+    add_function_test(
+        TestJointDamping,
+        "test_xpbd_damping_balances_gravity",
+        test_xpbd_damping_balances_gravity,
+        devices=[device],
+    )
+    add_function_test(
+        TestJointDamping,
+        "test_xpbd_damping_keeps_drive_sag",
+        test_xpbd_damping_keeps_drive_sag,
+        devices=[device],
+    )
+    add_function_test(
+        TestJointDamping,
+        "test_xpbd_stiff_drive_moves_damped_joint",
+        test_xpbd_stiff_drive_moves_damped_joint,
+        devices=[device],
+    )
+    add_function_test(
+        TestJointDamping,
+        "test_xpbd_damping_history_is_in_the_state",
+        test_xpbd_damping_history_is_in_the_state,
         devices=[device],
     )
 
