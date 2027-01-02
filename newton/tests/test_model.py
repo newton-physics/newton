@@ -5105,6 +5105,40 @@ class TestParticleInputTypes(unittest.TestCase):
                     assert_np_equal(np.array(builder.particle_q), np.array(reference.particle_q), tol=1.0e-6)
                     assert_np_equal(np.array(builder.particle_qd), np.array(reference.particle_qd), tol=1.0e-6)
 
+    def test_particle_grid_accepts_scalar_and_per_particle_flags(self):
+        """add_particle_grid applies a scalar flag to every particle and keeps a list of one flag per particle."""
+        active = int(newton.ParticleFlags.ACTIVE)
+        per_particle = [active, 0, 0, active]
+        for name, flags, expected in (
+            ("scalar", 0, [0, 0, 0, 0]),
+            ("list", per_particle, per_particle),
+            ("numpy", np.array(per_particle), per_particle),
+        ):
+            with self.subTest(flags=name):
+                builder = newton.ModelBuilder()
+                builder.add_particle_grid(
+                    pos=wp.vec3(), rot=wp.quat_identity(), vel=wp.vec3(), dim_x=2, dim_y=2, dim_z=1,
+                    cell_x=0.5, cell_y=0.5, cell_z=0.5, mass=1.0, jitter=0.0, flags=flags,
+                )  # fmt: skip
+                assert_np_equal(builder.finalize().particle_flags.numpy(), np.array(expected, dtype=np.int32))
+
+    def test_particle_grid_rejects_flags_of_wrong_shape(self):
+        """Reject flags that are neither a scalar nor one value per particle without adding particles."""
+        for name, flags, message in (
+            ("column", np.ones((4, 1), dtype=np.int32), "one-dimensional"),
+            ("grid", np.ones((2, 2), dtype=np.int32), "one-dimensional"),
+            ("nested list", [[1], [1], [1], [1]], "one-dimensional"),
+            ("too short", [1, 1, 1], "length mismatch"),
+        ):
+            with self.subTest(flags=name):
+                builder = newton.ModelBuilder()
+                with self.assertRaisesRegex(ValueError, message):
+                    builder.add_particle_grid(
+                        pos=wp.vec3(), rot=wp.quat_identity(), vel=wp.vec3(), dim_x=2, dim_y=2, dim_z=1,
+                        cell_x=0.5, cell_y=0.5, cell_z=0.5, mass=1.0, jitter=0.0, flags=flags,
+                    )  # fmt: skip
+                self.assertEqual(builder.particle_count, 0)
+
 
 class TestModelWorld(unittest.TestCase):
     def test_material_ids_allocate_on_first_assignment(self):
