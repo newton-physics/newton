@@ -225,7 +225,7 @@ def parse_urdf(
             into ``joint_target_kd``; absent values use ``default_joint_cfg.target_kd``.
             In drive mode, passive damping uses ``default_joint_cfg.damping``
             for revolute, prismatic, and planar joints.
-            XPBD/VBD do not consume passive joint damping.
+            VBD does not consume passive joint damping.
     """
     if joint_damping_mode not in ("passive", "drive"):
         raise ValueError("joint_damping_mode must be 'passive' or 'drive'")

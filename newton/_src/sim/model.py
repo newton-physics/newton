@@ -769,6 +769,7 @@ class Model:
         "tet_activations": AttributeSpec(AttributeFrequency.TETRAHEDRON),
         "tet_materials": AttributeSpec(AttributeFrequency.TETRAHEDRON),
         # joints
+        "_joint_damping_f": AttributeSpec(AttributeFrequency.JOINT),
         "joint_type": AttributeSpec(AttributeFrequency.JOINT),
         "joint_parent": AttributeSpec(AttributeFrequency.JOINT, references=AttributeFrequency.BODY),
         "joint_child": AttributeSpec(AttributeFrequency.JOINT, references=AttributeFrequency.BODY),
@@ -3012,6 +3013,9 @@ class Model:
         if self.joint_count:
             s.joint_q = wp.clone(self.joint_q, requires_grad=requires_grad)
             s.joint_qd = wp.clone(self.joint_qd, requires_grad=requires_grad)
+            s._joint_damping_f = wp.zeros(
+                self.joint_count, dtype=wp.spatial_vector, device=self.device, requires_grad=requires_grad
+            )
 
         if self.tendon_count:
             s.tendon_segment_material_length = wp.clone(self.tendon_segment_material_length)

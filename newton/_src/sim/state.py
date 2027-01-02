@@ -123,6 +123,10 @@ class State:
         """Generalized joint velocity coordinates [m/s or rad/s, depending on joint type], shape (joint_dof_count,), dtype float.
         For FREE, DISTANCE, and ROD joints, the linear entries are child-COM velocity in the joint parent frame and the angular entries are angular velocity in that same frame."""
 
+        # Passive damping forces [N, N·m] of each joint's linear and angular DOFs in the last step of SolverXPBD, which
+        # the next step starts from. Kept here so that a step depends only on its input state.
+        self._joint_damping_f: wp.array[wp.spatial_vector] | None = None
+
     def clear_forces(self) -> None:
         """
         Clear all force arrays (for particles and bodies) in the state object.

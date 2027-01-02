@@ -424,6 +424,15 @@ when affine body dynamics are enabled.
      - |no|
      - |yes|
      - REVOLUTE, PRISMATIC, D6
+   * - :attr:`~newton.Model.joint_damping`
+     - |yes|
+     - |yes|
+     - |yes|
+     - |yes|
+     - |yes|
+     - |no|
+     - |yes|
+     - |no|
    * - :attr:`~newton.Model.joint_stiffness` / :attr:`~newton.Model.joint_rest_q`
      - REVOLUTE, PRISMATIC, D6
      - REVOLUTE, PRISMATIC, D6
