@@ -840,5 +840,83 @@ for optimizer, optimizer_name in ((ik.IKOptimizer.LM, "lm"), (ik.IKOptimizer.LBF
         )
 
 
+def test_lm_lambda_clamped_on_accept(self, device):
+    """Verify accepted LM steps do not decay damping below lambda_min."""
+    model = _build_two_link_planar(device)
+    q_init = np.array([[0.1, 0.1]], dtype=np.float32)
+    q_in = wp.array(q_init, dtype=wp.float32, device=device)
+    q_out = wp.zeros_like(q_in)
+
+    pos_obj = ik.IKObjectivePosition(
+        link_index=1,
+        link_offset=wp.vec3(0.0, 0.0, 0.0),
+        target_positions=wp.array([wp.vec3(1.0, 1.0, 0.0)], dtype=wp.vec3, device=device),
+    )
+    optimizer = ik.IKOptimizerLM(
+        model,
+        n_batch=1,
+        objectives=[pos_obj],
+        lambda_initial=0.1,
+        lambda_factor=2.0,
+        lambda_min=1e-2,
+        lambda_max=10.0,
+    )
+    optimizer.step(q_in, q_out, iterations=5)
+
+    lam = float(optimizer.lambda_values.numpy()[0])
+    assert lam >= 1e-2 - 1e-6, f"Expected lambda >= lambda_min (1e-2), got {lam}"
+    assert lam <= 10.0 + 1e-6, f"Expected lambda <= lambda_max (10.0), got {lam}"
+
+
+def test_lm_lambda_initial_clamped_to_bounds(self, device):
+    """Verify step() clamps lambda_initial to [lambda_min, lambda_max]."""
+    model = _build_two_link_planar(device)
+    q_init = np.array([[0.1, 0.1]], dtype=np.float32)
+    q_in = wp.array(q_init, dtype=wp.float32, device=device)
+    q_out = wp.zeros_like(q_in)
+
+    reachable_obj = ik.IKObjectivePosition(
+        link_index=1,
+        link_offset=wp.vec3(0.0, 0.0, 0.0),
+        target_positions=wp.array([wp.vec3(1.0, 1.0, 0.0)], dtype=wp.vec3, device=device),
+    )
+    opt_low = ik.IKOptimizerLM(
+        model,
+        n_batch=1,
+        objectives=[reachable_obj],
+        lambda_initial=1e-6,
+        lambda_factor=2.0,
+        lambda_min=1e-2,
+        lambda_max=10.0,
+    )
+    opt_low.step(q_in, q_out, iterations=0)
+    lam_low = float(opt_low.lambda_values.numpy()[0])
+    self.assertAlmostEqual(lam_low, 1e-2, delta=1e-6)
+
+    unreachable_obj = ik.IKObjectivePosition(
+        link_index=1,
+        link_offset=wp.vec3(0.0, 0.0, 0.0),
+        target_positions=wp.array([wp.vec3(10.0, 10.0, 0.0)], dtype=wp.vec3, device=device),
+    )
+    opt_high = ik.IKOptimizerLM(
+        model,
+        n_batch=1,
+        objectives=[unreachable_obj],
+        lambda_initial=1e4,
+        lambda_factor=2.0,
+        lambda_min=1e-5,
+        lambda_max=10.0,
+    )
+    opt_high.step(q_in, q_out, iterations=0)
+    lam_high = float(opt_high.lambda_values.numpy()[0])
+    self.assertAlmostEqual(lam_high, 10.0, delta=1e-5)
+
+
+add_function_test(TestIKModes, "test_lm_lambda_clamped_on_accept", test_lm_lambda_clamped_on_accept, devices)
+add_function_test(
+    TestIKModes, "test_lm_lambda_initial_clamped_to_bounds", test_lm_lambda_initial_clamped_to_bounds, devices
+)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, failfast=True)
