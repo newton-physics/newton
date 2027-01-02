@@ -672,5 +672,84 @@ class TestSplitCornersIntoVertices(unittest.TestCase):
                     np.testing.assert_array_equal(got, want)
 
 
+@requires("pxr.Usd")
+class TestUsdConstantUvsAndOpacity(unittest.TestCase):
+    """Tests for constant-interpolation UV primvars and merged-source opacity."""
+
+    def test_constant_uv_primvar_broadcasts_to_vertices(self):
+        """Expand constant-interpolation UV primvars to per-vertex UVs across normal modes."""
+        from pxr import Sdf, Usd, UsdGeom
+
+        stage = Usd.Stage.CreateInMemory()
+        mesh_prim = _define_folded_mesh(stage, "/Quad")
+        primvars = UsdGeom.PrimvarsAPI(mesh_prim.GetPrim())
+        st = primvars.CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.constant)
+        st.Set([(0.25, 0.75)])
+
+        mesh_no_normals = newton.usd.get_mesh(
+            mesh_prim.GetPrim(), load_uvs=True, load_normals=False, compute_inertia=False
+        )
+        self.assertIsNotNone(mesh_no_normals.uvs)
+        self.assertEqual(mesh_no_normals.uvs.shape, (len(mesh_no_normals.vertices), 2))
+        assert_np_equal(mesh_no_normals.uvs, np.tile(np.array([[0.25, 0.75]], dtype=np.float32), (4, 1)))
+
+        mesh_prim.GetNormalsAttr().Set(
+            [(0.0, 0.0, 1.0), (0.0, 0.0, 1.0), (0.0, 0.0, 1.0), (1.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 0.0, 0.0)]
+        )
+        mesh_prim.SetNormalsInterpolation(UsdGeom.Tokens.faceVarying)
+        mesh_with_split = newton.usd.get_mesh(
+            mesh_prim.GetPrim(), load_uvs=True, load_normals=True, compute_inertia=False
+        )
+        self.assertIsNotNone(mesh_with_split.uvs)
+        self.assertEqual(mesh_with_split.uvs.shape, (len(mesh_with_split.vertices), 2))
+        assert_np_equal(
+            mesh_with_split.uvs,
+            np.tile(np.array([[0.25, 0.75]], dtype=np.float32), (len(mesh_with_split.vertices), 1)),
+        )
+
+        # Invalid constant UV primvars with more than one value must raise ValueError.
+        st.Set([(0.25, 0.75), (0.5, 0.5)])
+        with self.assertRaisesRegex(ValueError, "Length of constant UVs"):
+            newton.usd.get_mesh(mesh_prim.GetPrim(), load_uvs=True, load_normals=False, compute_inertia=False)
+
+        # Uniform-interpolation UV primvars expand to one UV per face corner.
+        st.SetInterpolation(UsdGeom.Tokens.uniform)
+        st.Set([(0.1, 0.2), (0.8, 0.9)])
+        mesh_uniform = newton.usd.get_mesh(
+            mesh_prim.GetPrim(), load_uvs=True, load_normals=False, compute_inertia=False
+        )
+        self.assertIsNotNone(mesh_uniform.uvs)
+        self.assertEqual(mesh_uniform.uvs.shape, (len(mesh_uniform.vertices), 2))
+        assert_np_equal(
+            mesh_uniform.uvs,
+            np.array([[0.1, 0.2]] * 3 + [[0.8, 0.9]] * 3, dtype=np.float32),
+        )
+
+        # Invalid uniform UV primvars whose length does not match face count must raise ValueError.
+        st.Set([(0.1, 0.2)])
+        with self.assertRaisesRegex(ValueError, "Length of uniform UVs"):
+            newton.usd.get_mesh(mesh_prim.GetPrim(), load_uvs=True, load_normals=False, compute_inertia=False)
+
+    def test_get_mesh_from_source_preserves_opacity(self):
+        """Preserve material opacity when loading a merged USD source."""
+        from pxr import Sdf, Usd, UsdGeom, UsdShade
+
+        stage = Usd.Stage.CreateInMemory()
+        root = UsdGeom.Xform.Define(stage, "/Root")
+        mesh_prim = _define_triangle_mesh(stage, "/Root/Triangle")
+        material = UsdShade.Material.Define(stage, "/Root/Mat")
+        shader = UsdShade.Shader.Define(stage, "/Root/Mat/PreviewSurface")
+        shader.CreateIdAttr("UsdPreviewSurface")
+        shader.CreateInput("opacity", Sdf.ValueTypeNames.Float).Set(0.35)
+        material.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
+        UsdShade.MaterialBindingAPI.Apply(mesh_prim.GetPrim()).Bind(material)
+
+        direct = newton.usd.get_mesh(mesh_prim.GetPrim(), load_visual_materials=True, compute_inertia=False)
+        merged = newton.usd.get_mesh(root.GetPrim(), load_visual_materials=True, compute_inertia=False)
+        self.assertAlmostEqual(direct.opacity, 0.35, places=6)
+        self.assertIsNotNone(merged.opacity)
+        self.assertAlmostEqual(merged.opacity, 0.35, places=6)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

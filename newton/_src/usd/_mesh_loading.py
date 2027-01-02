@@ -260,6 +260,7 @@ def _get_mesh_from_source(
         maxhullvert=maxhullvert,
         compute_inertia=compute_inertia,
         color=material_source.color if material_source is not None else None,
+        opacity=material_source.opacity if material_source is not None else None,
         texture=material_source.texture if material_source is not None else None,
         metallic=material_source.metallic if material_source is not None else None,
         roughness=material_source.roughness if material_source is not None else None,
@@ -638,6 +639,19 @@ def get_mesh(
                 if uv_primvar.IsIndexed():
                     uv_indices = uv_primvar.GetIndices()
                     uvs = _expand_indexed_primvar(uvs, uv_indices, "UV", str(prim.GetPath()))
+                if uvs_interpolation == UsdGeom.Tokens.constant:
+                    if len(uvs) != 1:
+                        raise ValueError(f"Length of constant UVs ({len(uvs)}) must be 1 for mesh {prim.GetPath()}")
+                    uvs = np.repeat(uvs, len(points), axis=0)
+                    uvs_interpolation = UsdGeom.Tokens.vertex
+                elif uvs_interpolation == UsdGeom.Tokens.uniform:
+                    if len(uvs) != len(counts):
+                        raise ValueError(
+                            f"Length of uniform UVs ({len(uvs)}) does not match number of faces ({len(counts)}) "
+                            f"for mesh {prim.GetPath()}"
+                        )
+                    uvs = np.repeat(uvs, np.asarray(counts, dtype=np.int32), axis=0)
+                    uvs_interpolation = UsdGeom.Tokens.faceVarying
 
     normals = None
     normals_interpolation = None
