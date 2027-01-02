@@ -3543,8 +3543,8 @@ class CollisionPipeline:
     def init_soft_self_contact(
         self,
         *,
-        margin: float = 0.2,
-        gap: float = 0.0,
+        margin: float = 0.002,
+        gap: float = 0.001,
         rest_shape_exclusion_radius: float = 0.0,
         vertex_buffer_pre_alloc: int = 32,
         edge_buffer_pre_alloc: int = 64,

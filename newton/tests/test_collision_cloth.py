@@ -1903,6 +1903,10 @@ def test_pipeline_soft_self_contact(test, device):
     unconfigured.set_collision_detection_range(soft_contact_gap=0.05)
     test.assertEqual(unconfigured.soft_contact_gap, 0.05)
 
+    unconfigured.init_soft_self_contact()
+    test.assertEqual(unconfigured.soft_self_contact_margin, 0.002)
+    test.assertEqual(unconfigured.soft_self_contact_gap, 0.001)
+
 
 @requires("pxr.Usd")
 def test_soft_self_contact_buffer_validation(test, device):

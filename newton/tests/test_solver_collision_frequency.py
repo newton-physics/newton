@@ -709,6 +709,8 @@ def test_vbd_self_contact_rebinds_owned_buffer(test, device):
         particle_enable_self_contact=True,
         collision_frequency_type={Slot.RIGID: Frequency.NONE},
     )
+    test.assertEqual(solver.particle_self_contact_margin, 0.002)
+    test.assertEqual(solver.particle_self_contact_gap, 0.001)
     state = model.state()
     other_contacts = pipeline.contacts()
 
@@ -773,7 +775,7 @@ def test_vbd_pipeline_parity_and_self_contact_margin(test, device):
     q_b = run(model_b, solver_b, None)
     assert_np_equal(q_b, q_a, tol=1e-6)
 
-    # Margin-only calls set the interaction distance, with no gap and no warning.
+    # Margin-only calls set the interaction distance, with the default gap and no warning.
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         margin_only = SolverVBD(
@@ -783,7 +785,7 @@ def test_vbd_pipeline_parity_and_self_contact_margin(test, device):
             particle_self_contact_margin=0.1,
         )
     test.assertEqual(margin_only.particle_self_contact_margin, 0.1)
-    test.assertEqual(margin_only.particle_self_contact_gap, 0.0)
+    test.assertEqual(margin_only.particle_self_contact_gap, 0.001)
     with test.assertRaises(ValueError):
         SolverVBD(_build_cloth_model(device), iterations=1, particle_self_contact_margin=-0.1)
 
