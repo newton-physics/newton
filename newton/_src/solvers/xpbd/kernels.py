@@ -1386,53 +1386,84 @@ def solve_body_joints(
 
         rel_q = wp.quat_inverse(q_p) * q_c
 
-        qtwist = wp.normalize(wp.quat(rel_q[0], 0.0, 0.0, rel_q[3]))
-        qswing = rel_q * wp.quat_inverse(qtwist)
-
-        # decompose to a compound rotation each axis
+        # Use swing-twist away from the 180-degree swing singularity (s -> 0) for 1-axis angular joints,
+        # and the singularity-free SO(3) rotation vector for locked angular joints or near-180-degree swings.
         s = wp.sqrt(rel_q[0] * rel_q[0] + rel_q[3] * rel_q[3])
-        invs = 1.0 / s
-        invscube = invs * invs * invs
 
-        # handle axis-angle joints
+        errs = wp.vec3(0.0)
+        grad_0 = wp.quat()
+        grad_1 = wp.quat()
+        grad_2 = wp.quat()
 
-        # rescale twist from quaternion space to angular
-        err_0 = 2.0 * wp.asin(wp.clamp(qtwist[0], -1.0, 1.0))
-        err_1 = qswing[1]
-        err_2 = qswing[2]
-        # analytic gradients of swing-twist decomposition
-        grad_0 = wp.quat(invs - rel_q[0] * rel_q[0] * invscube, 0.0, 0.0, -(rel_q[3] * rel_q[0]) * invscube)
-        grad_1 = wp.quat(
-            -rel_q[3] * (rel_q[3] * rel_q[2] + rel_q[0] * rel_q[1]) * invscube,
-            rel_q[3] * invs,
-            -rel_q[0] * invs,
-            rel_q[0] * (rel_q[3] * rel_q[2] + rel_q[0] * rel_q[1]) * invscube,
-        )
-        grad_2 = wp.quat(
-            rel_q[3] * (rel_q[3] * rel_q[1] - rel_q[0] * rel_q[2]) * invscube,
-            rel_q[0] * invs,
-            rel_q[3] * invs,
-            rel_q[0] * (rel_q[2] * rel_q[0] - rel_q[3] * rel_q[1]) * invscube,
-        )
-        grad_0 *= 2.0 / wp.abs(qtwist[3])
-        # grad_0 *= 2.0 / wp.sqrt(1.0-qtwist[0]*qtwist[0])	# derivative of asin(x) = 1/sqrt(1-x^2)
+        if ang_axis_count > 0 and s > 1.0e-1:
+            invs = 1.0 / s
+            invscube = invs * invs * invs
 
-        # rescale swing
-        swing_sq = qswing[3] * qswing[3]
-        # if swing axis magnitude close to zero vector, just treat in quaternion space
-        angularEps = 1.0e-4
-        if swing_sq + angularEps < 1.0:
-            d = wp.sqrt(1.0 - qswing[3] * qswing[3])
-            theta = 2.0 * wp.acos(wp.clamp(qswing[3], -1.0, 1.0))
-            scale = theta / d
+            qtwist = wp.quat(rel_q[0] * invs, 0.0, 0.0, rel_q[3] * invs)
+            qswing = rel_q * wp.quat_inverse(qtwist)
 
-            err_1 *= scale
-            err_2 *= scale
+            err_0 = 2.0 * wp.atan2(qtwist[0], qtwist[3])
+            err_1 = qswing[1]
+            err_2 = qswing[2]
 
-            grad_1 *= scale
-            grad_2 *= scale
+            # Cancel qtwist[3] analytically so the twist gradient stays finite at 180-degree twist.
+            grad_0 = wp.quat(2.0 * qtwist[3] * invs, 0.0, 0.0, -2.0 * qtwist[0] * invs)
+            grad_1 = wp.quat(
+                -rel_q[3] * (rel_q[3] * rel_q[2] + rel_q[0] * rel_q[1]) * invscube,
+                rel_q[3] * invs,
+                -rel_q[0] * invs,
+                rel_q[0] * (rel_q[3] * rel_q[2] + rel_q[0] * rel_q[1]) * invscube,
+            )
+            grad_2 = wp.quat(
+                rel_q[3] * (rel_q[3] * rel_q[1] - rel_q[0] * rel_q[2]) * invscube,
+                rel_q[0] * invs,
+                rel_q[3] * invs,
+                rel_q[0] * (rel_q[2] * rel_q[0] - rel_q[3] * rel_q[1]) * invscube,
+            )
 
-        errs = wp.vec3(err_0 + twist_axis[0] * angle_ref, err_1, err_2)
+            swing_sq = qswing[3] * qswing[3]
+            if swing_sq + 1.0e-4 < 1.0:
+                d = wp.sqrt(1.0 - swing_sq)
+                theta = 2.0 * wp.atan2(d, qswing[3])
+                scale = theta / d
+                err_1 *= scale
+                err_2 *= scale
+                grad_1 *= scale
+                grad_2 *= scale
+
+            errs = wp.vec3(err_0 + twist_axis[0] * angle_ref, err_1, err_2)
+        else:
+            v_norm = wp.length(wp.vec3(rel_q[0], rel_q[1], rel_q[2]))
+            if v_norm < 1.0e-3:
+                errs = wp.vec3(2.0 * rel_q[0] + twist_axis[0] * angle_ref, 2.0 * rel_q[1], 2.0 * rel_q[2])
+                grad_0 = wp.quat(2.0, 0.0, 0.0, -2.0 * rel_q[0])
+                grad_1 = wp.quat(0.0, 2.0, 0.0, -2.0 * rel_q[1])
+                grad_2 = wp.quat(0.0, 0.0, 2.0, -2.0 * rel_q[2])
+            else:
+                theta = 2.0 * wp.atan2(v_norm, rel_q[3])
+                inv_v = 1.0 / v_norm
+                scale = theta * inv_v
+                c_v = (2.0 * rel_q[3] * v_norm - theta) * inv_v * inv_v * inv_v
+                errs = wp.vec3(scale * rel_q[0] + twist_axis[0] * angle_ref, scale * rel_q[1], scale * rel_q[2])
+                grad_0 = wp.quat(
+                    scale + c_v * rel_q[0] * rel_q[0],
+                    c_v * rel_q[0] * rel_q[1],
+                    c_v * rel_q[0] * rel_q[2],
+                    -2.0 * rel_q[0],
+                )
+                grad_1 = wp.quat(
+                    c_v * rel_q[1] * rel_q[0],
+                    scale + c_v * rel_q[1] * rel_q[1],
+                    c_v * rel_q[1] * rel_q[2],
+                    -2.0 * rel_q[1],
+                )
+                grad_2 = wp.quat(
+                    c_v * rel_q[2] * rel_q[0],
+                    c_v * rel_q[2] * rel_q[1],
+                    scale + c_v * rel_q[2] * rel_q[2],
+                    -2.0 * rel_q[2],
+                )
+
         grad_x = wp.vec3(grad_0[0], grad_1[0], grad_2[0])
         grad_y = wp.vec3(grad_0[1], grad_1[1], grad_2[1])
         grad_z = wp.vec3(grad_0[2], grad_1[2], grad_2[2])

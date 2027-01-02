@@ -794,6 +794,86 @@ def test_angular_rows_stay_finite_under_huge_damping(test, device):
             test.assertTrue(np.all(np.abs(body_qd[:, 5]) < 1.0), msg="Damping did not take effect")
 
 
+def test_angular_joints_recover_from_half_turn(test, device):
+    """Recover cleanly without NaN or velocity blowup from 180-degree and near-180-degree angular errors."""
+    cases = [
+        ("fixed", "fixed", (1.0, 0.0, 0.0)),
+        ("prismatic", "prismatic", (1.0, 0.0, 0.0)),
+        ("revolute +X", "revolute", (1.0, 0.0, 0.0)),
+        ("revolute -X", "revolute", (-1.0, 0.0, 0.0)),
+        ("revolute Y", "revolute", (0.0, 1.0, 0.0)),
+        ("revolute Z", "revolute", (0.0, 0.0, 1.0)),
+        ("d6 1-ang Z", "d6", (0.0, 0.0, 1.0)),
+    ]
+    orientations = [
+        ("near-180 swing", wp.quat(0.0, float(np.sin(np.radians(89.995))), 0.0, float(np.cos(np.radians(89.995))))),
+        ("exact-180 swing Y", wp.quat(0.0, 1.0, 0.0, 0.0)),
+        ("exact-180 swing tilted", wp.quat(0.0, float(np.cos(0.4)), float(np.sin(0.4)), 0.0)),
+        ("exact-180 twist +X", wp.quat(1.0, 0.0, 0.0, 0.0)),
+        ("exact-180 twist -X", wp.quat(-1.0, 0.0, 0.0, 0.0)),
+    ]
+    dt = 0.01
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    body_indices = []
+    for case_name, joint_kind, axis in cases:
+        for orient_name, q_init in orientations:
+            body = builder.add_link(
+                xform=wp.transform(wp.vec3(0.0), q_init),
+                mass=1.0,
+                inertia=wp.mat33(*(np.eye(3).flatten())),
+            )
+            if joint_kind == "fixed":
+                joint = builder.add_joint_fixed(-1, body)
+            elif joint_kind == "prismatic":
+                joint = builder.add_joint_prismatic(-1, body, axis=axis)
+            elif joint_kind == "revolute":
+                joint = builder.add_joint_revolute(
+                    -1, body, axis=axis, limit_lower=-0.5, limit_upper=0.5, target_ke=20.0, target_kd=8.0
+                )
+            else:
+                joint = builder.add_joint_d6(
+                    -1,
+                    body,
+                    angular_axes=[
+                        newton.ModelBuilder.JointDofConfig(
+                            axis=axis, limit_lower=-0.5, limit_upper=0.5, target_ke=20.0, target_kd=8.0
+                        )
+                    ],
+                )
+            builder.add_articulation([joint])
+            body_indices.append((body, case_name, orient_name))
+
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverXPBD(model)
+    state0 = model.state()
+    state1 = model.state()
+    solver.step(state0, state1, None, None, dt)
+    body_q_after_1 = state1.body_q.numpy()
+    body_qd_after_1 = state1.body_qd.numpy()
+    for body, case_name, orient_name in body_indices:
+        with test.subTest(phase="step1", case=case_name, orientation=orient_name):
+            body_q = body_q_after_1[body]
+            body_qd = body_qd_after_1[body]
+            test.assertTrue(np.all(np.isfinite(body_q)), msg="Body pose became non-finite")
+            test.assertTrue(np.all(np.isfinite(body_qd)), msg="Body velocity became non-finite")
+            test.assertLess(np.linalg.norm(body_qd[3:]) * dt, np.pi, msg="Angular step blew up")
+            test.assertGreater(abs(float(body_q[6])), 0.25, msg="Joint did not reduce 180-degree separation")
+
+    state0, state1 = state1, state0
+    for _ in range(120):
+        solver.step(state0, state1, None, None, dt)
+        state0, state1 = state1, state0
+    final_q_all = state0.body_q.numpy()
+    final_qd_all = state0.body_qd.numpy()
+    for body, case_name, orient_name in body_indices:
+        with test.subTest(phase="settle", case=case_name, orientation=orient_name):
+            final_q = final_q_all[body]
+            final_qd = final_qd_all[body]
+            test.assertTrue(np.all(np.isfinite(final_q)), msg="Final pose became non-finite")
+            test.assertGreater(abs(float(final_q[6])), 0.999, msg=f"Joint did not recover: q={final_q[3:]}")
+            test.assertLess(np.linalg.norm(final_qd[3:]), 1.0, msg="Joint did not settle")
+
+
 def test_hinge_angles_beyond_pi(test, device):
     """Measure hinge angles within the limit range instead of within (-pi, pi]."""
     # name: (joint type, axis, limits, initial angle, initial speed, drive target or None,
@@ -3454,6 +3534,14 @@ add_function_test(
     TestSolverXPBD,
     "test_angular_rows_stay_finite_under_huge_damping",
     test_angular_rows_stay_finite_under_huge_damping,
+    devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestSolverXPBD,
+    "test_angular_joints_recover_from_half_turn",
+    test_angular_joints_recover_from_half_turn,
     devices=devices,
     check_output=False,
 )
