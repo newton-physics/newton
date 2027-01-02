@@ -2755,6 +2755,14 @@ class SolverCoupled(SolverBase, CouplingInterface):
             else:
                 raise ValueError(f"Cannot compact slice attribute {attribute_name!r}: negative slice count {length}")
 
+        # Synthesized FREE roots add rows, so a compact start can exceed its source start.
+        if isinstance(value, (wp.array, np.ndarray)):
+            overflow = remapped[remapped.astype(starts_host.dtype) != remapped]
+            if len(overflow) > 0:
+                raise ValueError(
+                    f"Cannot compact slice attribute {attribute_name!r}: compact start {int(overflow[0])} "
+                    f"does not fit dtype {starts_host.dtype}"
+                )
         if isinstance(value, wp.array):
             return wp.array(remapped, dtype=value.dtype, device=value.device)
         if isinstance(value, np.ndarray):

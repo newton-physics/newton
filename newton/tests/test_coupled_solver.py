@@ -5126,6 +5126,47 @@ class TestSolverCoupledVBDColoring(unittest.TestCase):
                 self.assertIs(starts.dtype, dtype)
                 np.testing.assert_array_equal(starts.numpy(), [0, 1, 1])
 
+    def test_custom_slice_start_must_fit_its_dtype(self):
+        """Reject a compact slice start that its integer dtype cannot hold."""
+
+        def couple(dtype):
+            builder = newton.ModelBuilder()
+            builder.add_custom_frequency(newton.ModelBuilder.CustomFrequency(name="span", namespace="test"))
+            for name, references in (("dof_adr", "joint_dof"), ("dof_num", None)):
+                builder.add_custom_attribute(
+                    newton.ModelBuilder.CustomAttribute(
+                        name=name, frequency="test:span", dtype=dtype, namespace="test", references=references
+                    )
+                )
+            base_bodies, base_joints, arm_bodies, arm_joints = [], [], [], []
+            for _ in range(19):
+                base, upper, lower = (builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3))) for _ in range(3))
+                root = builder.add_joint_fixed(-1, base)
+                shoulder = builder.add_joint_revolute(base, upper)
+                elbow = builder.add_joint_revolute(upper, lower)
+                builder.add_articulation([root, shoulder, elbow])
+                base_bodies.append(base)
+                base_joints.append(root)
+                arm_bodies += [upper, lower]
+                arm_joints.append(elbow)
+            builder.add_custom_values(**{"test:dof_adr": builder.joint_dof_count - 1, "test:dof_num": 1})
+            return SolverCoupled(
+                model=builder.finalize(device="cpu"),
+                entries=[
+                    SolverCoupled.Entry(
+                        name="base", solver=_StepCountingCopySolver, bodies=base_bodies, joints=base_joints
+                    ),
+                    SolverCoupled.Entry(
+                        name="arm", solver=_StepCountingCopySolver, bodies=arm_bodies, joints=arm_joints
+                    ),
+                ],
+            )
+
+        # The FREE joint for each hidden shoulder adds six DOFs, so DOF 37 of the model becomes DOF 132 of the view.
+        np.testing.assert_array_equal(couple(wp.int16).view("arm").test.dof_adr.numpy(), [132])
+        with self.assertRaisesRegex(ValueError, "test:dof_adr.*132.*int8"):
+            couple(wp.int8)
+
     def test_metadata_projects_nonprefix_custom_references(self):
         """Project custom-frequency metadata without claiming reset ownership."""
 
