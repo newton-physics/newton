@@ -224,11 +224,10 @@ class ParticleStreaming:
     before accepting a rollout.
 
     Args:
-        model: Model holding the anchor bodies and a flat particle template. Initialize each
-            layer at ``spawn_heights[world] + offset``. The pool adds this offset to the ray-cast
-            surface height, so the template must exclude terrain elevation changes. On uneven
-            terrain the initial particle state is therefore an approximation: the flat layer shifted
-            to the surface height.
+        model: Model holding the anchor bodies and the particle template. Initialize each
+            layer at ``spawn_heights[world] + offset``. The pool places each particle at the
+            ray-cast surface height plus this offset, so the template must exclude terrain
+            elevation changes.
         config: Configuration used to construct the implicit MPM solver.
         body_indices: One anchor body per world.
         size: Width and depth of the moving window [m].
