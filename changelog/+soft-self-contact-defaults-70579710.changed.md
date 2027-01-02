@@ -1,0 +1,1 @@
+Set the default soft self-contact margin and gap to 0.002 m each in `SolverVBD` and `CollisionPipeline.init_soft_self_contact()`. To keep the previous defaults, pass `particle_self_contact_margin=0.2, particle_self_contact_gap=0.0` to the solver or `margin=0.2, gap=0.0` to the pipeline.

@@ -125,14 +125,14 @@ can inherit ``model.vbd`` settings.
      - Vertex-triangle and edge-edge self-contact with DAT.
      - Cloth folds or stacks; soft bodies touch themselves.
      - Detection cost; requires a non-``NONE`` self-contact schedule.
-   * - ``particle_self_contact_margin`` (0.2)
+   * - ``particle_self_contact_margin`` (0.002)
      - Interaction distance: the surface offset at which self-contact forces
        start.
      - Visible gaps between layers are too small; see
        :ref:`vbd-margin-gap-guide`.
      - Rest neighbours beyond the topological filter push each other when it
        exceeds their rest distance.
-   * - ``particle_self_contact_gap`` (0)
+   * - ``particle_self_contact_gap`` (0.002)
      - Detection slack: pairs are found out to margin plus gap, and the motion
        budget scales with that sum.
      - Motion looks capped or sticky (DAT damping); fast relative motion.
