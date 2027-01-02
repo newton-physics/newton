@@ -274,21 +274,29 @@ class _UsdVisuals:
             values = primvar.Get()
             if values is None:
                 continue
+            interpolation = primvar.GetInterpolation()
+            if interpolation not in (
+                UsdGeom.Tokens.constant,
+                UsdGeom.Tokens.vertex,
+                UsdGeom.Tokens.varying,
+            ):
+                continue
             uvs = np.asarray(values, dtype=np.float32)
             if primvar.IsIndexed():
                 indices = primvar.GetIndices()
                 if indices is None:
                     continue
                 indices = np.asarray(indices, dtype=np.int32)
-                if len(indices) == expected_count:
-                    uvs = uvs[indices]
-                    if len(uvs) == expected_count:
-                        return uvs
+                if len(indices) == 0:
+                    uvs = uvs[:0]
+                elif indices.min() < 0 or indices.max() >= len(uvs):
                     continue
-                if len(indices) > max_used_vertex:
-                    uvs = uvs[indices]
                 else:
-                    continue
+                    uvs = uvs[indices]
+            if interpolation == UsdGeom.Tokens.constant:
+                if len(uvs) == 1:
+                    return np.repeat(uvs, expected_count, axis=0)
+                continue
             if len(uvs) == expected_count:
                 return uvs
             if full_mesh_uvs is None and len(uvs) > max_used_vertex:
@@ -375,7 +383,12 @@ class _UsdVisuals:
         # per-corner texture coordinates instead of recovering per-vertex UVs,
         # which scrambles faceVarying UV sets. UV loading unwelds vertices while
         # preserving triangle order, so the per-face subset selection still aligns.
-        mesh = self.get_mesh_cached(prim, load_uvs=True, load_normals=True)
+        try:
+            mesh = self.get_mesh_cached(prim, load_uvs=True, load_normals=True)
+        except IndexError:
+            # Constant UV primvars on flat-shaded meshes fail per-vertex indexing in get_mesh;
+            # load geometry with normals and resolve subset UVs via get_subset_uvs instead.
+            mesh = self.get_mesh_cached(prim, load_uvs=False, load_normals=True)
         triangle_face_indices = np.repeat(np.arange(len(face_counts), dtype=np.int32), face_counts - 2)
         covered_faces = np.zeros(len(face_counts), dtype=bool)
 
