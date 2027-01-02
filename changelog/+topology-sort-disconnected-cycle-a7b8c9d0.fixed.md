@@ -1,0 +1,1 @@
+Raise `ValueError` from `topological_sort` when a joint graph contains a cycle disconnected from any root, preventing truncated joint orders in `topological_sort_undirected`, `ModelBuilder.validate_joint_ordering`, URDF import, and `SolverMuJoCo`.

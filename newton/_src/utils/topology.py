@@ -89,6 +89,10 @@ def topological_sort(
                 joint_order.append(joint_id)
                 queue.append(child)
 
+    if len(joint_order) != len(joints):
+        unvisited_bodies = sorted(nodes - visited)
+        raise ValueError(f"Joint graph contains a cycle involving bodies {unvisited_bodies}")
+
     if custom_indices is not None:
         joint_order = [custom_indices[i] for i in joint_order]
     return joint_order
