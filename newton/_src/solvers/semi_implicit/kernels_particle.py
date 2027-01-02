@@ -334,7 +334,7 @@ def eval_tetrahedra(
 
     # Expand lambda_nh * (J - alpha + act) to avoid division at zero stiffness.
     f_volume = (J - 1.0 + act) * lambda_nh - 0.75 * mu_nh
-    f_damp = (wp.dot(dJdx1, v1) + wp.dot(dJdx2, v2) + wp.dot(dJdx3, v3)) * k_damp
+    f_damp = (wp.dot(dJdx1, v10) + wp.dot(dJdx2, v20) + wp.dot(dJdx3, v30)) * k_damp
 
     f_total = f_volume + f_damp
 

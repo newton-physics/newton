@@ -1,0 +1,1 @@
+Include vertex-0 relative velocity in `SolverSemiImplicit` tetrahedral hydrostatic volume damping so rigid translation produces zero internal damping forces and damping remains Galilean-invariant, vertex-symmetric, and passive.
