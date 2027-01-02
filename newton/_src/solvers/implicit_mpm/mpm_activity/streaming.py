@@ -212,6 +212,10 @@ class ParticleStreaming:
     that moves away from its site loses its history when that site wraps or enters the ring, even
     if the grain itself is still inside the window. Size the window to contain the disturbed sites.
 
+    This is a limit of the pool to accept: it keeps no deformation history of the material it leaves,
+    and it does not follow grains that spread far from their sites. Where neither is needed, the pool
+    is the cheap choice, and it can be enough to train a locomotion policy.
+
     .. experimental::
 
         Standalone Z-up PIC with grid contacts and grid strain. Use a static
@@ -228,9 +232,10 @@ class ParticleStreaming:
     before accepting a rollout.
 
     Args:
-        model: Model holding the anchor bodies and a flat particle template. Initialize each
-            layer at ``spawn_heights[world] + offset``. The pool adds this offset to the ray-cast
-            surface height, so the template must exclude terrain elevation changes.
+        model: Model holding the anchor bodies and the particle template. Initialize each
+            layer at ``spawn_heights[world] + offset``. The pool places each particle at the
+            ray-cast surface height plus this offset, so the template must exclude terrain
+            elevation changes.
         config: Configuration used to construct the implicit MPM solver.
         body_indices: One anchor body per world.
         size: Width and depth of the moving window [m].
